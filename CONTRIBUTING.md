@@ -1,0 +1,36 @@
+# Contributing
+
+## Before you push
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo xtask ffi            # C++ smoke test
+cargo xtask corpus fetch   # once; downloads real assets from BeatMods
+cargo xtask corpus check   # after any parser or converter change
+```
+
+## Rules
+
+1. **Dependencies point one way:** heads -> engine -> formats -> core. Conversion
+   logic never lives in a head, so every platform gets the same result.
+2. **Library crates do no I/O.** No files, network, threads, clocks or logging
+   under `crates/`.
+3. **All input is hostile.** Library code must not panic: use checked reads, and
+   check `Limits` before allocating. Clippy denies `unwrap`, `panic` and indexing.
+4. **`unsafe` lives only in `heads/ffi`,** with a `SAFETY` comment each time.
+5. **Never degrade silently.** Record anything short of exact in the `Report`.
+   If output would be wrong, return `Unsupported`.
+6. **Output is deterministic.** The same input, profile and translator revision
+   give the same bytes on every platform.
+7. **Bump `TRANSLATOR_REVISION`** whenever released output could change.
+8. **Keep the C ABI stable.** Change `lib.rs`, `bundle_fairy.h` and `Converter.cs`
+   together, and bump the ABI version in all three for a breaking change.
+9. **Keep builds portable.** Libraries under `crates/` take pure Rust
+   dependencies, so Quest builds stay simple.
+10. **Never commit community assets.** Add them to `corpus/manifest.toml`.
+    Prefer CC0 assets, and write synthetic bytes for unit tests.
+
+Read code from other projects only if its license allows reuse under MPL-2.0,
+and credit it. Do not copy decompiled Unity or Beat Saber code.

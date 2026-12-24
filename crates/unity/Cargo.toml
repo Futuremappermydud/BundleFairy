@@ -1,0 +1,15 @@
+[package]
+name = "bundle-fairy-unity"
+description = "Unity asset bundle and serialized file reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bundle-fairy-core.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+lzma-rs = { version = "0.3", features = ["raw_decoder"] }

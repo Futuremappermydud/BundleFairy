@@ -1,0 +1,642 @@
+# Reference assets, pinned by BeatMods id and hash. Files are fetched, never committed.
+# `cargo xtask corpus fetch` downloads them to corpus/files/.
+
+[[asset]]
+id = 3968
+name = "Sol"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "a093914acfa0c15b438ec547fdae5ff1"
+url = "https://beatmods.com/files/3968/Sol.saber"
+
+[[asset]]
+id = 4282
+name = "Stylised v2.0"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "fcd9d3b52f7122ac0e67494899fa9ef0"
+url = "https://beatmods.com/files/4282/Stylised v2.0.saber"
+
+[[asset]]
+id = 4297
+name = "Gnomers"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "a94717dc99351cc472877497ca3cddbf"
+url = "https://beatmods.com/files/4297/Gnomers.saber"
+
+[[asset]]
+id = 4388
+name = "Kurikara Katana"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "dc0fdb2b07500737fce6be7fe1facc40"
+url = "https://beatmods.com/files/4388/Kurikara Katana.saber"
+
+[[asset]]
+id = 4467
+name = "Rezed Elucidator"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "37a8b71fb051cbdbf15f0d7f61d901d0"
+url = "https://beatmods.com/files/4467/Rezed Elucidator.saber"
+
+[[asset]]
+id = 4535
+name = "Ninja Katanas"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "f77733eaa3feb69e7f627a899d165c88"
+url = "https://beatmods.com/files/4535/Ninja Katanas.saber"
+
+[[asset]]
+id = 4586
+name = "Shadow Daggers"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "c5167006c0b81dd1c38d9ac0209cd60c"
+url = "https://beatmods.com/files/4586/Shadow Daggers.saber"
+
+[[asset]]
+id = 4622
+name = "Nepgear's Weapon"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "eb50ced39f65811e7561131ad1cb3e65"
+url = "https://beatmods.com/files/4622/Nepgear's Weapon.saber"
+
+[[asset]]
+id = 4666
+name = "Fractalization Fractal"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "770f7a122f35dc3364377cc71e5719ce"
+url = "https://beatmods.com/files/4666/Fractalization Fractal.saber"
+
+[[asset]]
+id = 4690
+name = "Infinity Blades"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "e3b7a96d59a0cc68a106400eb4945eea"
+url = "https://beatmods.com/files/4690/Infinity Blades.saber"
+
+[[asset]]
+id = 4721
+name = "Dancer's Enchanted Swords"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "357643d7b51d751fabc4e5f6713aaa61"
+url = "https://beatmods.com/files/4721/Dancer's Enchanted Swords.saber"
+
+[[asset]]
+id = 4791
+name = "Scepter of Ainz Ooal Gown"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "d7ea1c5ceaeb121a451a289edbc703fa"
+url = "https://beatmods.com/files/4791/Scepter of Ainz Ooal Gown.saber"
+
+[[asset]]
+id = 4879
+name = "C-Sabers Mk.2"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "31df15bb30c92e31fcb06d71af4d7107"
+url = "https://beatmods.com/files/4879/C-Sabers Mk.2.saber"
+
+[[asset]]
+id = 4882
+name = "Sulfuras"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "9dc6fd1bb2f9e9e02c4c2313b39be447"
+url = "https://beatmods.com/files/4882/Sulfuras.saber"
+
+[[asset]]
+id = 4999
+name = "Fishy Elite Saber Pro"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "7e87b8d53f3140f254ec56ad9272d998"
+url = "https://beatmods.com/files/4999/Fishy Elite Saber Pro.saber"
+
+[[asset]]
+id = 5319
+name = "Milk Crown"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "91307c717976b5344381ee5cfa7fc95c"
+url = "https://beatmods.com/files/5319/Milk Crown.saber"
+
+[[asset]]
+id = 5459
+name = "dotNight"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "a963cf5c4b1e95047bf0457533e5f804"
+url = "https://beatmods.com/files/5459/dotNight.saber"
+
+[[asset]]
+id = 5656
+name = "MC 01 - Pluto"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "35b61b62620da6227c5d1240b7577d98"
+url = "https://beatmods.com/files/5656/MC 01 - Pluto.saber"
+
+[[asset]]
+id = 5816
+name = "Mystery Skulls Katana"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "fbd86a7c7632ffe43da5217aa4d043a4"
+url = "https://beatmods.com/files/5816/Mystery Skulls Katana.saber"
+
+[[asset]]
+id = 5917
+name = "P7- Bamboo V2"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "62020d994e145e98fb64c31a3a100fc9"
+url = "https://beatmods.com/files/5917/P7- Bamboo V2.saber"
+
+[[asset]]
+id = 5938
+name = "McDonald's Saber"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "5996cf703339513475de0eaa2d533b49"
+url = "https://beatmods.com/files/5938/McDonald's Saber.saber"
+
+[[asset]]
+id = 5967
+name = "Miraclefire - Planetary Ring (Spicial Edition)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "f21232becbe97d7b97557999391127c8"
+url = "https://beatmods.com/files/5967/Miraclefire - Planetary Ring (Spicial Edition).saber"
+
+[[asset]]
+id = 5968
+name = "T7-Hoarfrost"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "be9a15b7f646405678bcbc5ef17801b9"
+url = "https://beatmods.com/files/5968/T7-Hoarfrost.saber"
+
+[[asset]]
+id = 6012
+name = "DN-Triangular Flat"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "cd26d7dcffe9ac7e86c0e99d3e9dce7b"
+url = "https://beatmods.com/files/6012/DN-Triangular Flat.saber"
+
+[[asset]]
+id = 6151
+name = "D57 Sabers X.3"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "ce68b090f6576a8b9c31fd97cec3b434"
+url = "https://beatmods.com/files/6151/D57 Sabers X.3.saber"
+
+[[asset]]
+id = 6168
+name = "PLuck"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "94b33fd2f834a105a85710fa80a7a11a"
+url = "https://beatmods.com/files/6168/PLuck.saber"
+
+[[asset]]
+id = 6205
+name = "pRing v3"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "82064db506a96e1c7494bd6871b76b8f"
+url = "https://beatmods.com/files/6205/pRing v3.saber"
+
+[[asset]]
+id = 6207
+name = "Mechanica"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "27c73b26e53644bc01b6ac87411af839"
+url = "https://beatmods.com/files/6207/Mechanica.saber"
+
+[[asset]]
+id = 6212
+name = "22-Pool"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "fe70f864d8cb6fa55f5966bd9559382e"
+url = "https://beatmods.com/files/6212/22-Pool.saber"
+
+[[asset]]
+id = 6249
+name = "XA-TriangleRM"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "4f04b35df130872baaba56517c324b0b"
+url = "https://beatmods.com/files/6249/XA-TriangleRM.saber"
+
+[[asset]]
+id = 6253
+name = "XA-Stark"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "8c415fe934dcf099e7611f935de11eb7"
+url = "https://beatmods.com/files/6253/XA-Stark.saber"
+
+[[asset]]
+id = 6308
+name = "XA-InvertedSaturn"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "64fbc047369abacb0768dcda831cf134"
+url = "https://beatmods.com/files/6308/XA-InvertedSaturn.saber"
+
+[[asset]]
+id = 6643
+name = "camSpade"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "3ff045da34620cc2adc903981ab38053"
+url = "https://beatmods.com/files/6643/camSpade.saber"
+
+[[asset]]
+id = 6833
+name = "Early 2019 Sabers V3"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "cf96ab324114009ff954fd20797cbd5c"
+url = "https://beatmods.com/files/6833/Early 2019 Sabers V3.saber"
+
+[[asset]]
+id = 6900
+name = "Lily Sabers - Thin"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "5cbf9b485cb47fc8e5a95c41f2772963"
+url = "https://beatmods.com/files/6900/Lily Sabers - Thin.saber"
+
+[[asset]]
+id = 6988
+name = "r_Dragoneye"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "68244bdf1d5fb2a00481b9e086754dd1"
+url = "https://beatmods.com/files/6988/r_Dragoneye.saber"
+
+[[asset]]
+id = 7061
+name = "Skele Saber"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "72a0795c9c4413748ef0cf010c0fbf59"
+url = "https://beatmods.com/files/7061/Skele Saber.saber"
+
+[[asset]]
+id = 7090
+name = "camIcosphere"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "5e4d0093c73c469d092bef1ebffc4cd3"
+url = "https://beatmods.com/files/7090/camIcosphere.saber"
+
+[[asset]]
+id = 7257
+name = "iSF-Pandora"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "custom"
+md5 = "73fc9536626e9b62b7629f3cd3758459"
+url = "https://beatmods.com/files/7257/iSF-Pandora.saber"
+
+[[asset]]
+id = 7881
+name = "JCKIE-TwistedMind (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "b2efc2aca6d25091dd67d3ec22e37fac"
+url = "https://beatmods.com/files/7881/JCKIE-TwistedMind.saber"
+pair = 7882
+
+[[asset]]
+id = 7882
+name = "JCKIE-TwistedMind (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "1c909abe8843f6033ef1760d3e58e0a7"
+url = "https://beatmods.com/files/7882/JCKIE-TwistedMind.whacker"
+pair = 7881
+
+[[asset]]
+id = 7884
+name = "JCKIE-HexPower (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "7e89e08f19e1e689f73602655386293a"
+url = "https://beatmods.com/files/7884/JCKIE-HexPower.saber"
+pair = 7885
+
+[[asset]]
+id = 7885
+name = "JCKIE-HexPower (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "6efb4f4adcc542e98e64a76d73e0f548"
+url = "https://beatmods.com/files/7885/JCKIE-HexPower.whacker"
+pair = 7884
+
+[[asset]]
+id = 7907
+name = "JCKIE-StarTwist (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "f3ab9a2ea115246beec989132e611292"
+url = "https://beatmods.com/files/7907/JCKIE-StarTwist.saber"
+pair = 7908
+
+[[asset]]
+id = 7908
+name = "JCKIE-StarTwist (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "1e6789bba03471581ae906582cf21437"
+url = "https://beatmods.com/files/7908/JCKIE-StarTwist (Quest).whacker"
+pair = 7907
+
+[[asset]]
+id = 7911
+name = "JCKIE-SpaceSword (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "e4be16481d176480eea7c4117d240da8"
+url = "https://beatmods.com/files/7911/JCKIE-SpaceSword (PC).saber"
+pair = 7912
+
+[[asset]]
+id = 7912
+name = "JCKIE-SpaceSword (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "4cafbccdd9f9411bed94eab524a39288"
+url = "https://beatmods.com/files/7912/JCKIE-SpaceSword (Quest).whacker"
+pair = 7911
+
+[[asset]]
+id = 7913
+name = "JCKIE-BambooSaturn (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "6b727b352614dc5e8e1499437ca78f1d"
+url = "https://beatmods.com/files/7913/JCKIE-BambooSaturn (PC).saber"
+pair = 7914
+
+[[asset]]
+id = 7914
+name = "JCKIE-BambooSaturn (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "7ed474c9d8bdd02996390845030a61de"
+url = "https://beatmods.com/files/7914/JCKIE-BambooSaturn (Quest).whacker"
+pair = 7913
+
+[[asset]]
+id = 7915
+name = "JCKIE-ElectronMaze (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "484d129fe11bee8c2b35c0ecbb40bca1"
+url = "https://beatmods.com/files/7915/JCKIE-ElectronMaze (PC).saber"
+pair = 7916
+
+[[asset]]
+id = 7916
+name = "JCKIE-ElectronMaze (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "fd89edb47744fc3eeb4e2c57b489ae5d"
+url = "https://beatmods.com/files/7916/JCKIE-ElectronMaze (Quest).whacker"
+pair = 7915
+
+[[asset]]
+id = 7917
+name = "JCKIE-Teto (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "c0605fa873e4066f437ecf62bbef97cc"
+url = "https://beatmods.com/files/7917/JCKIE-Teto (PC).saber"
+pair = 7918
+
+[[asset]]
+id = 7918
+name = "JCKIE-Teto (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "7a2a0d2df33b07efab57f85eca350655"
+url = "https://beatmods.com/files/7918/JCKIE-Teto (Quest).whacker"
+pair = 7917
+
+[[asset]]
+id = 7919
+name = "JCKIE-GalaxySwords (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "1f5a0de6fa8e2ccf54cc272f5b80faca"
+url = "https://beatmods.com/files/7919/JCKIE-GalaxySwords (PC).saber"
+pair = 7920
+
+[[asset]]
+id = 7920
+name = "JCKIE-GalaxySwords (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "0212b364f0995f362fab7cacba8dbe9b"
+url = "https://beatmods.com/files/7920/JCKIE-GalaxySwords(Quest).whacker"
+pair = 7919
+
+[[asset]]
+id = 7928
+name = "JCKIE-HolographicFracture (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "ade2d429dd7a7decb56f0498080e6085"
+url = "https://beatmods.com/files/7928/JCKIE-HolographicFracture.saber"
+pair = 7929
+
+[[asset]]
+id = 7929
+name = "JCKIE-HolographicFracture (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "4d3dd031e2ad8134efe6a4d031e2d788"
+url = "https://beatmods.com/files/7929/JCKIE-HolographicFracture (Quest).whacker"
+pair = 7928
+
+[[asset]]
+id = 7940
+name = "JCKIE-ElectroFusion (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "aa91a07df3aeda88cc2b868a1aa89f80"
+url = "https://beatmods.com/files/7940/JCKIE-Elecrtr.saber"
+pair = 7949
+
+[[asset]]
+id = 7949
+name = "JCKIE-ElectroFusion (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "887bc3a20d305bb14ff6b6ffe6feb9ca"
+url = "https://beatmods.com/files/7949/JCKIE-ElectroFusion (Quest).whacker"
+pair = 7940
+
+[[asset]]
+id = 7976
+name = "JCKIE-PixelClash (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "bf922b6ad8c86fbe2a5aa8b0ade4d42f"
+url = "https://beatmods.com/files/7976/JCKIE-PixelClash (PC).saber"
+pair = 7977
+
+[[asset]]
+id = 7977
+name = "JCKIE-PixelClash (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "a8a7d6c83d52869314eed70869af2011"
+url = "https://beatmods.com/files/7977/JCKIE-PixelClash (Quest).whacker"
+pair = 7976
+
+[[asset]]
+id = 8121
+name = "Saber Chamber 2025 Sabers (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "8d39457be9cd513669e21f7348b2aa56"
+url = "https://beatmods.com/files/8121/Saber Chamber 2025 Sabers (Quest).whacker"
+pair = 8122
+
+[[asset]]
+id = 8122
+name = "Saber Chamber 2025 Sabers (PC)"
+kind = "saber_saber"
+rendering = "birp_spi"
+license = "cc0-1.0"
+md5 = "d11de704feb694b5c3fd4f4982abf509"
+url = "https://beatmods.com/files/8122/Saber Chamber 2025 Sabers (PC).saber"
+pair = 8121
+
+[[asset]]
+id = 8132
+name = "JCKIE-PrideBamboo (Rainbow) (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "25aaf3a1853bb45f31c6800050bce47e"
+url = "https://beatmods.com/files/8132/JCKIE-PrideBamboo (Rainbow) (PC).saber"
+pair = 8133
+
+[[asset]]
+id = 8133
+name = "JCKIE-PrideBamboo (Rainbow) (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "5d9030427daefa065b2701e01e390224"
+url = "https://beatmods.com/files/8133/JCKIE-PrideBamboo (Rainbow) (Quest).whacker"
+pair = 8132
+
+[[asset]]
+id = 8134
+name = "JCKIE-PrideBamboo (Trans) (PC)"
+kind = "saber_saber"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "965629b1e0a49cd00102a2b8d7914c0e"
+url = "https://beatmods.com/files/8134/JCKIE-PrideBamboo (Trans) (PC).saber"
+pair = 8135
+
+[[asset]]
+id = 8135
+name = "JCKIE-PrideBamboo (Trans) (Quest)"
+kind = "saber_whacker"
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "fae304a1b9162bf9d369fd4d27dbc0f0"
+url = "https://beatmods.com/files/8135/JCKIE-PrideBamboo (Trans) (Quest).whacker"
+pair = 8134
+
+[[asset]]
+id = 8167
+name = "DOF-BL-ReplaySaber V2 Bright"
+kind = "saber_saber"
+rendering = "birp_spi"
+license = "cc4.0-by-sa"
+md5 = "cdb47b41ed7cf15494ca01738c173f98"
+url = "https://beatmods.com/files/8167/DOF-BL-ReplaySaber V2 Bright.saber"

@@ -1,0 +1,5 @@
+/target
+/corpus/files
+bin/
+obj/
+.DS_Store

@@ -1,0 +1,22 @@
+[package]
+name = "bundle-fairy-cli"
+description = "Command line converter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "bundle-fairy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bundle-fairy.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde.workspace = true
+serde_json.workspace = true

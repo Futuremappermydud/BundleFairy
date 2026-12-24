@@ -1,0 +1,135 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use bundle_fairy::{Container, Limits, inspect};
+use md5::{Digest, Md5};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Manifest {
+    asset: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    id: u32,
+    name: String,
+    kind: String,
+    md5: String,
+    url: String,
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["corpus", "fetch"] => for_each_asset(fetch),
+        ["corpus", "check"] => for_each_asset(check),
+        ["ffi"] => ffi(),
+        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi>"),
+    }
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn path(asset: &Asset) -> PathBuf {
+    root().join("corpus/files").join(asset.id.to_string())
+}
+
+/// Runs `work` on every asset, four at a time, and reports all failures.
+fn for_each_asset(work: fn(&Asset) -> Result<()>) -> Result<()> {
+    let manifest = fs::read_to_string(root().join("corpus/manifest.toml"))?;
+    let assets = toml::from_str::<Manifest>(&manifest)?.asset;
+    let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(asset) = assets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(error) = work(asset) {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("{} {}: {error:#}", asset.id, asset.name);
+                    }
+                }
+            });
+        }
+    });
+    let failed = failed.into_inner();
+    println!("{} of {} assets ok", assets.len() - failed, assets.len());
+    ensure!(failed == 0, "{failed} assets failed");
+    Ok(())
+}
+
+fn verified(asset: &Asset) -> Result<Vec<u8>> {
+    let bytes = fs::read(path(asset)).context("not fetched; run `cargo xtask corpus fetch`")?;
+    let actual = format!("{:x}", Md5::digest(&bytes));
+    ensure!(
+        actual == asset.md5,
+        "hash is {actual}, expected {}",
+        asset.md5
+    );
+    Ok(bytes)
+}
+
+fn fetch(asset: &Asset) -> Result<()> {
+    if verified(asset).is_ok() {
+        return Ok(());
+    }
+    let path = path(asset);
+    fs::create_dir_all(path.with_file_name(""))?;
+    let status = Command::new("curl")
+        .args(["-sSfLg", "--max-time", "60", "--retry", "2", "-o"])
+        .arg(&path)
+        .arg(asset.url.replace(' ', "%20").replace('#', "%23"))
+        .status()?;
+    ensure!(status.success(), "curl failed with {status}");
+    verified(asset).map(drop)
+}
+
+fn check(asset: &Asset) -> Result<()> {
+    let found = inspect(&verified(asset)?, &Limits::default())?;
+    let expected = match asset.kind.as_str() {
+        "saber_saber" => Container::Bundle,
+        "saber_whacker" => Container::Archive,
+        other => bail!("unknown kind {other}"),
+    };
+    ensure!(found.container == expected, "unexpected {found:?}");
+    ensure!(
+        found.bundles.iter().all(|bundle| bundle.platform.is_some()),
+        "unknown platform in {found:?}"
+    );
+    Ok(())
+}
+
+/// Compiles and runs the C++ smoke test against the static library.
+fn ffi() -> Result<()> {
+    let root = root();
+    run(Command::new("cargo")
+        .args(["build", "--package", "bundle-fairy-ffi"])
+        .current_dir(&root))?;
+    let binary = root.join("target/debug/ffi-smoke");
+    let mut compile = Command::new(env::var("CXX").unwrap_or_else(|_| "c++".into()));
+    compile
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(root.join("heads/ffi/include"))
+        .arg(root.join("heads/ffi/tests/smoke.cpp"))
+        .arg(root.join("target/debug/libbundle_fairy.a"));
+    if cfg!(target_os = "linux") {
+        compile.args(["-lpthread", "-ldl", "-lm"]);
+    }
+    run(compile.arg("-o").arg(&binary))?;
+    run(&mut Command::new(binary))
+}
+
+fn run(command: &mut Command) -> Result<()> {
+    let status = command.status().with_context(|| format!("{command:?}"))?;
+    ensure!(status.success(), "{command:?} failed with {status}");
+    Ok(())
+}

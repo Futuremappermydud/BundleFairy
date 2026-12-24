@@ -1,0 +1,17 @@
+[package]
+name = "bundle-fairy"
+description = "Beat Saber asset conversion between platforms, stereo modes and render pipelines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bundle-fairy-core.workspace = true
+bundle-fairy-unity.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -1,0 +1,19 @@
+[package]
+name = "bundle-fairy-ffi"
+description = "Stable C ABI for PC and Quest mods"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "bundle_fairy"
+crate-type = ["cdylib", "staticlib"]
+# The engine crate already owns the `bundle_fairy` doc path.
+doc = false
+
+[dependencies]
+engine = { package = "bundle-fairy", path = "../../crates/engine" }
+serde.workspace = true
+serde_json.workspace = true
