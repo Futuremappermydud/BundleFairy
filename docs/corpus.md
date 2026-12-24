@@ -26,4 +26,15 @@ Measured on 2026-12-23:
   will not cover the catalogue.
 - PC textures are mostly DXT1 and DXT5. Quest textures are mostly ETC and ETC2.
 
+**Serialized files** (82, one per bundle, holding 15,595 objects)
+
+- Formats are 17 (27 files), 21 (49) and 22 (6). All are little-endian and have
+  type trees. Formats 18 to 20, big-endian files and files without type trees are
+  tested only with synthetic bytes.
+- Unity 6000.0 aligns objects to 16 bytes. Every older version here uses 8, including
+  2021.3, which has the same format number.
+- Object data is not stored in table order, which is by path id.
+- No object uses managed references (`SerializeReference`), so reading one through
+  its type tree is `Unsupported`. Its raw bytes are still kept.
+
 **Gaps:** no URP references, and only sabers have been examined.

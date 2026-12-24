@@ -1,3 +1,5 @@
+mod serialized;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -30,7 +32,11 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["corpus", "fetch"] => for_each_asset(fetch),
-        ["corpus", "check"] => for_each_asset(check),
+        ["corpus", "check"] => {
+            let result = for_each_asset(check);
+            serialized::print_summary();
+            result
+        }
         ["ffi"] => ffi(),
         _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi>"),
     }
@@ -94,7 +100,8 @@ fn fetch(asset: &Asset) -> Result<()> {
 }
 
 fn check(asset: &Asset) -> Result<()> {
-    let found = inspect(&verified(asset)?, &Limits::default())?;
+    let bytes = verified(asset)?;
+    let found = inspect(&bytes, &Limits::default())?;
     let expected = match asset.kind.as_str() {
         "saber_saber" => Container::Bundle,
         "saber_whacker" => Container::Archive,
@@ -105,7 +112,7 @@ fn check(asset: &Asset) -> Result<()> {
         found.bundles.iter().all(|bundle| bundle.platform.is_some()),
         "unknown platform in {found:?}"
     );
-    Ok(())
+    serialized::check(&bytes)
 }
 
 /// Compiles and runs the C++ smoke test against the static library.

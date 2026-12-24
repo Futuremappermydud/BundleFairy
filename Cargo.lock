@@ -1004,9 +1004,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bundle-fairy",
+ "bundle-fairy-unity",
  "md-5",
  "serde",
  "toml",
+ "zip",
 ]
 
 [[package]]

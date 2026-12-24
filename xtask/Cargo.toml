@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 anyhow = "1"
 bundle-fairy.workspace = true
+bundle-fairy-unity.workspace = true
 md-5 = "0.10"
 serde.workspace = true
 toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
