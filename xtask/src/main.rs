@@ -1,3 +1,4 @@
+mod dxbc;
 mod rewrite;
 mod serialized;
 
@@ -39,7 +40,8 @@ fn main() -> Result<()> {
             result
         }
         ["ffi"] => ffi(),
-        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi>"),
+        ["dxbc", dir] => dxbc::check(Path::new(dir)),
+        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi | dxbc DIR>"),
     }
 }
 
