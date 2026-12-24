@@ -3,3 +3,4 @@ target
 corpus/files
 **/bin
 **/obj
+.claude
