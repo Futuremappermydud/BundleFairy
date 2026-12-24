@@ -1,3 +1,5 @@
+mod rewrite;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -94,7 +96,8 @@ fn fetch(asset: &Asset) -> Result<()> {
 }
 
 fn check(asset: &Asset) -> Result<()> {
-    let found = inspect(&verified(asset)?, &Limits::default())?;
+    let bytes = verified(asset)?;
+    let found = inspect(&bytes, &Limits::default())?;
     let expected = match asset.kind.as_str() {
         "saber_saber" => Container::Bundle,
         "saber_whacker" => Container::Archive,
@@ -104,6 +107,11 @@ fn check(asset: &Asset) -> Result<()> {
     ensure!(
         found.bundles.iter().all(|bundle| bundle.platform.is_some()),
         "unknown platform in {found:?}"
+    );
+    let rewritten = rewrite::check(&bytes)?;
+    ensure!(
+        rewritten == found.bundles.len(),
+        "rewrote {rewritten} bundles of {found:?}"
     );
     Ok(())
 }

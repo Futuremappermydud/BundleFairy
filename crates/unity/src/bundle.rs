@@ -1,17 +1,47 @@
+use std::{collections::HashSet, ops::Range};
+
 use bundle_fairy_core::{Error, Limits, Result};
 
 use crate::reader::Reader;
 
+// The LZ4 encoder picks different matches on 32-bit targets, which would break
+// the promise that output is the same everywhere.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("bundle output is only deterministic on 64-bit targets");
+
 const COMPRESSION_MASK: u32 = 0x3f;
+const LZ4: u32 = 2;
+
+// Header flags.
+const INFO_HAS_DIRECTORY: u32 = 0x40;
 const INFO_AT_END: u32 = 0x80;
 const PADDED_BLOCKS: u32 = 0x200;
+
+/// Block flag: the block is one stream rather than a randomly accessible chunk.
+const STREAMED: u32 = 0x40;
+
+/// Chunk size Unity uses for LZ4.
+const LZ4_BLOCK: usize = 128 << 10;
+/// Unity stores uncompressed data as one block unless its size needs 64 bits.
+const STREAMED_BLOCK: usize = u32::MAX as usize;
+
+/// How [`Bundle::write`] stores a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    None,
+    Lz4,
+}
 
 /// A decompressed `UnityFS` bundle.
 #[derive(Debug)]
 pub struct Bundle {
     pub format: u32,
+    /// Oldest player that can load the bundle. In practice always `5.x.x`.
+    pub player_version: String,
     /// Editor version in the bundle header, such as `2019.3.15f1`.
     pub unity_version: String,
+    /// Layout flags from the header, without the compression type.
+    pub flags: u32,
     pub files: Vec<BundleFile>,
     data: Vec<u8>,
 }
@@ -20,8 +50,14 @@ pub struct Bundle {
 pub struct BundleFile {
     pub path: String,
     pub flags: u32,
-    offset: usize,
-    size: usize,
+    data: FileData,
+}
+
+#[derive(Debug, Clone)]
+enum FileData {
+    /// Bytes of [`Bundle::data`].
+    Original(Range<usize>),
+    Replaced(Vec<u8>),
 }
 
 struct Block {
@@ -41,37 +77,46 @@ impl Bundle {
         let mut reader = Reader::new(input);
         reader.take(Self::MAGIC.len())?;
         let format = reader.u32_be()?;
-        if !(6..=8).contains(&format) {
-            return Err(Error::Unsupported(format!("UnityFS format {format}")));
-        }
-        reader.cstr()?; // Minimum player version.
-        let unity_version = reader.cstr()?;
-        reader.u64_be()?; // File size.
+        check_format(format)?;
+        let player_version = text(&mut reader)?;
+        let unity_version = text(&mut reader)?;
+        let file_size = reader.u64_be()?;
         let packed_info = reader.u32_be()?;
         let unpacked_info = reader.u32_be()?;
-        let flags = reader.u32_be()?;
+        let header_flags = reader.u32_be()?;
+        let flags = header_flags & !COMPRESSION_MASK;
+        check_flags(format, flags)?;
         if format >= 7 {
             reader.align(16)?;
         }
 
+        // The header's size, not the input's, locates block info at the end.
+        let file = usize::try_from(file_size)
+            .ok()
+            .and_then(|size| input.get(..size))
+            .ok_or_else(|| {
+                Error::Malformed(format!(
+                    "bundle is cut short: {} of {file_size} bytes",
+                    input.len()
+                ))
+            })?;
         let info = if flags & INFO_AT_END != 0 {
-            input
-                .len()
+            file.len()
                 .checked_sub(packed_info as usize)
-                .and_then(|start| input.get(start..))
+                .and_then(|start| file.get(start..))
                 .ok_or_else(|| Error::Malformed("block info is out of bounds".into()))?
         } else {
             reader.take(packed_info as usize)?
         };
         limits.check_unpacked(u64::from(unpacked_info))?;
         let mut info_bytes = Vec::new();
-        unpack(info, unpacked_info, flags, &mut info_bytes)?;
+        unpack(info, unpacked_info, header_flags, &mut info_bytes)?;
         if flags & PADDED_BLOCKS != 0 {
             reader.align(16)?;
         }
 
         let mut info = Reader::new(&info_bytes);
-        info.take(16)?; // Content hash.
+        info.take(16)?; // Data hash. Unity leaves it zero and does not use it.
         let mut blocks = Vec::new();
         let mut total = 0u64;
         for _ in 0..info.u32_be()? {
@@ -80,6 +125,13 @@ impl Bundle {
                 packed: info.u32_be()?,
                 flags: u32::from(info.u16_be()?),
             };
+            // Unknown flags include vendor-specific encryption.
+            if block.flags & !(COMPRESSION_MASK | STREAMED) != 0 {
+                return Err(Error::Unsupported(format!(
+                    "block flags {:#x}",
+                    block.flags
+                )));
+            }
             total += u64::from(block.unpacked);
             limits.check_unpacked(total)?;
             blocks.push(block);
@@ -92,37 +144,247 @@ impl Bundle {
         }
 
         let mut files = Vec::new();
+        let mut previous_end = 0;
         for _ in 0..info.u32_be()? {
             let offset = info.u64_be()?;
             let size = info.u64_be()?;
             let flags = info.u32_be()?;
-            let path = info.cstr()?;
-            if offset
+            let path = text(&mut info)?;
+            let end = offset
                 .checked_add(size)
-                .is_none_or(|end| end > data.len() as u64)
-            {
-                return Err(Error::Malformed(format!("{path} is out of bounds")));
+                .filter(|end| *end <= data.len() as u64)
+                .ok_or_else(|| Error::Malformed(format!("{path} is out of bounds")))?;
+            // Overlaps would also let a small bundle grow without limit when written.
+            if offset < previous_end {
+                return Err(Error::Malformed(format!("{path} overlaps another file")));
             }
+            previous_end = end;
             files.push(BundleFile {
                 path,
                 flags,
-                offset: offset as usize,
-                size: size as usize,
+                data: FileData::Original(offset as usize..end as usize),
             });
         }
+        check_paths(&files)?;
         Ok(Self {
             format,
+            player_version,
             unity_version,
+            flags,
             files,
             data,
         })
     }
 
-    pub fn contents(&self, file: &BundleFile) -> &[u8] {
-        self.data
-            .get(file.offset..)
-            .and_then(|rest| rest.get(..file.size))
-            .unwrap_or_default()
+    /// Bytes of one of this bundle's own files.
+    pub fn contents<'a>(&'a self, file: &'a BundleFile) -> &'a [u8] {
+        self.stored(file).unwrap_or_default()
+    }
+
+    fn stored<'a>(&'a self, file: &'a BundleFile) -> Option<&'a [u8]> {
+        match &file.data {
+            FileData::Original(range) => self.data.get(range.clone()),
+            FileData::Replaced(bytes) => Some(bytes),
+        }
+    }
+
+    /// Replaces the contents of the file at `path`. The length may change.
+    pub fn replace(&mut self, path: &str, contents: Vec<u8>) -> Result<()> {
+        let file = self
+            .files
+            .iter_mut()
+            .find(|file| file.path == path)
+            .ok_or_else(|| Error::Malformed(format!("bundle has no file {path}")))?;
+        file.data = FileData::Replaced(contents);
+        Ok(())
+    }
+
+    /// Serializes the bundle. Everything but the compression is kept.
+    pub fn write(&self, compression: Compression) -> Result<Vec<u8>> {
+        check_format(self.format)?;
+        check_flags(self.format, self.flags)?;
+        check_paths(&self.files)?;
+        let contents = self
+            .files
+            .iter()
+            .map(|file| {
+                self.stored(file).ok_or_else(|| {
+                    Error::Malformed(format!("{} belongs to another bundle", file.path))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let (blocks, data) = match compression {
+            Compression::None => store(&contents)?,
+            Compression::Lz4 => compress(&contents)?,
+        };
+
+        let mut info = vec![0; 16]; // Data hash, zero as in Unity's own output.
+        info.extend(size_u32("block count", blocks.len())?.to_be_bytes());
+        for block in &blocks {
+            info.extend(block.unpacked.to_be_bytes());
+            info.extend(block.packed.to_be_bytes());
+            info.extend((block.flags as u16).to_be_bytes());
+        }
+        info.extend(size_u32("file count", self.files.len())?.to_be_bytes());
+        let mut offset = 0u64;
+        for (file, contents) in self.files.iter().zip(&contents) {
+            let size = contents.len() as u64;
+            info.extend(offset.to_be_bytes());
+            info.extend(size.to_be_bytes());
+            info.extend(file.flags.to_be_bytes());
+            push_text(&mut info, &file.path)?;
+            offset += size;
+        }
+        let unpacked_info = size_u32("block info", info.len())?;
+        let (info, info_compression) = match compression {
+            Compression::None => (info, 0),
+            Compression::Lz4 => pack_lz4(info),
+        };
+
+        let mut out = Vec::with_capacity(data.len() + info.len() + 256);
+        out.extend(Self::MAGIC);
+        out.extend(self.format.to_be_bytes());
+        push_text(&mut out, &self.player_version)?;
+        push_text(&mut out, &self.unity_version)?;
+        let size_at = out.len();
+        out.extend([0; 8]); // File size, filled in below.
+        out.extend(size_u32("block info", info.len())?.to_be_bytes());
+        out.extend(unpacked_info.to_be_bytes());
+        out.extend((self.flags | info_compression).to_be_bytes());
+        if self.format >= 7 {
+            pad(&mut out);
+        }
+        let info_at_end = self.flags & INFO_AT_END != 0;
+        if !info_at_end {
+            out.extend(&info);
+        }
+        if self.flags & PADDED_BLOCKS != 0 {
+            pad(&mut out);
+        }
+        out.extend(data);
+        if info_at_end {
+            out.extend(&info);
+        }
+        let size = (out.len() as u64).to_be_bytes();
+        if let Some(field) = out.get_mut(size_at..size_at + size.len()) {
+            field.copy_from_slice(&size);
+        }
+        Ok(out)
+    }
+}
+
+fn check_format(format: u32) -> Result<()> {
+    if !(6..=8).contains(&format) {
+        return Err(Error::Unsupported(format!("UnityFS format {format}")));
+    }
+    Ok(())
+}
+
+/// Accepts only flags whose effect on the layout is known.
+fn check_flags(format: u32, flags: u32) -> Result<()> {
+    let mut known = INFO_HAS_DIRECTORY | INFO_AT_END;
+    if format >= 7 {
+        known |= PADDED_BLOCKS;
+    }
+    if flags & INFO_HAS_DIRECTORY == 0 || flags & !known != 0 {
+        return Err(Error::Unsupported(format!(
+            "UnityFS format {format} with flags {flags:#x}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_paths(files: &[BundleFile]) -> Result<()> {
+    let mut seen = HashSet::new();
+    match files.iter().find(|file| !seen.insert(&file.path)) {
+        Some(file) => Err(Error::Malformed(format!("two files named {}", file.path))),
+        None => Ok(()),
+    }
+}
+
+/// Reads a string that must survive being written back.
+fn text(reader: &mut Reader) -> Result<String> {
+    let text = reader.cstr()?;
+    if text.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Error::Malformed(format!("{text:?} is not UTF-8")));
+    }
+    Ok(text)
+}
+
+fn push_text(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    if text.contains('\0') {
+        return Err(Error::Malformed(format!("{text:?} contains a null byte")));
+    }
+    out.extend(text.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+fn pad(out: &mut Vec<u8>) {
+    out.resize(out.len().next_multiple_of(16), 0);
+}
+
+fn size_u32(what: &str, size: usize) -> Result<u32> {
+    u32::try_from(size)
+        .map_err(|_| Error::LimitExceeded(format!("{what} {size} does not fit UnityFS")))
+}
+
+fn store(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
+    let data = contents.concat();
+    let blocks = data
+        .chunks(STREAMED_BLOCK)
+        .map(|chunk| {
+            let size = size_u32("block", chunk.len())?;
+            Ok(Block {
+                unpacked: size,
+                packed: size,
+                flags: STREAMED,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((blocks, data))
+}
+
+/// Compresses fixed-size chunks of the joined files, which chunks may span.
+fn compress(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
+    let mut blocks = Vec::new();
+    let mut data = Vec::new();
+    let mut flush = |chunk: Vec<u8>| -> Result<()> {
+        let unpacked = size_u32("block", chunk.len())?;
+        let (packed, flags) = pack_lz4(chunk);
+        blocks.push(Block {
+            unpacked,
+            packed: size_u32("block", packed.len())?,
+            flags,
+        });
+        data.extend(packed);
+        Ok(())
+    };
+    let mut chunk = Vec::with_capacity(LZ4_BLOCK);
+    for mut rest in contents.iter().copied() {
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(rest.len().min(LZ4_BLOCK - chunk.len()));
+            chunk.extend(head);
+            rest = tail;
+            if chunk.len() == LZ4_BLOCK {
+                flush(std::mem::replace(&mut chunk, Vec::with_capacity(LZ4_BLOCK)))?;
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        flush(chunk)?;
+    }
+    Ok((blocks, data))
+}
+
+/// Returns LZ4 data, or the input when LZ4 does not shrink it, and its type.
+fn pack_lz4(bytes: Vec<u8>) -> (Vec<u8>, u32) {
+    let packed = lz4_flex::block::compress(&bytes);
+    if packed.len() < bytes.len() {
+        (packed, LZ4)
+    } else {
+        (bytes, 0)
     }
 }
 
@@ -161,66 +423,372 @@ fn unpack(packed: &[u8], unpacked: u32, flags: u32, out: &mut Vec<u8>) -> Result
 mod tests {
     use super::*;
 
-    fn bundle(blocks: &[(u32, Vec<u8>, u16)], file_size: u64) -> Vec<u8> {
-        let mut info = vec![0; 16];
-        info.extend((blocks.len() as u32).to_be_bytes());
-        for (unpacked, packed, flags) in blocks {
-            info.extend(unpacked.to_be_bytes());
-            info.extend((packed.len() as u32).to_be_bytes());
-            info.extend(flags.to_be_bytes());
-        }
-        info.extend(1u32.to_be_bytes());
-        info.extend(0u64.to_be_bytes());
-        info.extend(file_size.to_be_bytes());
-        info.extend(4u32.to_be_bytes());
-        info.extend(b"CAB-test\0");
+    const PADDED: u32 = INFO_HAS_DIRECTORY | PADDED_BLOCKS;
+    /// Every supported format with every layout it allows.
+    const LAYOUTS: &[(u32, u32)] = &[
+        (6, INFO_HAS_DIRECTORY),
+        (6, INFO_HAS_DIRECTORY | INFO_AT_END),
+        (7, INFO_HAS_DIRECTORY),
+        (7, INFO_HAS_DIRECTORY | INFO_AT_END),
+        (7, PADDED),
+        (7, PADDED | INFO_AT_END),
+        (8, INFO_HAS_DIRECTORY),
+        (8, INFO_HAS_DIRECTORY | INFO_AT_END),
+        (8, PADDED),
+        (8, PADDED | INFO_AT_END),
+    ];
 
-        let mut out = Bundle::MAGIC.to_vec();
-        out.extend(6u32.to_be_bytes());
-        out.extend(b"5.x.x\x002019.4.28f1\0");
-        out.extend(0u64.to_be_bytes());
-        out.extend((info.len() as u32).to_be_bytes());
-        out.extend((info.len() as u32).to_be_bytes());
-        out.extend(0x40u32.to_be_bytes());
-        out.extend(info);
-        for (_, packed, _) in blocks {
-            out.extend(packed);
+    /// Hand-built input, independent of the writer.
+    struct Input<'a> {
+        format: u32,
+        flags: u32,
+        blocks: &'a [(u32, &'a [u8], u16)],
+        files: &'a [(u64, u64, &'a [u8])],
+        trailing: &'a [u8],
+    }
+
+    impl Default for Input<'_> {
+        fn default() -> Self {
+            Self {
+                format: 6,
+                flags: INFO_HAS_DIRECTORY,
+                blocks: &[(5, b"hello", 0)],
+                files: &[(0, 5, b"CAB-test")],
+                trailing: b"",
+            }
         }
-        out
+    }
+
+    impl Input<'_> {
+        fn bytes(&self) -> Vec<u8> {
+            let mut info = vec![0; 16];
+            info.extend((self.blocks.len() as u32).to_be_bytes());
+            for (unpacked, packed, flags) in self.blocks {
+                info.extend(unpacked.to_be_bytes());
+                info.extend((packed.len() as u32).to_be_bytes());
+                info.extend(flags.to_be_bytes());
+            }
+            info.extend((self.files.len() as u32).to_be_bytes());
+            for (offset, size, path) in self.files {
+                info.extend(offset.to_be_bytes());
+                info.extend(size.to_be_bytes());
+                info.extend(4u32.to_be_bytes());
+                info.extend(*path);
+                info.push(0);
+            }
+
+            let mut out = Bundle::MAGIC.to_vec();
+            out.extend(self.format.to_be_bytes());
+            out.extend(b"5.x.x\x002019.4.28f1\0");
+            let size_at = out.len();
+            out.extend(0u64.to_be_bytes());
+            out.extend((info.len() as u32).to_be_bytes());
+            out.extend((info.len() as u32).to_be_bytes());
+            out.extend(self.flags.to_be_bytes());
+            let pad = |out: &mut Vec<u8>| {
+                while !out.len().is_multiple_of(16) {
+                    out.push(0);
+                }
+            };
+            if self.format >= 7 {
+                pad(&mut out);
+            }
+            if self.flags & 0x80 == 0 {
+                out.extend(&info);
+            }
+            if self.flags & 0x200 != 0 {
+                pad(&mut out);
+            }
+            for (_, packed, _) in self.blocks {
+                out.extend(*packed);
+            }
+            if self.flags & 0x80 != 0 {
+                out.extend(&info);
+            }
+            let size = out.len() as u64;
+            out[size_at..size_at + 8].copy_from_slice(&size.to_be_bytes());
+            out.extend(self.trailing);
+            out
+        }
+
+        fn parse(&self) -> Result<Bundle> {
+            parse(&self.bytes())
+        }
+    }
+
+    fn parse(input: &[u8]) -> Result<Bundle> {
+        Bundle::parse(input, &Limits::default())
+    }
+
+    fn sample(format: u32, flags: u32, contents: &[&[u8]]) -> Bundle {
+        let files = contents
+            .iter()
+            .enumerate()
+            .map(|(index, contents)| BundleFile {
+                path: format!("CAB-{index}"),
+                flags: index as u32 * 4,
+                data: FileData::Replaced(contents.to_vec()),
+            });
+        Bundle {
+            format,
+            player_version: "5.x.x".into(),
+            unity_version: "2021.3.16f1".into(),
+            flags,
+            files: files.collect(),
+            data: Vec::new(),
+        }
+    }
+
+    /// Bytes LZ4 cannot shrink.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 1u32;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    /// `(unpacked, packed, flags)` of each block, for bundles with info first.
+    fn blocks(bundle: &[u8], compression: Compression) -> Vec<(u32, u32, u16)> {
+        let mut reader = Reader::new(bundle);
+        reader.take(12).unwrap();
+        reader.cstr().unwrap();
+        reader.cstr().unwrap();
+        assert_eq!(reader.u64_be().unwrap(), bundle.len() as u64);
+        let packed = reader.u32_be().unwrap();
+        let unpacked = reader.u32_be().unwrap();
+        assert!(packed <= unpacked);
+        let flags = reader.u32_be().unwrap();
+        if compression == Compression::None {
+            assert_eq!(flags & COMPRESSION_MASK, 0);
+        }
+        reader.align(16).unwrap();
+        let mut info = Vec::new();
+        let packed = reader.take(packed as usize).unwrap();
+        unpack(packed, unpacked, flags, &mut info).unwrap();
+        let mut info = Reader::new(&info);
+        assert_eq!(info.array::<16>().unwrap(), [0; 16]);
+        (0..info.u32_be().unwrap())
+            .map(|_| {
+                (
+                    info.u32_be().unwrap(),
+                    info.u32_be().unwrap(),
+                    info.u16_be().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_round_trip(bundle: &Bundle) {
+        for compression in [Compression::None, Compression::Lz4] {
+            let written = bundle.write(compression).unwrap();
+            assert_eq!(written, bundle.write(compression).unwrap());
+            let parsed = parse(&written).unwrap();
+            assert_eq!(parsed.format, bundle.format);
+            assert_eq!(parsed.player_version, bundle.player_version);
+            assert_eq!(parsed.unity_version, bundle.unity_version);
+            assert_eq!(parsed.flags, bundle.flags);
+            assert_eq!(parsed.files.len(), bundle.files.len());
+            for (new, old) in parsed.files.iter().zip(&bundle.files) {
+                assert_eq!((&new.path, new.flags), (&old.path, old.flags));
+                assert!(parsed.contents(new) == bundle.contents(old));
+            }
+            // A second generation, now backed by parsed data, is identical.
+            assert!(parsed.write(compression).unwrap() == written);
+        }
     }
 
     #[test]
     fn joins_blocks_with_different_compression() {
         let lz4 = lz4_flex::block::compress(b"world world world");
-        let input = bundle(&[(6, b"hello ".to_vec(), 0), (17, lz4, 3)], 23);
-        let parsed = Bundle::parse(&input, &Limits::default()).unwrap();
+        let lzma = [
+            0x5d, 0x0, 0x0, 0x80, 0x0, 0x0, 0x10, 0xe8, 0x3d, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x0,
+            0x0, 0x0,
+        ];
+        let parsed = Input {
+            blocks: &[(6, b"hello ", 0), (17, &lz4, 3), (3, &lzma, 0x41)],
+            files: &[(0, 26, b"CAB-test")],
+            ..Default::default()
+        }
+        .parse()
+        .unwrap();
         assert_eq!(parsed.unity_version, "2019.4.28f1");
+        assert_eq!(parsed.player_version, "5.x.x");
         assert_eq!(parsed.files[0].path, "CAB-test");
         assert_eq!(
             parsed.contents(&parsed.files[0]),
-            b"hello world world world"
+            b"hello world world world!!!"
         );
     }
 
     #[test]
-    fn every_truncation_is_an_error() {
-        let input = bundle(&[(5, b"hello".to_vec(), 0)], 5);
-        for len in 0..input.len() {
-            assert!(Bundle::parse(&input[..len], &Limits::default()).is_err());
+    fn reads_and_writes_every_layout() {
+        for &(format, flags) in LAYOUTS {
+            let input = Input {
+                format,
+                flags,
+                ..Default::default()
+            };
+            let parsed = input.parse().unwrap();
+            assert_eq!(parsed.contents(&parsed.files[0]), b"hello");
+            // The hand-built input uses block flags 0; ours marks it streamed.
+            let expected = Input {
+                blocks: &[(5, b"hello", 0x40)],
+                ..input
+            };
+            assert_eq!(parsed.write(Compression::None).unwrap(), expected.bytes());
+
+            let big = b"Unity ".repeat(50_000);
+            assert_round_trip(&sample(format, flags, &[&big, b"", &noise(300_000), b"x"]));
         }
     }
 
     #[test]
-    fn rejects_out_of_bounds_files() {
-        let input = bundle(&[(5, b"hello".to_vec(), 0)], 6);
-        let error = Bundle::parse(&input, &Limits::default()).unwrap_err();
-        assert!(matches!(error, Error::Malformed(_)));
+    fn writes_uncompressed_data_as_one_streamed_block() {
+        let bundle = sample(8, PADDED, &[&[7; 300_000], b"tail"]);
+        let written = bundle.write(Compression::None).unwrap();
+        assert_eq!(
+            blocks(&written, Compression::None),
+            [(300_004, 300_004, 0x40)]
+        );
+    }
+
+    #[test]
+    fn writes_lz4_chunks_and_stores_incompressible_ones() {
+        let mut contents = vec![7; LZ4_BLOCK];
+        contents.extend(noise(LZ4_BLOCK));
+        let bundle = sample(8, PADDED, &[&contents, &[7; 1000]]);
+        let written = bundle.write(Compression::Lz4).unwrap();
+        let chunk = LZ4_BLOCK as u32;
+        let [first, second, third] = blocks(&written, Compression::Lz4)[..] else {
+            panic!("expected three blocks")
+        };
+        assert!(first.0 == chunk && first.1 < chunk && first.2 == 2);
+        assert_eq!(second, (chunk, chunk, 0));
+        assert!(third.0 == 1000 && third.1 < 1000 && third.2 == 2);
+    }
+
+    #[test]
+    fn handles_sizes_around_the_chunk_size() {
+        for len in [0, 1, LZ4_BLOCK - 1, LZ4_BLOCK, LZ4_BLOCK + 1, 2 * LZ4_BLOCK] {
+            assert_round_trip(&sample(6, INFO_HAS_DIRECTORY, &[&vec![1; len]]));
+            assert_round_trip(&sample(8, PADDED, &[b"abc", &noise(len)]));
+        }
+        assert_round_trip(&sample(7, PADDED, &[]));
+        assert_round_trip(&sample(7, PADDED, &[b"", b""]));
+    }
+
+    #[test]
+    fn replaces_a_file_with_another_length() {
+        let original = sample(8, PADDED, &[b"first", b"second", b"third"]);
+        let written = original.write(Compression::Lz4).unwrap();
+        for new in [Vec::new(), b"2".to_vec(), noise(200_000)] {
+            let mut bundle = parse(&written).unwrap();
+            bundle.replace("CAB-1", new.clone()).unwrap();
+            assert_round_trip(&bundle);
+            let bundle = parse(&bundle.write(Compression::Lz4).unwrap()).unwrap();
+            let contents: Vec<_> = bundle.files.iter().map(|f| bundle.contents(f)).collect();
+            assert!(contents == [b"first", &new[..], b"third"]);
+        }
+        let mut bundle = parse(&written).unwrap();
+        assert!(bundle.replace("CAB-9", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn refuses_to_write_what_it_could_not_read() {
+        let valid = || sample(6, INFO_HAS_DIRECTORY, &[b"a", b"b"]);
+        let mut format = valid();
+        format.format = 9;
+        let mut flags = valid();
+        flags.flags |= PADDED_BLOCKS;
+        let mut null = valid();
+        null.unity_version = "2019\0".into();
+        let mut duplicate = valid();
+        duplicate.files[1].path = "CAB-0".into();
+        let mut foreign = valid();
+        foreign.files[0].data = FileData::Original(0..1);
+        for bundle in [format, flags, null, duplicate, foreign] {
+            assert!(bundle.write(Compression::None).is_err());
+        }
+        assert!(size_u32("x", u32::MAX as usize).is_ok());
+        assert!(matches!(
+            size_u32("x", u32::MAX as usize + 1),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        for &(format, flags) in LAYOUTS {
+            let input = Input {
+                format,
+                flags,
+                ..Default::default()
+            }
+            .bytes();
+            for len in 0..input.len() {
+                assert!(parse(&input[..len]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn finds_info_at_the_end_despite_trailing_bytes() {
+        let parsed = Input {
+            flags: INFO_HAS_DIRECTORY | INFO_AT_END,
+            trailing: b"junk",
+            ..Default::default()
+        }
+        .parse()
+        .unwrap();
+        assert_eq!(parsed.contents(&parsed.files[0]), b"hello");
+    }
+
+    #[test]
+    fn rejects_bad_file_lists() {
+        let lists: &[&[(u64, u64, &[u8])]] = &[
+            &[(0, 6, b"past the end")],
+            &[(u64::MAX, 2, b"overflow")],
+            &[(0, 5, b"a"), (0, 5, b"overlap")],
+            &[(0, 2, b"same"), (2, 2, b"same")],
+            &[(0, 5, b"not utf-8 \xff")],
+        ];
+        for files in lists {
+            let input = Input {
+                files,
+                ..Default::default()
+            };
+            assert!(matches!(input.parse(), Err(Error::Malformed(_))));
+        }
+    }
+
+    #[test]
+    fn rejects_flags_it_does_not_understand() {
+        for (format, flags) in [(6, 0), (6, 0x240), (8, 0x140), (8, 0x440), (9, 0x40)] {
+            let input = Input {
+                format,
+                flags,
+                ..Default::default()
+            };
+            assert!(matches!(input.parse(), Err(Error::Unsupported(_))));
+        }
+        let encrypted = Input {
+            blocks: &[(5, b"hello", 0x100)],
+            ..Default::default()
+        };
+        assert!(matches!(encrypted.parse(), Err(Error::Unsupported(_))));
     }
 
     #[test]
     fn rejects_bombs_before_unpacking() {
-        let input = bundle(&[(u32::MAX, vec![0], 3)], 0);
-        let error = Bundle::parse(&input, &Limits::default()).unwrap_err();
-        assert!(matches!(error, Error::LimitExceeded(_)));
+        let input = Input {
+            blocks: &[(u32::MAX, &[0], 3)],
+            ..Default::default()
+        };
+        assert!(matches!(input.parse(), Err(Error::LimitExceeded(_))));
     }
 }
