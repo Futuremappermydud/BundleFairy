@@ -1,0 +1,10 @@
+# Unity regenerates everything here except the sources below.
+/*
+!/.gitignore
+!/Assets/
+!/Packages/
+/Packages/*
+!/Packages/manifest.json
+!/ProjectSettings/
+/ProjectSettings/*
+!/ProjectSettings/ProjectVersion.txt

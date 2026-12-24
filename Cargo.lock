@@ -1006,7 +1006,9 @@ dependencies = [
  "bundle-fairy",
  "md-5",
  "serde",
+ "serde_json",
  "toml",
+ "zip",
 ]
 
 [[package]]

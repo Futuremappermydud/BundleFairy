@@ -1,3 +1,5 @@
+mod unity;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -32,7 +34,8 @@ fn main() -> Result<()> {
         ["corpus", "fetch"] => for_each_asset(fetch),
         ["corpus", "check"] => for_each_asset(check),
         ["ffi"] => ffi(),
-        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi>"),
+        ["unity", rest @ ..] => unity::run(rest),
+        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi | unity>"),
     }
 }
 
