@@ -69,4 +69,28 @@ There are no geometry or compute programs. The counts below are unique programs.
 `cargo xtask dxbc` prints all of these except the stereo count, which needs Unity's
 metadata.
 
+**Loading in Unity**
+
+Measured with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor on
+macOS (Metal). The 68 files hold 82 bundles.
+
+| Unity version | Windows | Android |
+| --- | --- | --- |
+| 2017.3.0f3 | 1 of 1 | |
+| 2018.1.6f1 | 25 of 25 | |
+| 2018.4.14f1 | 1 of 1 | |
+| 2019.3.1f1 | 1 of 1 | |
+| 2019.3.2f1 | 1 of 1 | |
+| 2019.3.15f1 | 33 of 33 | 14 of 14 |
+| 2021.3.16f1 | 5 of 5 | |
+| 6000.0.40f1 | 1 of 1 | |
+
+- All 82 load, and their saber prefabs instantiate, with no errors logged. This does
+  not show that they render.
+- Two bundles (4388 and 5656) log a warning that a texture wrap mode is not supported
+  on this GPU.
+- All 82 have missing scripts, as expected without game code.
+- No shader runs its own code here. Of 409 shaders in the bundles, 98 count as
+  supported, and all 98 name a fallback.
+
 **Gaps:** no URP references, and only sabers have been examined.

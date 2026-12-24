@@ -3,7 +3,7 @@
 Each milestone ends with something people can use. Sabers come first.
 
 - [x] **0. Foundation.** Workspace, heads, corpus, bundle inspection.
-- [ ] **1. Round trip.** Read type trees and objects, write bundles. *Done when* every
+- [x] **1. Round trip.** Read type trees and objects, write bundles. *Done when* every
       corpus bundle is rewritten, reads back equal, and loads in Unity.
 - [ ] **2. SP to SPI on PC.** DXBC decoder, IR, stereo pass, DXBC writer. First because
       almost the whole catalogue is SP. *Done when* corpus sabers render correctly in
@@ -16,8 +16,9 @@ Each milestone ends with something people can use. Sabers come first.
 
 **Test harness, alongside 1 to 3.** Start with a small Unity scene that renders a
 bundle to images on a Mac. Then try the PC game under CrossOver and the Quest build
-under emulation. It is not known whether emulation supports multiview, so plan on a
-headset for final checks.
+under emulation. Outside Unity, a Mac can already run the corpus's D3D11 and GLES3
+multiview shaders (see `harness/README.md`), so image tests need not wait for either.
+Final checks still need a headset.
 
 ## Open questions
 

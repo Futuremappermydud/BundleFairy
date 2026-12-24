@@ -1,29 +1,87 @@
-use std::io::{Cursor, Read};
+use std::{
+    fs,
+    io::{Cursor, Read},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, ensure};
 use bundle_fairy::Limits;
-use bundle_fairy_unity::{Bundle, Compression};
+use bundle_fairy_unity::{Bundle, Compression, SerializedFile};
 use zip::ZipArchive;
 
 /// Writes every bundle in an asset both ways, checks that reading it back
 /// changes nothing, and returns the number of bundles.
 pub fn check(asset: &[u8]) -> Result<usize> {
+    let bundles = bundles(asset)?;
+    for (name, bundle) in &bundles {
+        check_bundle(bundle).with_context(|| name.clone())?;
+    }
+    Ok(bundles.len())
+}
+
+fn dir(kind: &str) -> PathBuf {
+    crate::root().join("target/rewrite").join(kind)
+}
+
+/// Empties the folders that [`save`] fills.
+pub fn prepare() -> Result<()> {
+    for kind in ["original", "none", "lz4"] {
+        let dir = dir(kind);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+    }
+    Ok(())
+}
+
+/// Saves an asset's bundles beside versions in which every object was decoded
+/// and written again, for `cargo xtask unity compare`.
+pub fn save(id: u32, asset: &[u8]) -> Result<()> {
+    let limits = Limits::default();
+    for (index, (name, original)) in bundles(asset)?.into_iter().enumerate() {
+        let mut bundle = Bundle::parse(&original, &limits).with_context(|| name)?;
+        let mut rebuilt = Vec::new();
+        for entry in &bundle.files {
+            if entry.flags & crate::serialized::IS_SERIALIZED == 0 {
+                continue;
+            }
+            let input = bundle.contents(entry);
+            let source = SerializedFile::parse(input, &limits)?;
+            let mut file = source.clone();
+            for object in &source.objects {
+                file.replace_object(object.path_id, &source.read_object(object, &limits)?)?;
+            }
+            rebuilt.push((entry.path.clone(), file.write()?));
+        }
+        ensure!(!rebuilt.is_empty(), "bundle has no serialized file");
+        for (path, bytes) in rebuilt {
+            bundle.replace(&path, bytes)?;
+        }
+        let file = format!("{id}-{index}.bundle");
+        fs::write(dir("original").join(&file), original)?;
+        fs::write(dir("none").join(&file), bundle.write(Compression::None)?)?;
+        fs::write(dir("lz4").join(&file), bundle.write(Compression::Lz4)?)?;
+    }
+    Ok(())
+}
+
+/// The bundles in an asset, with their names if it is an archive.
+fn bundles(asset: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     if asset.starts_with(Bundle::MAGIC) {
-        check_bundle(asset)?;
-        return Ok(1);
+        return Ok(vec![(String::new(), asset.to_vec())]);
     }
     let mut archive = ZipArchive::new(Cursor::new(asset))?;
-    let mut count = 0;
+    let mut found = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         if bytes.starts_with(Bundle::MAGIC) {
-            check_bundle(&bytes).with_context(|| entry.name().to_owned())?;
-            count += 1;
+            found.push((entry.name().to_owned(), bytes));
         }
     }
-    Ok(count)
+    Ok(found)
 }
 
 fn check_bundle(input: &[u8]) -> Result<()> {

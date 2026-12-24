@@ -9,6 +9,11 @@ cargo test --workspace
 cargo xtask ffi            # C++ smoke test
 cargo xtask corpus fetch   # once; downloads real assets from BeatMods
 cargo xtask corpus check   # after any parser or converter change
+
+# After any change to how bundles are written; needs Unity, see harness/README.md
+cargo xtask corpus rewrite
+cargo xtask unity compare target/rewrite/original target/rewrite/lz4
+cargo xtask unity compare target/rewrite/original target/rewrite/none
 ```
 
 ## Rules

@@ -1008,6 +1008,7 @@ dependencies = [
  "bundle-fairy-unity",
  "md-5",
  "serde",
+ "serde_json",
  "toml",
  "zip",
 ]

@@ -1,6 +1,7 @@
 mod dxbc;
 mod rewrite;
 mod serialized;
+mod unity;
 
 use std::{
     env, fs,
@@ -40,8 +41,15 @@ fn main() -> Result<()> {
             result
         }
         ["ffi"] => ffi(),
+        ["corpus", "rewrite"] => {
+            rewrite::prepare()?;
+            for_each_asset(|asset| rewrite::save(asset.id, &verified(asset)?))
+        }
         ["dxbc", dir] => dxbc::check(Path::new(dir)),
-        _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi | dxbc DIR>"),
+        ["unity", rest @ ..] => unity::run(rest),
+        _ => bail!(
+            "usage: cargo xtask <corpus fetch | corpus check | corpus rewrite | ffi | dxbc DIR | unity>"
+        ),
     }
 }
 

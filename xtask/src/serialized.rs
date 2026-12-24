@@ -11,7 +11,7 @@ use bundle_fairy_unity::{Bundle, SerializedFile, write_value};
 use zip::ZipArchive;
 
 /// Set on a bundle entry that is a serialized file.
-const IS_SERIALIZED: u32 = 4;
+pub const IS_SERIALIZED: u32 = 4;
 
 static FILES: AtomicUsize = AtomicUsize::new(0);
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
