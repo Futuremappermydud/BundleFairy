@@ -1,0 +1,515 @@
+//! Lowering is tested from bytecode, and the passes through the GLSL they lead
+//! to. That the images are right is checked by `cargo xtask render quest`.
+
+use bundle_fairy_core::Error;
+
+use super::*;
+use crate::{
+    dxbc::{
+        self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout, SignatureSemantic,
+    },
+    glsl::{self, Options},
+    sm5::{
+        Component, ComponentMask, Components, Declaration, Index, Instruction, MinPrecision,
+        Opcode, Operand, OperandKind, Operation, Program, RegisterFile, System, SystemName,
+        SystemValue, TessDomain, TessOutput,
+    },
+};
+
+const FLOAT4: Type = Type::new(Scalar::Float, 4);
+const NAMES: CameraNames = CameraNames {
+    matrices: &[("unity_MatrixVP", "unity_StereoMatrixVP")],
+    position: "_WorldSpaceCameraPos",
+    eye: "unity_StereoEyeIndex",
+};
+const MULTIVIEW: Options = Options {
+    es31: false,
+    multiview: true,
+};
+
+fn operand(file: RegisterFile, indices: &[u32], components: Components) -> Operand {
+    Operand {
+        kind: OperandKind::Register {
+            file,
+            indices: indices.iter().copied().map(Index::Immediate).collect(),
+        },
+        components,
+        negate: false,
+        absolute: false,
+        precision: MinPrecision::Default,
+    }
+}
+
+fn all(file: RegisterFile, indices: &[u32]) -> Operand {
+    operand(file, indices, Components::Swizzle(Component::ALL))
+}
+
+fn one(file: RegisterFile, indices: &[u32], component: Component) -> Operand {
+    operand(file, indices, Components::Swizzle([component; 4]))
+}
+
+fn to(file: RegisterFile, number: u32) -> Operand {
+    operand(file, &[number], Components::Mask(ComponentMask::ALL))
+}
+
+fn operation(opcode: Opcode, operands: Vec<Operand>) -> Instruction {
+    Instruction::Operation(Operation::new(opcode, operands))
+}
+
+fn signature(items: &[(&str, SignatureSemantic)]) -> Vec<u8> {
+    let elements = items
+        .iter()
+        .zip(0..)
+        .map(|((name, system), register)| SignatureElement {
+            name: (*name).into(),
+            index: 0,
+            system: *system,
+            component: ComponentType::Float,
+            register: Some(register),
+            mask: ComponentMask::ALL,
+            usage: ComponentMask::ALL,
+            stream: 0,
+            precision: MinPrecision::Default,
+        });
+    Signature {
+        layout: SignatureLayout::Basic,
+        elements: elements.collect(),
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn tessellation_uses_the_vertex_value_at_each_corner() {
+    use RegisterFile::{
+        Input, InputControlPoint, InputDomainPoint, InputPatchConstant, Output, Temp,
+    };
+    let shader = |stage, inputs, outputs, instructions| {
+        let program = Program {
+            stage,
+            major: 5,
+            minor: 0,
+            instructions,
+        }
+        .encode()
+        .unwrap();
+        dxbc::build(&[
+            Chunk {
+                tag: *b"ISGN",
+                data: &signature(inputs),
+            },
+            Chunk {
+                tag: *b"OSGN",
+                data: &signature(outputs),
+            },
+            Chunk {
+                tag: *b"SHEX",
+                data: &program,
+            },
+        ])
+        .unwrap()
+    };
+    let control = &[("TEXCOORD", SignatureSemantic::None)];
+    let position = &[("SV_POSITION", SignatureSemantic::Position)];
+    let vertex = shader(
+        Stage::Vertex,
+        &[("POSITION", SignatureSemantic::None)],
+        control,
+        vec![
+            operation(
+                Opcode::Add,
+                vec![to(Output, 0), all(Input, &[0]), all(Input, &[0])],
+            ),
+            operation(Opcode::Ret, vec![]),
+        ],
+    );
+    let hull = shader(
+        Stage::Hull,
+        &[],
+        &[],
+        vec![
+            Instruction::Declaration(Declaration::InputControlPoints(3)),
+            Instruction::Declaration(Declaration::OutputControlPoints(3)),
+            Instruction::Declaration(Declaration::TessDomain(TessDomain::Tri)),
+            Instruction::Declaration(Declaration::TessOutput(TessOutput::TriangleCw)),
+        ],
+    );
+    let domain = |weight, final_value| {
+        shader(
+            Stage::Domain,
+            control,
+            position,
+            vec![
+                Instruction::Declaration(Declaration::InputControlPoints(3)),
+                Instruction::Declaration(Declaration::TessDomain(TessDomain::Tri)),
+                operation(
+                    Opcode::Mul,
+                    vec![
+                        to(Temp, 0),
+                        all(InputControlPoint, &[0, 0]),
+                        one(InputDomainPoint, &[], Component::X),
+                    ],
+                ),
+                operation(
+                    Opcode::Mad,
+                    vec![
+                        to(Temp, 0),
+                        all(InputControlPoint, &[1, 0]),
+                        one(InputDomainPoint, &[], weight),
+                        all(Temp, &[0]),
+                    ],
+                ),
+                operation(
+                    Opcode::Mad,
+                    vec![
+                        to(Temp, 0),
+                        all(InputControlPoint, &[2, 0]),
+                        one(InputDomainPoint, &[], Component::Z),
+                        all(Temp, &[0]),
+                    ],
+                ),
+                operation(Opcode::Mov, vec![to(Output, 0), final_value]),
+                operation(Opcode::Ret, vec![]),
+            ],
+        )
+    };
+    let compose = |domain: &[u8]| {
+        lower_tessellation(
+            &StageInput {
+                container: &vertex,
+                ..StageInput::default()
+            },
+            &StageInput {
+                container: &hull,
+                ..StageInput::default()
+            },
+            &StageInput {
+                container: domain,
+                ..StageInput::default()
+            },
+        )
+    };
+    let module = compose(&domain(Component::Y, all(Temp, &[0]))).unwrap();
+    let [
+        Statement::Assign {
+            place: control,
+            value:
+                Expr {
+                    kind: ExprKind::Binary(Binary::Add, ..),
+                    ..
+                },
+            ..
+        },
+        Statement::Assign {
+            place: interpolated,
+            value:
+                Expr {
+                    kind: ExprKind::Read(read_control),
+                    ..
+                },
+            ..
+        },
+        Statement::Assign {
+            place: Place::Position,
+            value:
+                Expr {
+                    kind: ExprKind::Read(read_interpolated),
+                    ..
+                },
+            ..
+        },
+        Statement::Return,
+    ] = module.body.as_slice()
+    else {
+        panic!("unexpected vertex composition: {:?}", module.body)
+    };
+    assert_eq!(control, read_control);
+    assert_eq!(interpolated, read_interpolated);
+    assert_ne!(control, interpolated);
+    for domain in [
+        domain(Component::X, all(Temp, &[0])),
+        domain(Component::Y, all(InputPatchConstant, &[0])),
+    ] {
+        assert!(matches!(compose(&domain), Err(Error::Unsupported(_))));
+    }
+}
+
+/// A vertex program that multiplies a position by the matrix in rows 17 to 20
+/// and leaves the result in `r0`, followed by `code`.
+fn vertex(code: Vec<Instruction>) -> Vec<u8> {
+    let (temp, buffer) = (RegisterFile::Temp, RegisterFile::ConstantBuffer);
+    let input = |component| one(RegisterFile::Input, &[0], component);
+    let mut instructions = vec![
+        Instruction::Declaration(Declaration::Output {
+            register: to(RegisterFile::Output, 0),
+            system: Some(SystemValue {
+                system: System::Interpreted,
+                name: SystemName::Position,
+            }),
+        }),
+        operation(
+            Opcode::Mul,
+            vec![to(temp, 0), input(Component::Y), all(buffer, &[0, 18])],
+        ),
+        operation(
+            Opcode::Mad,
+            vec![
+                to(temp, 0),
+                all(buffer, &[0, 17]),
+                input(Component::X),
+                all(temp, &[0]),
+            ],
+        ),
+        operation(
+            Opcode::Mad,
+            vec![
+                to(temp, 0),
+                all(buffer, &[0, 19]),
+                input(Component::Z),
+                all(temp, &[0]),
+            ],
+        ),
+        operation(
+            Opcode::Add,
+            vec![to(temp, 0), all(temp, &[0]), all(buffer, &[0, 20])],
+        ),
+        operation(
+            Opcode::Mov,
+            vec![to(RegisterFile::Output, 0), all(temp, &[0])],
+        ),
+    ];
+    instructions.extend(code);
+    instructions.push(operation(Opcode::Ret, vec![]));
+    let program = Program {
+        stage: Stage::Vertex,
+        major: 4,
+        minor: 0,
+        instructions,
+    };
+    let chunk = |tag: &[u8; 4], data| Chunk { tag: *tag, data };
+    dxbc::build(&[
+        chunk(
+            b"ISGN",
+            &signature(&[("POSITION", SignatureSemantic::None)]),
+        ),
+        chunk(
+            b"OSGN",
+            &signature(&[
+                ("SV_POSITION", SignatureSemantic::Position),
+                ("TEXCOORD", SignatureSemantic::None),
+            ]),
+        ),
+        chunk(b"SHDR", &program.encode().unwrap()),
+    ])
+    .unwrap()
+}
+
+fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
+    lower(&StageInput {
+        container,
+        buffers: vec![BufferLayout {
+            slot: 0,
+            name: "UnityPerFrame".into(),
+            members: vec![MemberLayout {
+                name: "unity_MatrixVP".into(),
+                offset: 17 * 16,
+                scalar: Scalar::Float,
+                columns: 4,
+                is_matrix: true,
+                array_size: 0,
+            }],
+            element_rows: None,
+        }],
+        resources: Vec::new(),
+        projections: &["unity_MatrixVP"],
+    })
+}
+
+/// Copies `r0` to the second output. `component` picks what it repeats.
+fn export(component: Component) -> Instruction {
+    operation(
+        Opcode::Mov,
+        vec![
+            to(RegisterFile::Output, 1),
+            one(RegisterFile::Temp, &[0], component),
+        ],
+    )
+}
+
+fn fragment() -> Module {
+    Module {
+        stage: Stage::Pixel,
+        inputs: vec![varying("TEXCOORD")],
+        outputs: vec![varying("SV_TARGET")],
+        uniforms: Vec::new(),
+        blocks: Vec::new(),
+        textures: Vec::new(),
+        buffers: Vec::new(),
+        immediates: Vec::new(),
+        indexable: Vec::new(),
+        body: vec![assign(Expr::read(Place::Input(0), FLOAT4))],
+        uses_clip_space: false,
+        is_direct3d_position: false,
+    }
+}
+
+fn varying(name: &str) -> Varying {
+    Varying {
+        name: name.into(),
+        index: 0,
+        ty: FLOAT4,
+        flat: false,
+        centroid: false,
+    }
+}
+
+fn assign(value: Expr) -> Statement {
+    Statement::Assign {
+        place: Place::Output(0),
+        components: vec![0, 1, 2, 3],
+        value,
+    }
+}
+
+fn for_quest(mut module: Module) -> Module {
+    direct3d_clip_space(&mut module, &["unity_MatrixVP"], "_ProjectionParams");
+    multiview(&mut module, &NAMES, |name| name == "_GrabTexture").unwrap();
+    module
+}
+
+fn source(vertex: &Module, fragment: &Module) -> String {
+    glsl::write(vertex, fragment, MULTIVIEW).unwrap().source
+}
+
+#[test]
+fn reads_the_matrix_of_the_eye_being_drawn() {
+    let module = lowered(&vertex(vec![export(Component::X)])).unwrap();
+    assert!(!module.uses_clip_space);
+    let module = for_quest(module);
+    assert!(module.uniforms.is_empty());
+    let source = source(&module, &fragment());
+    assert!(source.contains("GL_OVR_multiview2"), "{source}");
+    assert!(source.contains("unity_StereoMatrixVP["), "{source}");
+    // The matrices are OpenGL's, and so is the position.
+    assert!(!source.contains("bf_toDirect3d"), "{source}");
+}
+
+#[test]
+fn programs_that_use_clip_space_get_that_of_direct3d() {
+    for component in [Component::Y, Component::Z] {
+        let module = lowered(&vertex(vec![export(component)])).unwrap();
+        assert!(module.uses_clip_space, "{component:?}");
+        let module = for_quest(module);
+        assert!(module.is_direct3d_position);
+        let source = source(&module, &fragment());
+        assert!(source.contains("bf_toDirect3d("), "{source}");
+    }
+}
+
+#[test]
+fn flips_projection_parameters() {
+    let mut module = fragment();
+    module.uniforms.push(Uniform {
+        name: "_ProjectionParams".into(),
+        scalar: Scalar::Float,
+        columns: 4,
+        is_matrix: false,
+        array_size: 0,
+    });
+    let place = Place::Uniform {
+        uniform: 0,
+        row: None,
+    };
+    module.body = vec![assign(Expr::read(place, FLOAT4))];
+    let module = for_quest(module);
+    let Some(Statement::Assign { value, .. }) = module.body.first() else {
+        panic!("no assignment");
+    };
+    let ExprKind::Binary(Binary::Multiply, _, factor) = &value.kind else {
+        panic!("not multiplied: {value:?}");
+    };
+    let expected = [-1.0f32, 1.0, 1.0, 1.0].map(f32::to_bits).to_vec();
+    assert_eq!(factor.kind, ExprKind::Literal(expected));
+}
+
+fn sampling(name: &str, shape: TextureShape, mode: SampleMode) -> Module {
+    let shadow = matches!(mode, SampleMode::Compare(_));
+    let width = if shape == TextureShape::Cube { 3 } else { 2 };
+    let components: Vec<u8> = (0..width).collect();
+    let mut module = fragment();
+    module.textures.push(Texture {
+        name: name.into(),
+        shape,
+        shadow,
+    });
+    let sample = Sample {
+        texture: 0,
+        coordinates: Expr::read(Place::Input(0), FLOAT4).swizzle(&components),
+        mode,
+        offset: None,
+    };
+    let result = if shadow { 1 } else { 4 };
+    let sample = Expr::new(Scalar::Float, result, ExprKind::Sample(Box::new(sample)));
+    module.body = vec![assign(if shadow { sample.splat(4) } else { sample })];
+    module
+}
+
+#[test]
+fn only_point_light_shadows_are_reversed_in_the_shader() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let depth = || SampleMode::Compare(Expr::float(0.25));
+    let cube = for_quest(sampling("_ShadowMapTexture", TextureShape::Cube, depth()));
+    assert!(source(&vertex, &cube).contains("(1.0 - 0.25)"));
+    let flat = for_quest(sampling("_ShadowMapTexture", TextureShape::D2, depth()));
+    assert!(!source(&vertex, &flat).contains("1.0 - 0.25"));
+}
+
+#[test]
+fn screen_textures_get_a_layer_for_each_eye() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let sample = |name| {
+        let module = sampling(name, TextureShape::D2, SampleMode::Implicit);
+        source(&vertex, &for_quest(module))
+    };
+    assert!(sample("_GrabTexture").contains("sampler2DArray _GrabTexture"));
+    assert!(sample("_MainTex").contains("sampler2D _MainTex"));
+}
+
+#[test]
+fn stages_must_agree() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let mut wrong = fragment();
+    wrong.inputs[0].ty = Type::new(Scalar::Int, 4);
+    let result = glsl::write(&vertex, &wrong, MULTIVIEW);
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+}
+
+#[test]
+fn camera_values_of_an_unexpected_shape_are_refused() {
+    let mut module = fragment();
+    module.uniforms.push(Uniform {
+        name: "unity_MatrixVP".into(),
+        scalar: Scalar::Float,
+        columns: 4,
+        is_matrix: false,
+        array_size: 0,
+    });
+    let result = multiview(&mut module, &NAMES, |_| false);
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+}
+
+#[test]
+fn never_panics_on_damaged_input() {
+    let good = vertex(vec![export(Component::Y)]);
+    for index in 0..good.len() {
+        for flip in [0x01, 0x80, 0xff] {
+            let mut bad = good.clone();
+            bad[index] ^= flip;
+            // Names and types may no longer fit, but nothing may crash.
+            if let Ok(module) = lowered(&bad) {
+                let _ = glsl::write(&module, &fragment(), MULTIVIEW);
+            }
+        }
+        let _ = lowered(&good[..index]);
+    }
+}

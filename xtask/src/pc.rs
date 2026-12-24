@@ -1,0 +1,165 @@
+//! Converts the Quest half of each `.whacker` for PC and compares the result
+//! with the PC half that Unity made from the same project.
+
+#![allow(clippy::indexing_slicing)]
+
+use std::{fs, path::PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use bundle_fairy::{Limits, Platform, TargetProfile, convert};
+use bundle_fairy_unity::{Bundle, SerializedFile, Value};
+
+use crate::quest::{
+    TEXTURES, check_archive, count, half, note, number, pixels, psnr, text, without,
+};
+
+const SHADER: i32 = 48;
+const ASSET_BUNDLE: i32 = 142;
+const TARGETS: [&str; 2] = ["pc-birp-spi", "pc-birp-sp"];
+
+pub fn dir() -> PathBuf {
+    crate::root().join("target/pc")
+}
+
+pub fn prepare() -> Result<()> {
+    let dir = dir();
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+/// Assets without a Quest half are converted to Quest first.
+pub fn check(id: u32, asset: &[u8]) -> Result<()> {
+    let limits = Limits::default();
+    let save =
+        |kind: &str, bundle: &[u8]| fs::write(dir().join(format!("{id}-{kind}.bundle")), bundle);
+    let unity = half(asset, Platform::Windows)?;
+    let has_quest = half(asset, Platform::Android)?.is_some();
+    let input = if has_quest {
+        without(asset, Platform::Windows)?
+    } else {
+        let quest = TargetProfile::by_id("quest-birp-multiview")?;
+        without(&convert(asset, quest, &limits)?.bytes, Platform::Windows)?
+    };
+    let quest = half(&input, Platform::Android)?.context("no Quest bundle")?;
+    save("quest", &quest)?;
+    // Without a Quest half by Unity there is nothing to compare metadata with.
+    let unity = unity.filter(|_| has_quest);
+    if let Some(unity) = &unity {
+        save("unity", unity)?;
+    }
+    let from = if has_quest {
+        "Unity's Quest"
+    } else {
+        "our own Quest"
+    };
+    for target in TARGETS {
+        let profile = TargetProfile::by_id(target)?;
+        let output = match convert(&input, profile, &limits) {
+            Ok(output) => output,
+            Err(error) => {
+                note(format!("{id} {target} refused: {error}"));
+                count(format!("{target} from {from}: refused"));
+                continue;
+            }
+        };
+        ensure!(
+            convert(&input, profile, &limits)?.bytes == output.bytes,
+            "output is not deterministic"
+        );
+        check_archive(&input, &output.bytes)?;
+        let ours = half(&output.bytes, Platform::Windows)?.context("no PC bundle")?;
+        save(target, &ours)?;
+        if let Some(unity) = &unity {
+            compare(id, &quest, &ours, unity).with_context(|| target)?;
+        }
+        count(format!("{target} from {from}: converted"));
+    }
+    Ok(())
+}
+
+fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {
+    let limits = Limits::default();
+    let bundles = [
+        Bundle::parse(quest, &limits)?,
+        Bundle::parse(ours, &limits)?,
+        Bundle::parse(unity, &limits)?,
+    ];
+    let mut files = Vec::new();
+    for bundle in &bundles {
+        let entry = bundle.files.iter().find(|entry| entry.flags & 4 != 0);
+        let entry = entry.context("no serialized file")?;
+        files.push(SerializedFile::parse(bundle.contents(entry), &limits)?);
+    }
+    let [_, ours, unity] = files.as_slice() else {
+        bail!("expected three files");
+    };
+    ensure!(ours.raw_target == unity.raw_target, "target differs");
+    ensure!(ours.types == unity.types, "types differ");
+    for object in &unity.objects {
+        let class = unity.object_type(object)?.class_id;
+        let mut values = Vec::new();
+        for file in &files {
+            let object = file.object(object.path_id).context("missing object")?;
+            values.push(file.read_object(object, &limits)?);
+        }
+        if class == SHADER {
+            continue;
+        }
+        if TEXTURES.contains(&class) {
+            let name = text(values[0].get("m_Name"));
+            let formats = [
+                number(&values[1], "m_TextureFormat")?,
+                number(&values[2], "m_TextureFormat")?,
+            ];
+            count(format!(
+                "textures: format {} for Unity's {}",
+                formats[0], formats[1]
+            ));
+            let mut decoded = Vec::new();
+            for (bundle, value) in bundles.iter().zip(&values) {
+                decoded.push(pixels(bundle, value)?);
+            }
+            let (before, after) = (
+                psnr(&decoded[0], &decoded[2]),
+                psnr(&decoded[1], &decoded[2]),
+            );
+            count(match before - after {
+                loss if loss <= 1.0 => {
+                    "textures: within 1 dB of the Quest one's distance to Unity's"
+                }
+                loss if loss <= 3.0 => "textures: 1 to 3 dB further than the Quest one",
+                _ => "textures: over 3 dB further than the Quest one",
+            });
+            if after < 30.0 {
+                note(format!(
+                    "{id} texture {name}: {after:.1} dB, Quest {before:.1} dB"
+                ));
+            }
+            for value in &mut values {
+                for field in ["m_TextureFormat", "m_CompleteImageSize", "image data"] {
+                    *value.field_mut(field)? = Value::Bool(false);
+                }
+            }
+        }
+        for value in &mut values {
+            if let Some(stream) = value.get_mut("m_StreamData") {
+                *stream = Value::Bool(false);
+            }
+            if class == ASSET_BUNDLE {
+                for field in ["m_Name", "m_AssetBundleName"] {
+                    *value.field_mut(field)? = Value::Bool(false);
+                }
+            }
+        }
+        ensure!(
+            values[1] == values[2],
+            "object {} of class {class} differs",
+            object.path_id
+        );
+        count("objects equal to Unity's");
+    }
+    Ok(())
+}

@@ -241,6 +241,118 @@ impl<'a> SerializedFile<'a> {
         BuildTarget::from_raw(self.raw_target)
     }
 
+    /// Removes an object and returns whether it was present.
+    pub fn remove_object(&mut self, path_id: i64) -> bool {
+        let before = self.objects.len();
+        self.objects.retain(|object| object.path_id != path_id);
+        self.objects.len() != before
+    }
+
+    /// Adds an owned object with the supplied type index.
+    pub fn add_object(&mut self, path_id: i64, type_index: usize, data: Vec<u8>) -> Result<()> {
+        if self.objects.iter().any(|object| object.path_id == path_id) {
+            return Err(Error::Malformed(format!(
+                "duplicate object path id {path_id}"
+            )));
+        }
+        if type_index >= self.types.len() {
+            return Err(Error::Malformed(format!("no type {type_index}")));
+        }
+        let rank = self
+            .objects
+            .iter()
+            .map(|object| object.rank)
+            .max()
+            .unwrap_or(0);
+        self.objects.push(Object {
+            path_id,
+            type_index,
+            data: Cow::Owned(data),
+            rank: rank.saturating_add(1),
+            gap: None,
+        });
+        self.objects.sort_by_key(|object| object.path_id);
+        Ok(())
+    }
+
+    /// Builds a type tree from field definitions in depth first order.
+    /// Rows hold depth, type, name, size, metadata flags, type flags and version.
+    pub fn build_type_tree(rows: &[(u8, &str, &str, i32, u32, u8, u16)]) -> Result<TypeTree> {
+        let mut nodes = EndianWriter::new(Endian::Little);
+        let mut strings = EndianWriter::new(Endian::Little);
+        let mut offset = |name: &str| -> Result<u32> {
+            let offset = u32::try_from(strings.out.len())
+                .map_err(|_| Error::LimitExceeded("type tree strings".into()))?;
+            strings.cstr(name)?;
+            Ok(offset)
+        };
+        for (index, &(level, ty, name, size, flags, type_flags, version)) in rows.iter().enumerate()
+        {
+            let index =
+                i32::try_from(index).map_err(|_| Error::LimitExceeded("type tree nodes".into()))?;
+            nodes.le(version.to_le_bytes());
+            nodes.bytes(&[level, type_flags]);
+            nodes.le(offset(ty)?.to_le_bytes());
+            nodes.le(offset(name)?.to_le_bytes());
+            nodes.le(size.to_le_bytes());
+            nodes.le(index.to_le_bytes());
+            nodes.le(flags.to_le_bytes());
+            nodes.le(0u64.to_le_bytes());
+        }
+        let mut blob = EndianWriter::new(Endian::Little);
+        blob.count(rows.len())?;
+        blob.count(strings.out.len())?;
+        blob.bytes(&nodes.out);
+        blob.bytes(&strings.out);
+        TypeTree::parse(&mut EndianReader::new(&blob.out, Endian::Little), 21)
+    }
+
+    /// Appends a type without changing any existing type indices.
+    pub fn add_type(&mut self, kind: SerializedType) -> Result<usize> {
+        kind.write(
+            &mut EndianWriter::new(self.endian),
+            self.format,
+            self.has_type_trees,
+            false,
+        )?;
+        let index = self.types.len();
+        self.types.push(kind);
+        Ok(index)
+    }
+
+    /// Adds a typed object, encoding its value using this file's byte order.
+    pub fn add_value(&mut self, path_id: i64, type_index: usize, value: &Value) -> Result<()> {
+        let tree = self
+            .types
+            .get(type_index)
+            .and_then(|kind| kind.tree.as_ref())
+            .ok_or_else(|| Error::Unsupported(format!("no type tree for type {type_index}")))?;
+        self.add_object(path_id, type_index, write_value(tree, value, self.endian)?)
+    }
+
+    /// Replaces both the type and value while preserving the object's path ID and data rank.
+    pub fn replace_typed_value(
+        &mut self,
+        path_id: i64,
+        type_index: usize,
+        value: &Value,
+    ) -> Result<()> {
+        let tree = self
+            .types
+            .get(type_index)
+            .and_then(|kind| kind.tree.as_ref())
+            .ok_or_else(|| Error::Unsupported(format!("no type tree for type {type_index}")))?;
+        let data = write_value(tree, value, self.endian)?;
+        let object = self
+            .objects
+            .iter_mut()
+            .find(|object| object.path_id == path_id)
+            .ok_or_else(|| no_object(path_id))?;
+        object.type_index = type_index;
+        object.data = Cow::Owned(data);
+        Ok(())
+    }
+
     pub fn object(&self, path_id: i64) -> Option<&Object<'a>> {
         self.objects.iter().find(|object| object.path_id == path_id)
     }
@@ -913,5 +1025,42 @@ mod tests {
             input[8..12].copy_from_slice(&u32::to_be_bytes(format));
             assert!(matches!(parse(&input), Err(Error::Unsupported(_))));
         }
+    }
+
+    #[test]
+    fn can_add_remove_objects_and_add_type() {
+        let input = SAMPLE.build();
+        let mut file = parse(&input).unwrap();
+        let tree = SerializedFile::build_type_tree(&[(0, "int", "Base", 4, 0, 0, 1)]).unwrap();
+        let ty = file
+            .add_type(SerializedType {
+                class_id: 114,
+                is_stripped: false,
+                script_type_index: -1,
+                script_id: Some([7; 16]),
+                type_hash: [9; 16],
+                tree: Some(tree),
+                dependencies: vec![],
+                ref_name: None,
+            })
+            .unwrap();
+        file.add_value(9002, ty, &Value::I32(7)).unwrap();
+        assert!(file.add_object(9002, ty, vec![]).is_err());
+        assert!(file.add_object(9003, usize::MAX, vec![]).is_err());
+        file.add_value(9003, ty, &Value::I32(-7)).unwrap();
+        file.replace_typed_value(9003, ty, &Value::I32(8)).unwrap();
+        assert!(SerializedFile::build_type_tree(&[(2, "int", "Base", 4, 0, 0, 1)]).is_err());
+        assert!(file.remove_object(9002));
+        assert!(!file.remove_object(9002));
+        let output = file.write().unwrap();
+        let parsed = parse(&output).unwrap();
+        assert_eq!(parsed.types.len(), file.types.len());
+        assert_eq!(parsed.script_types.len(), file.script_types.len());
+        assert_eq!(
+            parsed
+                .read_object(parsed.object(9003).unwrap(), &Limits::default())
+                .unwrap(),
+            Value::I32(8)
+        );
     }
 }

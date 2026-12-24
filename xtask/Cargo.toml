@@ -15,8 +15,10 @@ anyhow = "1"
 bundle-fairy.workspace = true
 bundle-fairy-unity.workspace = true
 bundle-fairy-shader.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
 md-5 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+texture2ddecoder = { version = "0.1", default-features = false, features = ["alloc"] }

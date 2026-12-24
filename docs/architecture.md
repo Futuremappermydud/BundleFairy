@@ -19,15 +19,13 @@ Game versions are not modelled. A host maps its version to a target profile.
     \        |           /
      engine: inspect, convert, cache_key
         |            |
-      unity        shader
-        \            /
-             core
+   unity  shader  texture
+        \   |   /
+           core
 ```
 
 The engine takes bytes and returns bytes plus a report. It does no I/O, so all
 heads share one behaviour and differ only in where bytes come from and go.
-
-A `texture` crate will join `unity` and `shader` when texture work starts.
 
 ## Target profiles
 
@@ -57,6 +55,15 @@ load everywhere, it becomes a profile field.
 4. **Convert** shaders, then textures, meshes and materials for the target.
 5. **Map the format,** such as saber descriptors and trails to `.whacker` metadata.
 6. **Write** the bundle, read it back, and check it before returning.
+
+Two targets exist so far:
+
+- `pc-birp-spi` changes only shaders. In a `.whacker` it replaces the Windows bundle and
+  copies everything else.
+- `quest-birp-multiview` converts shaders and textures. BC1, BC3 and BC7 become ETC2, with
+  alpha only where a pixel needs it; RGB24 and RGBA32 stay. A `.saber` becomes a `.whacker`
+  with bundles for both platforms, a `.whacker` without a Quest bundle gains one, and any
+  other bundle becomes an Android bundle. Both halves keep the Unity version they came with.
 
 Scripts are out of scope. Descriptors and trails are data, so they are converted;
 other components are reported as `dropped`.

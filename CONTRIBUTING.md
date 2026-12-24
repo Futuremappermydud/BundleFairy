@@ -14,6 +14,15 @@ cargo xtask corpus check   # after any parser or converter change
 cargo xtask corpus rewrite
 cargo xtask unity compare target/rewrite/original target/rewrite/lz4
 cargo xtask unity compare target/rewrite/original target/rewrite/none
+
+# After any change to shader conversion; needs Wine with D3D11, see harness/README.md
+cargo xtask corpus convert
+cargo xtask render
+cargo xtask corpus quest
+cargo xtask render quest
+cargo xtask corpus pc
+cargo xtask render pc
+cargo xtask render single-pass
 ```
 
 ## Rules

@@ -6,12 +6,15 @@ stereo mode or render pipeline it was built for.
 BundleFairy is a Rust library that converts Unity asset bundles, with thin heads
 for a command line, a server, C# PC mods and C++ Quest mods.
 
-**Status: early.** It can read, edit and rewrite asset bundles and D3D11 shaders.
-It cannot convert assets yet; see the [roadmap](docs/roadmap.md).
+**Status: early.** It converts sabers between PC single-pass (`pc-birp-sp`), PC single-pass
+instanced (`pc-birp-spi`) and Quest (`quest-birp-multiview`, as `.whacker` files), in any
+direction. All of this has been checked with image tests, but not yet in the game or on a
+headset. Other targets are still to come; see the [roadmap](docs/roadmap.md).
 
 ```sh
 cargo run -p bundle-fairy-cli -- inspect my.saber
 cargo run -p bundle-fairy-cli -- profiles
+cargo run -p bundle-fairy-cli -- convert my.saber --target pc-birp-spi --output new.saber
 ```
 
 | Path | Contents |
@@ -19,6 +22,7 @@ cargo run -p bundle-fairy-cli -- profiles
 | `crates/core` | Target profiles, reports, limits, errors |
 | `crates/unity` | Bundle and serialized file formats |
 | `crates/shader` | Shader parsing and translation |
+| `crates/texture` | Texture decoding, and ETC2 and DXT encoding |
 | `crates/engine` | The public Rust API (`bundle-fairy`) |
 | `heads/cli`, `heads/server`, `heads/ffi` | Command line, HTTP worker, C ABI |
 | `bindings/csharp` | C# wrapper over the C ABI |

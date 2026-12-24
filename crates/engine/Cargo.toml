@@ -11,7 +11,12 @@ workspace = true
 
 [dependencies]
 bundle-fairy-core.workspace = true
+bundle-fairy-shader.workspace = true
+bundle-fairy-texture.workspace = true
 bundle-fairy-unity.workspace = true
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+png = "0.17"
 serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }

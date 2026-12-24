@@ -2,13 +2,27 @@
 //!
 //! This crate does no file, network or thread work. Heads own all of that.
 
+mod android;
+mod convert;
+mod d3d11;
+mod data;
 mod inspect;
+mod multiview;
+mod package;
+mod shader_object;
+mod stereo;
+mod whacker;
+mod windows;
 
 pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,
     StereoMode, TRANSLATOR_REVISION, TargetProfile,
 };
+pub use convert::convert;
 pub use inspect::{BundleInfo, Container, Inspection, inspect};
+#[doc(hidden)]
+pub use shader_object::{Blob as ShaderBlob, PlayerBlob, stage_variants};
+pub use stereo::d3d11_variants;
 
 use sha2::{Digest, Sha256};
 
@@ -16,17 +30,6 @@ use sha2::{Digest, Sha256};
 pub struct Conversion {
     pub bytes: Vec<u8>,
     pub report: Report,
-}
-
-/// Converts an asset for `target`.
-///
-/// No conversion route exists yet: valid input gives [`Error::Unsupported`].
-pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<Conversion> {
-    inspect(input, limits)?;
-    Err(Error::Unsupported(format!(
-        "conversion to {} is not implemented yet",
-        target.id
-    )))
 }
 
 /// Names a conversion result. Equal keys mean interchangeable output.

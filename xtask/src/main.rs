@@ -1,4 +1,9 @@
+mod convert;
 mod dxbc;
+mod glsl;
+mod pc;
+mod quest;
+mod render;
 mod rewrite;
 mod serialized;
 mod unity;
@@ -45,10 +50,38 @@ fn main() -> Result<()> {
             rewrite::prepare()?;
             for_each_asset(|asset| rewrite::save(asset.id, &verified(asset)?))
         }
+        ["corpus", "convert"] => {
+            convert::prepare()?;
+            let result = for_each_asset(|asset| convert::save(asset.id, &verified(asset)?));
+            convert::print_summary();
+            result
+        }
+        ["corpus", "quest"] => {
+            quest::prepare()?;
+            let result = for_each_asset(|asset| quest::check(asset.id, &verified(asset)?));
+            quest::print_summary();
+            result
+        }
+        ["corpus", "pc"] => {
+            pc::prepare()?;
+            let result = for_each_asset(|asset| pc::check(asset.id, &verified(asset)?));
+            quest::print_summary();
+            result
+        }
         ["dxbc", dir] => dxbc::check(Path::new(dir)),
+        ["glsl"] => glsl::check(),
+        ["render"] => render::run(false),
+        ["render", "pc"] => render::run_pc(""),
+        ["render", "pc", "unity"] => render::run_pc_unity(),
+        ["render", "pc", "only", name] => render::run_pc(name),
+        ["render", "quest"] => render::run_quest(),
+        ["render", "emit"] => render::run_emit(),
+        ["render", "glsl"] => render::run_glsl(),
+        ["render", "packed"] => render::run(true),
+        ["render", "single-pass"] => render::run_single_pass(),
         ["unity", rest @ ..] => unity::run(rest),
         _ => bail!(
-            "usage: cargo xtask <corpus fetch | corpus check | corpus rewrite | ffi | dxbc DIR | unity>"
+            "usage: cargo xtask <corpus fetch | corpus check | corpus rewrite | corpus convert | corpus quest | corpus pc | ffi | dxbc DIR | glsl | render [packed | pc [unity | only NAME] | quest | emit | glsl | single-pass] | unity>"
         ),
     }
 }

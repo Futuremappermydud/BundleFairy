@@ -24,6 +24,9 @@ GLSL ES > parse --/         passes          \--> GLSL ES
                                              \-> SPIR-V (if Vulkan is needed)
 ```
 
+D3D11 SP to SPI does not use the IR:
+that pass edits decoded bytecode, so instructions it has no reason to touch stay exact.
+
 One typed IR sits between readers and writers. Stereo and pipeline changes are IR
 passes, so each is written once. The IR covers only what the corpus uses, and an
 unknown instruction is an error, never a guess.
@@ -80,11 +83,37 @@ Each program entry holds:
 4. Keywords: a count, then strings
 5. Local keywords in the same form, in version 201806140 only
 6. The code, as a byte array
-7. Metadata: channels, constant buffers and bindings, not decoded yet
+7. Metadata, all 32-bit values and strings:
+   - a source map and a list of channel pairs
+   - constant buffers: name, size, parameters, structs. The first has no name.
+   - parameters: name, component type, rows, columns, is matrix, array size, offset
+   - structs: name, offset, array size, size, parameters
+   - bindings: name, kind, register, value. Kind 0 is a texture, 1 a constant buffer
+     and 2 a structured buffer. A texture has one more value. In 201708220 the pair is
+     `sampler << 8 | dimension` and a multisample flag; later it is the sampler, then
+     `dimension << 1 | multisampled`.
+
+`ShaderPrograms` in `crates/unity` reads and writes all four versions. The parsed
+form repeats all of this for each program, so both copies must change together.
 
 In version 202012090 some entries are not programs. They hold only constant buffers
-and bindings, and `m_ParameterBlobIndices` in the parsed form refers to them. Use
-`m_BlobIndex` to find programs, because an entry does not say which kind it is.
+and bindings (`ShaderParameters`), and `m_ParameterBlobIndices` in the parsed form
+refers to them. Use `m_BlobIndex` to find programs, because an entry does not say
+which kind it is. `ShaderPrograms::parse_with_parameters` separates the two kinds.
+
+What we know about 2021+ Quest output is split between evidence and inference, because
+the corpus has no Unity-made 2021+ Quest bundle:
+
+- **From the 2019.3 Quest halves:** `platforms` is 9, program types are 4 (GLES3) and 3
+  (GLES3.1), the vertex entry holds the whole program, the fragment entry is empty, and
+  `STEREO_MULTIVIEW_ON` marks the multiview variants.
+- **From 2021.3 / 6000.0 D3D11 data:** `m_KeywordNames` and `m_KeywordFlags` live on
+  `m_ParsedForm`, per-stage variants live in `m_PlayerSubPrograms` paired with
+  `m_ParameterBlobIndices` and `m_CommonParameters`, and each D3D11 program has a 38-byte
+  prefix.
+- **Inference:** clearing `m_CommonParameters` (since every generated binding is stored
+  per variant), appending `STEREO_MULTIVIEW_ON` to `m_KeywordNames` with flag `0`, and
+  setting `m_Platforms` on each pass to `[9]` have not been checked against a Quest player.
 
 The code is a short prefix and then the DXBC container, with nothing after it:
 
@@ -106,12 +135,168 @@ names come only from its own metadata.
 ### SP to SPI
 
 SP shaders pick the eye from a per-draw constant and squeeze both eyes into one
-wide target. SPI needs the eye taken from the instance id, per-eye matrices indexed
-by it, and the output array slice written. Three cases need care:
+wide target. SPI takes the eye from the instance id and writes it as the output slice.
+`crates/shader/src/stereo.rs` rewrites the bytecode, and `crates/engine/src/stereo.rs`
+keeps Unity's metadata in step. The result has the shape of the SPI variants that Unity
+2021.3 compiled in the corpus: Shader Model 4.0, `SV_RenderTargetArrayIndex` written by
+the vertex shader, and feature bit 0x2000 in `SFI0`.
 
-- shaders that already use instancing, which share the instance id
-- screen-space and grab-pass sampling, where the texture becomes an array
-- shaders with no stereo variant, where one must be made
+**With SP variants** (`UNITY_SINGLE_PASS_STEREO`), those are rewritten in place and the
+keyword becomes `STEREO_INSTANCING_ON`. Reads of `UnityStereoEyeIndex` become the eye.
+`UnityStereoGlobals` has the same layout in both modes, so matrix reads stay as they are.
+
+**Without them**, each program is copied, and reads of single-eye camera values such as
+`unity_MatrixVP` move to `UnityStereoGlobals`. The originals stay for non-stereo cameras.
+
+In both cases:
+
+- Programs that use instancing get `id >> 1` as their instance id.
+- Pixel shaders read the eye from `SV_RenderTargetArrayIndex`.
+- With tessellation, the eye passes through the hull shader as an ordinary value.
+- Grab-pass, camera depth and screen-space shadow textures become arrays. They are
+  recognised by name, so a grab texture set up by another shader is missed.
+- `unity_StereoScaleOffset` becomes the identity, as in Unity's own SPI variants. Screen-space
+  patterns and distortion are then up to twice as wide as in SP. The report says so for
+  every shader that uses this value, 78 of them in the corpus.
+
+These are `Unsupported`: geometry shaders, hull control point phases, computed indices
+near a camera value, and passes with no free register for the eye. The corpus has none of them.
+
+### SPI to SP
+
+`pc-birp-sp` reverses the rewrite for PC bundles whose shaders lack `UNITY_SINGLE_PASS_STEREO`
+variants (including Unity 2021.3 and 6000.0 player blobs). `crates/shader/src/stereo/single_pass.rs`
+rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and keywords.
+
+- `SV_InstanceID` eye reads become `UnityStereoEyeIndex`, including `and dst, id, 1`,
+  `ishl dst, id, k; and dst, dst, 1 << k`, and `bfi dst, 1, k, id, 0`. `id >> 1` becomes `id`.
+- `SV_RenderTargetArrayIndex` and the interstage eye are removed, and single-component bitwise
+  or move writes directly to the output eye are dropped.
+- Screen textures become 2D again with UVs mapped by `unity_StereoScaleOffset`.
+- Feature bit `0x2000` in `SFI0` is cleared when no viewport array index remains.
+- Shaders with SP variants already come back unchanged. Shaders with single-eye variants only
+  gain SP variants derived from them.
+- In Unity 2021+ shaders (`m_KeywordNames` / blob version 202012090), new program entries and
+  parameter-blob deltas are appended and `m_SerializedKeywordStateMask` is updated.
+
+These are `Unsupported`: geometry shaders, screen textures in hull shaders, multisampled stereo
+screen textures, combined reads/writes of the stereo eye, and unrecognised uses of the raw
+instance id (such as unshifted `iadd`).
+
+### D3D11 to GLSL ES
+
+`ir/lower.rs` turns vertex and pixel programs into the IR, `ir/multiview.rs` holds the
+passes for Quest, and `glsl.rs` writes both stages as one program. `crates/engine/src/multiview.rs`
+picks the variants and writes Unity's metadata. The result has the shape of what Unity
+2019.3 compiled for the Quest half of each pair:
+
+- `platforms` is 9, and program types are 4 (GLES3) and 3 (GLES3.1, from Shader Model 5).
+  The vertex entry holds the whole program and the fragment entry is empty.
+- `STEREO_MULTIVIEW_ON` variants use `GL_OVR_multiview2`. Single-eye camera values
+  become those of `UnityStereoGlobals`, picked with `gl_ViewID_OVR`.
+
+Variants are translated from the single-eye ones on PC. DXBC registers have no types, so
+def-use analysis (`ir/flow.rs`) decides which hold integers. Everything is `highp`, because
+bytecode does not say what the author wrote as `half`. That is slower than Unity's own
+output; how much has not been measured.
+
+**Clip space.** On D3D11, Unity draws into textures upside down with reversed depth, and
+sets `_ProjectionParams.x` to -1. Authors' code and Unity's macros can compile that into
+the way they find screen positions. So:
+
+- A vertex program that uses clip-space height or depth for more than its position gets
+  matrices in Direct3D's form, and its position is converted back at the end.
+- Reads of `_ProjectionParams` have their first component negated.
+- Point light shadows compare with `1 - depth` in D3D11 code, so that is undone. Other
+  lights get this from a matrix.
+
+**Main light shadows are left out.** On Android the `SHADOWS_SCREEN` variants read the
+light's shadow map directly, so the PC code would read the wrong image. We use the
+matching variant without shadows, and the report says so.
+
+**More bindings than Unity's.** PC variants also read desktop-only values that Unity strips
+for mobile: light probe volumes, a second reflection probe and box projection. Whether
+the Quest player gives these harmless defaults has not been checked.
+
+**Tessellation fallback.** Quest GLES3.1 with multiview cannot safely run hull and
+domain shaders. For clockwise triangular patches with no hull control-point phase and no
+patch constants or side effects, `ir::lower_tessellation` composes the vertex and domain
+stages when the domain shader reads each control point only through its matching
+barycentric weight (`mul` + `mad` + `mad`). The shader is reported as `fallback` because
+displacement between vertices and patch culling are lost. All other tessellation forms
+return `Unsupported`.
+
+**Stereo-only 2021+ passes.** When a 2021+ pass has no single-eye variants, `multiview.rs`
+falls back to `STEREO_INSTANCING_ON` variants if they do not read stereo or instance
+inputs, and notes that in the report.
+
+These are `Unsupported`: geometry shaders, ray tracing shaders, non-triangular or
+side-effecting tessellation, and shaders whose version precedes 201708220.
+
+### GLSL ES to IR
+
+`glsl/parse.rs` (with `lexer.rs`, `preprocess.rs`, and `parse/`) parses combined
+`#ifdef VERTEX` / `#ifdef FRAGMENT` GLSL ES 3.00 and 3.10 programs into two `ir::Module`s.
+It drops precision qualifiers, undoes HLSLcc's `hlslcc_mtx4x4` prefix, maps
+`gl_ViewID_OVR` to `Place::Eye`, `gl_FragCoord` to `Place::GlFragCoord`,
+`UnityStereoGlobals` members to `Place::StereoMatrix` / `StereoPosition` /
+`StereoPositionAt`, instancing blocks to `Block` with `std140` member layout, and storage
+buffers to `Word`. It sets `uses_clip_space` when clip-space `y` or `z` feeds anything
+besides `gl_Position`, and recognizes `bf_toDirect3d` from our own writer.
+
+Reads of `unity_StereoScaleOffset`, unknown functions, unknown types, and unknown
+qualifiers return `Unsupported`.
+
+### IR to D3D11
+
+`emit/` turns a vertex and a pixel IR module into Shader Model 4.0 (5.0 when requested or
+when structured buffers need it) DXBC containers with `ISGN`, `OSGN`, `SHDR` or `SHEX`, and
+`SFI0` on instanced vertex shaders, with no `RDEF` chunk. Shared Unity constant buffers take
+exact offsets and declared sizes from `Options::layouts`; remaining uniforms pack into
+`$Globals`. `Instanced` takes the eye from `SV_InstanceID & 1`, halves `SV_InstanceID` for
+instancing, writes `SV_RenderTargetArrayIndex`, and sets `unity_StereoScaleOffset` to the
+identity. `SinglePass` reads the eye from `UnityStereoEyeIndex` and turns listed screen
+texture arrays into 2D textures scaled and offset by `unity_StereoScaleOffset`.
+
+Where Direct3D and GLSL differ:
+
+- Shifts emit `ishl`/`ishr`/`ushr` (D3D11 masks the count to 0..31; GLSL shifts outside that are undefined).
+- Float `%` emits `a - floor(a / b) * b` (GLSL `mod`); signed integer `%` keeps the dividend's sign.
+- Float `min`/`max` emit D3D11 `min`/`max`, which return the non-NaN operand.
+- Float-to-int emits `ftoi`/`ftou`, which truncate, map NaN to 0 and clamp overflow.
+- Integer division emits `udiv` (directly or on magnitudes), returning `0xFFFFFFFF` and the dividend on zero.
+- A minus sign or `abs` on a literal is worked out here, because drivers may ignore modifiers
+  on immediates.
+- `GlFragCoord` converts `SV_Position` with `y = _ScreenParams.y - y`, `z = 1 - z` and `w = 1 / w`; `FragDepth` writes `1 - depth`.
+
+`Mono` rejects leftover `Place::Eye`, `Place::StereoMatrix` and `Place::StereoPosition`.
+
+### Quest to PC
+
+`crates/engine/src/d3d11.rs` makes `pc-birp-sp` and `pc-birp-spi` shaders from Quest ones, by
+way of the parser and `emit/` above, and `windows.rs` converts the rest of the bundle. This is
+only for assets without a PC bundle: Quest shaders often have less detail than PC ones, and
+the report says so for each shader. The result has the shape of the PC half of each pair:
+
+- `platforms` is 4, the only hardware tier is 3, and the two stages have entries of their own.
+- `STEREO_MULTIVIEW_ON` becomes `STEREO_INSTANCING_ON` or `UNITY_SINGLE_PASS_STEREO`.
+- Unity's own constant buffers have the layouts measured in PC bundles from 2017.3 to 2019.3.
+- A pixel program is made with one vertex program but may run with several. If they do not
+  pass values in the same registers, the shader is `Unsupported`.
+
+**Clip space** (`ir/opengl.rs`) is the reverse of the above. A program that uses clip space for
+more than its position, or a pixel program that reads a projection, gets matrices in OpenGL's
+form. `_ProjectionParams.x` is negated and point light shadows are reversed. Window coordinates
+keep their direction, since the first row is the bottom one with both.
+
+**The eye's number.** Unity passes it between stages as an interpolated float taken from
+`UnityStereoEyeIndices`, which PC does not have. We use the eye itself, without interpolation.
+In the Quest original, rounding can make some pixels of the right eye use the left one's camera.
+
+**Main light shadows are left out**, for the same reason as in the other direction.
+
+These are `Unsupported`: shaders from Unity 2021 or later, because no Quest reference shows
+what theirs hold, and stages other than vertex and pixel.
 
 ## Order of preference
 

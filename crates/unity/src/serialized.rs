@@ -11,10 +11,13 @@ pub enum BuildTarget {
 }
 
 impl BuildTarget {
+    /// The number that Unity stores for Android.
+    pub const ANDROID: i32 = 13;
+
     pub fn from_raw(raw: i32) -> Self {
         match raw {
             5 | 19 => Self::Windows,
-            13 => Self::Android,
+            Self::ANDROID => Self::Android,
             other => Self::Other(other),
         }
     }

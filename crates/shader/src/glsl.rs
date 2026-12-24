@@ -1,0 +1,822 @@
+//! Writes a vertex and a fragment module as one GLSL ES program.
+//!
+//! The text follows what Unity 2019.3 stores for Quest: both stages in one
+//! string, separated by `#ifdef`, with the same macros at the top. Unity's
+//! player may edit those macros for the device it finds, so they are kept as
+//! they are. Names are Unity's too, because the player binds by name.
+
+use std::{collections::BTreeSet, fmt::Write as _};
+
+pub mod parse;
+
+use bundle_fairy_core::{Error, Result};
+
+use crate::ir::{
+    Binary, Block, Comparison, Expr, ExprKind, Function, Module, Place, Sample, SampleMode, Scalar,
+    Statement, Texture, TextureShape, Type, Unary, Uniform, Varying,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Write GLSL ES 3.10, which structured buffers need, instead of 3.00.
+    pub es31: bool,
+    /// Draw both eyes at once through `GL_OVR_multiview2`.
+    pub multiview: bool,
+}
+
+/// A program and what the host has to bind to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub source: String,
+    pub fragment_uniforms: Vec<Uniform>,
+    pub vertex_uniforms: Vec<Uniform>,
+    /// In binding order.
+    pub textures: Vec<Texture>,
+    /// Uniform blocks in binding order. `None` is `UnityStereoGlobals`.
+    pub blocks: Vec<Option<Block>>,
+    /// Binding and name of each storage buffer.
+    pub buffers: Vec<(u32, String)>,
+}
+
+const MACROS: &str = "\
+#define HLSLCC_ENABLE_UNIFORM_BUFFERS 1
+#if HLSLCC_ENABLE_UNIFORM_BUFFERS
+#define UNITY_UNIFORM
+#else
+#define UNITY_UNIFORM uniform
+#endif
+#define UNITY_SUPPORTS_UNIFORM_LOCATION 1
+#if UNITY_SUPPORTS_UNIFORM_LOCATION
+#define UNITY_LOCATION(x) layout(location = x)
+#define UNITY_BINDING(x) layout(binding = x, std140)
+#else
+#define UNITY_LOCATION(x)
+#define UNITY_BINDING(x) layout(std140)
+#endif
+";
+
+/// Unity's player replaces this size with the largest the device allows.
+const INSTANCING_SIZE: &str = "\
+#ifndef UNITY_RUNTIME_INSTANCING_ARRAY_SIZE
+	#define UNITY_RUNTIME_INSTANCING_ARRAY_SIZE 2
+#endif
+";
+
+/// The matrices in `UnityStereoGlobals`, in order. Each has one for each eye.
+pub const STEREO_MATRICES: [&str; 8] = [
+    "unity_StereoMatrixP",
+    "unity_StereoMatrixV",
+    "unity_StereoMatrixInvV",
+    "unity_StereoMatrixVP",
+    "unity_StereoCameraProjection",
+    "unity_StereoCameraInvProjection",
+    "unity_StereoWorldToCamera",
+    "unity_StereoCameraToWorld",
+];
+
+/// Unity draws upside down with reversed depth on Direct3D.
+const TO_DIRECT3D: &str = "\
+vec4 bf_toDirect3d(vec4 row)
+{
+    return vec4(row.x, -row.y, 0.5 * (row.w - row.z), row.w);
+}
+";
+
+/// Links two stages. Interfaces are matched by semantic, as Direct3D does.
+pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
+    let mut outputs = vertex.outputs.clone();
+    let mut inputs = Vec::new();
+    for input in &fragment.inputs {
+        let mut candidates = outputs.iter_mut().enumerate();
+        let found = candidates
+            .find(|(_, output)| (&output.name, output.index) == (&input.name, input.index));
+        let Some((location, output)) = found else {
+            // Direct3D leaves this undefined. Zero is at least stable.
+            inputs.push((None, input.clone()));
+            continue;
+        };
+        if output.ty.scalar != input.ty.scalar || output.ty.width < input.ty.width {
+            let name = &input.name;
+            return Err(Error::Unsupported(format!("stages disagree about {name}")));
+        }
+        output.flat |= input.flat;
+        output.centroid |= input.centroid;
+        inputs.push((Some(location), output.clone()));
+    }
+    for output in &mut outputs {
+        output.flat |= output.ty.scalar != Scalar::Float;
+    }
+    for (_, input) in &mut inputs {
+        input.flat |= input.ty.scalar != Scalar::Float;
+    }
+
+    let mut textures: Vec<Texture> = Vec::new();
+    let mut blocks: Vec<Option<Block>> = Vec::new();
+    let mut buffers: Vec<(u32, String)> = Vec::new();
+    let mut vertex_writer = Writer::new(vertex, options);
+    let mut fragment_writer = Writer::new(fragment, options);
+    vertex_writer.body();
+    fragment_writer.body();
+    if vertex_writer.stereo || fragment_writer.stereo {
+        blocks.push(None);
+    }
+    for module in [fragment, vertex] {
+        for texture in &module.textures {
+            match textures.iter_mut().find(|known| known.name == texture.name) {
+                Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,
+                Some(known) => {
+                    let name = &known.name;
+                    return Err(Error::Unsupported(format!("two shapes of {name}")));
+                }
+                None => textures.push(texture.clone()),
+            }
+            if texture.shape == TextureShape::CubeArray {
+                return Err(Error::Unsupported("cube map array".into()));
+            }
+        }
+        for block in &module.blocks {
+            if !blocks.contains(&Some(block.clone())) {
+                blocks.push(Some(block.clone()));
+            }
+        }
+        for buffer in &module.buffers {
+            if buffers.contains(buffer) {
+                continue;
+            }
+            if buffers.iter().any(|(slot, _)| *slot == buffer.0) {
+                return Err(Error::Unsupported("two buffers in one slot".into()));
+            }
+            buffers.push(buffer.clone());
+        }
+    }
+    if !buffers.is_empty() && !options.es31 {
+        return Err(Error::Unsupported(
+            "structured buffer in GLSL ES 3.00".into(),
+        ));
+    }
+
+    let shared = Shared {
+        options,
+        textures: &textures,
+        blocks: &blocks,
+        passes_eye: fragment_writer.eye || fragment_writer.stereo,
+        eye_location: outputs.len(),
+    };
+    let mut source = String::from("#ifdef VERTEX\n");
+    shared.header(&mut source, vertex);
+    if options.multiview {
+        source.push_str("layout(num_views = 2) in;\n");
+    }
+    for input in &vertex.inputs {
+        let (ty, name) = (type_name(input.ty), attribute(input));
+        line(&mut source, format_args!("in highp {ty} {name};"));
+    }
+    for (location, output) in outputs.iter().enumerate() {
+        shared.varying(&mut source, "out", location, output);
+    }
+    shared.eye(&mut source, "out");
+    vertex_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n#ifdef FRAGMENT\n");
+
+    shared.header(&mut source, fragment);
+    for (location, input) in &inputs {
+        match location {
+            Some(location) => shared.varying(&mut source, "in", *location, input),
+            None => {
+                let (ty, name) = (type_name(input.ty), passed(input));
+                line(&mut source, format_args!("const {ty} {name} = {ty}(0);"));
+            }
+        }
+    }
+    shared.eye(&mut source, "in");
+    for output in &fragment.outputs {
+        let (ty, index) = (type_name(output.ty), output.index);
+        let name = target(output);
+        line(
+            &mut source,
+            format_args!("layout(location = {index}) out highp {ty} {name};"),
+        );
+    }
+    fragment_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n");
+
+    Ok(Linked {
+        source,
+        fragment_uniforms: fragment.uniforms.clone(),
+        vertex_uniforms: vertex.uniforms.clone(),
+        textures,
+        blocks,
+        buffers,
+    })
+}
+
+/// What both stages declare alike.
+struct Shared<'a> {
+    options: Options,
+    textures: &'a [Texture],
+    blocks: &'a [Option<Block>],
+    passes_eye: bool,
+    eye_location: usize,
+}
+
+impl Shared<'_> {
+    fn header(&self, out: &mut String, module: &Module) {
+        let version = if self.options.es31 { "310" } else { "300" };
+        line(out, format_args!("#version {version} es"));
+        let vertex = module.stage == crate::sm5::Stage::Vertex;
+        if vertex && self.options.multiview {
+            out.push_str("#extension GL_OVR_multiview2 : require\n");
+        }
+        if !module.blocks.is_empty() {
+            out.push_str(INSTANCING_SIZE);
+        }
+        out.push('\n');
+        if !vertex {
+            out.push_str("precision highp float;\nprecision highp int;\n");
+        }
+        out.push_str(MACROS);
+    }
+
+    fn varying(&self, out: &mut String, direction: &str, location: usize, item: &Varying) {
+        if self.options.es31 {
+            let _ = write!(out, "layout(location = {location}) ");
+        }
+        let how = match (item.flat, item.centroid) {
+            (true, _) => "flat ",
+            (false, true) => "centroid ",
+            (false, false) => "",
+        };
+        let (ty, name) = (type_name(item.ty), passed(item));
+        line(out, format_args!("{how}{direction} highp {ty} {name};"));
+    }
+
+    fn eye(&self, out: &mut String, direction: &str) {
+        if !self.passes_eye {
+            return;
+        }
+        if self.options.es31 {
+            let _ = write!(out, "layout(location = {}) ", self.eye_location);
+        }
+        line(out, format_args!("flat {direction} highp int bf_Eye;"));
+    }
+}
+
+/// Ignores the result because writing to a string cannot fail.
+fn line(out: &mut String, text: std::fmt::Arguments) {
+    let _ = writeln!(out, "{text}");
+}
+
+/// Writes the body first, noting what it uses, then the declarations.
+struct Writer<'a> {
+    module: &'a Module,
+    options: Options,
+    body: String,
+    temps: BTreeSet<(u32, bool)>,
+    /// Reads `UnityStereoGlobals`.
+    stereo: bool,
+    /// Reads the eye itself.
+    eye: bool,
+    converts: bool,
+}
+
+impl<'a> Writer<'a> {
+    fn new(module: &'a Module, options: Options) -> Self {
+        Self {
+            module,
+            options,
+            body: String::new(),
+            temps: BTreeSet::new(),
+            stereo: false,
+            eye: false,
+            converts: false,
+        }
+    }
+
+    fn is_vertex(&self) -> bool {
+        self.module.stage == crate::sm5::Stage::Vertex
+    }
+
+    fn body(&mut self) {
+        let module = self.module;
+        for statement in &module.body {
+            let text = self.statement(statement);
+            self.body.push_str(&text);
+        }
+    }
+
+    fn finish(self, out: &mut String, shared: &Shared) {
+        for uniform in &self.module.uniforms {
+            declare_uniform(out, uniform);
+        }
+        if self.stereo {
+            declare_stereo(out);
+        }
+        for block in &self.module.blocks {
+            let known = shared.blocks.iter();
+            let binding = known
+                .take_while(|item| item.as_ref() != Some(block))
+                .count();
+            let (name, rows) = (&block.name, block.rows);
+            block_start(out, binding, name);
+            line(
+                out,
+                format_args!(
+                    "\tUNITY_UNIFORM vec4 bf_{name}[UNITY_RUNTIME_INSTANCING_ARRAY_SIZE * {rows}];"
+                ),
+            );
+            block_end(out);
+        }
+        for texture in &self.module.textures {
+            let known = shared.textures.iter();
+            let index = known.take_while(|item| item.name != texture.name).count();
+            let shape = match texture.shape {
+                TextureShape::D2 => "2D",
+                TextureShape::D2Array => "2DArray",
+                TextureShape::D3 => "3D",
+                TextureShape::Cube => "Cube",
+                TextureShape::CubeArray => "CubeArray",
+            };
+            let name = &texture.name;
+            if texture.shadow {
+                line(out, format_args!("uniform highp sampler{shape} {name};"));
+                line(
+                    out,
+                    format_args!(
+                        "UNITY_LOCATION({index}) uniform highp sampler{shape}Shadow hlslcc_zcmp{name};"
+                    ),
+                );
+            } else {
+                line(
+                    out,
+                    format_args!("UNITY_LOCATION({index}) uniform highp sampler{shape} {name};"),
+                );
+            }
+        }
+        for (slot, name) in &self.module.buffers {
+            line(
+                out,
+                format_args!(
+                    "layout(std430, binding = {slot}) readonly buffer {name} {{\n\tuint {name}_buf[];\n}};"
+                ),
+            );
+        }
+        if !self.module.immediates.is_empty() {
+            let count = self.module.immediates.len();
+            let rows: Vec<String> = self
+                .module
+                .immediates
+                .iter()
+                .map(|[x, y, z, w]| format!("uvec4({x}u, {y}u, {z}u, {w}u)"))
+                .collect();
+            let rows = rows.join(", ");
+            line(
+                out,
+                format_args!("const uvec4 bf_icb[{count}] = uvec4[{count}]({rows});"),
+            );
+        }
+        for (register, rows) in &self.module.indexable {
+            line(out, format_args!("ivec4 bf_x{register}[{rows}];"));
+        }
+        for (register, int) in &self.temps {
+            match int {
+                true => line(out, format_args!("ivec4 bf_i{register};")),
+                false => line(out, format_args!("vec4 bf_r{register};")),
+            }
+        }
+        if self.module.is_direct3d_position {
+            out.push_str("vec4 bf_position;\n");
+        }
+        if self.converts {
+            out.push_str(TO_DIRECT3D);
+        }
+        out.push_str("void main()\n{\n");
+        if self.is_vertex() && shared.passes_eye {
+            out.push_str("    bf_Eye = int(gl_ViewID_OVR);\n");
+        }
+        out.push_str(&self.body);
+        out.push_str("}\n");
+    }
+
+    fn statement(&mut self, statement: &Statement) -> String {
+        match statement {
+            Statement::Let(id, value) => {
+                let ty = type_name(value.ty);
+                format!("    {ty} bf_s{id} = {};\n", self.expr(value))
+            }
+            Statement::Assign {
+                place,
+                components,
+                value,
+            } => {
+                let all = match place {
+                    Place::Output(index) => self
+                        .module
+                        .outputs
+                        .get(*index)
+                        .map_or(4, |output| usize::from(output.ty.width)),
+                    Place::FragDepth => 1,
+                    _ => 4,
+                };
+                let whole = components.len() == all;
+                let place = self.place(place);
+                let mask = if whole {
+                    String::new()
+                } else {
+                    swizzle_text(components)
+                };
+                format!("    {place}{mask} = {};\n", self.expr(value))
+            }
+            Statement::If(test) => format!("    if ({}) {{\n", self.condition(test)),
+            Statement::Else => "    } else {\n".into(),
+            Statement::EndIf | Statement::EndLoop => "    }\n".into(),
+            Statement::Loop => "    while (true) {\n".into(),
+            Statement::Switch(value) => format!("    switch ({}) {{\n", self.expr(value)),
+            Statement::Case(value) => format!("    case {}:\n", int_text(*value as u32)),
+            Statement::Default => "    default:\n".into(),
+            // A label must have a statement after it.
+            Statement::EndSwitch => "    break;\n    }\n".into(),
+            Statement::Break => "    break;\n".into(),
+            Statement::Continue => "    continue;\n".into(),
+            Statement::Discard => "    discard;\n".into(),
+            Statement::Return if self.module.is_direct3d_position => "    \
+                gl_Position = vec4(bf_position.x, -bf_position.y, \
+                bf_position.w - 2.0 * bf_position.z, bf_position.w);\n    return;\n"
+                .into(),
+            Statement::Return => "    return;\n".into(),
+        }
+    }
+
+    /// A comparison as a bool.
+    fn condition(&mut self, expr: &Expr) -> String {
+        if let ExprKind::Compare(comparison, a, b) = &expr.kind {
+            let is_zero = matches!(&b.kind, ExprKind::Literal(bits) if bits == &[0]);
+            if *comparison == Comparison::NotEqual
+                && is_zero
+                && matches!(a.kind, ExprKind::Compare(..))
+            {
+                return self.condition(a);
+            }
+            let operator = match comparison {
+                Comparison::Equal => "==",
+                Comparison::NotEqual => "!=",
+                Comparison::Less => "<",
+                Comparison::GreaterEqual => ">=",
+            };
+            return format!("{} {operator} {}", self.expr(a), self.expr(b));
+        }
+        format!("{} != 0", self.expr(expr))
+    }
+
+    fn expr(&mut self, expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Literal(bits) => literal_text(expr.ty.scalar, bits),
+            ExprKind::Read(place) => self.place(place),
+            ExprKind::Swizzle(inner, components) => {
+                let text = self.expr(inner);
+                if inner.width() > 1 {
+                    return format!("{text}{}", swizzle_text(components));
+                }
+                if components.len() == 1 {
+                    return text;
+                }
+                format!("{}({text})", type_name(expr.ty))
+            }
+            ExprKind::Vector(parts) => {
+                let parts = self.list(parts);
+                format!("{}({parts})", type_name(expr.ty))
+            }
+            ExprKind::Bits(inner) => {
+                let text = self.expr(inner);
+                let function = match (inner.ty.scalar, expr.ty.scalar) {
+                    (Scalar::Float, Scalar::Int) => "floatBitsToInt",
+                    (Scalar::Float, Scalar::Uint) => "floatBitsToUint",
+                    (Scalar::Int, Scalar::Float) => "intBitsToFloat",
+                    (Scalar::Uint, Scalar::Float) => "uintBitsToFloat",
+                    _ => type_name(expr.ty),
+                };
+                format!("{function}({text})")
+            }
+            ExprKind::Convert(inner) => {
+                format!("{}({})", type_name(expr.ty), self.expr(inner))
+            }
+            ExprKind::Unary(Unary::Negate, inner) => format!("(-{})", self.expr(inner)),
+            ExprKind::Unary(Unary::Not, inner) => format!("(~{})", self.expr(inner)),
+            ExprKind::Binary(operator, a, b) => {
+                let operator = match operator {
+                    Binary::Add => "+",
+                    Binary::Subtract => "-",
+                    Binary::Multiply => "*",
+                    Binary::Divide => "/",
+                    Binary::Remainder => "%",
+                    Binary::And => "&",
+                    Binary::Or => "|",
+                    Binary::Xor => "^",
+                    Binary::ShiftLeft => "<<",
+                    Binary::ShiftRight => ">>",
+                };
+                format!("({} {operator} {})", self.expr(a), self.expr(b))
+            }
+            ExprKind::Call(function, arguments) => {
+                let name = match function {
+                    Function::Abs => "abs",
+                    Function::Ceil => "ceil",
+                    Function::Cos => "cos",
+                    Function::DerivativeX => "dFdx",
+                    Function::DerivativeY => "dFdy",
+                    Function::Dot => "dot",
+                    Function::Exp2 => "exp2",
+                    Function::Floor => "floor",
+                    Function::Fract => "fract",
+                    Function::InverseSqrt => "inversesqrt",
+                    Function::Log2 => "log2",
+                    Function::Max => "max",
+                    Function::Min => "min",
+                    Function::RoundEven => "roundEven",
+                    Function::Sin => "sin",
+                    Function::Sqrt => "sqrt",
+                    Function::Truncate => "trunc",
+                    Function::ToDirect3d => {
+                        self.converts = true;
+                        "bf_toDirect3d"
+                    }
+                };
+                format!("{name}({})", self.list(arguments))
+            }
+            ExprKind::Compare(..) => format!("({} ? -1 : 0)", self.condition(expr)),
+            ExprKind::Select(test, a, b) => {
+                let test = self.condition(test);
+                format!("({test} ? {} : {})", self.expr(a), self.expr(b))
+            }
+            ExprKind::Sample(sample) => self.sample(sample),
+            ExprKind::TextureSize { texture, level } => {
+                let name = self.texture_name(*texture);
+                format!("textureSize({name}, {})", self.expr(level))
+            }
+        }
+    }
+
+    fn list(&mut self, parts: &[Expr]) -> String {
+        let parts: Vec<String> = parts.iter().map(|part| self.expr(part)).collect();
+        parts.join(", ")
+    }
+
+    fn texture_name(&self, texture: usize) -> &'a str {
+        let texture = self.module.textures.get(texture);
+        texture.map_or("", |texture| texture.name.as_str())
+    }
+
+    fn sample(&mut self, sample: &Sample) -> String {
+        let name = self.texture_name(sample.texture);
+        let shape = self.module.textures.get(sample.texture);
+        let shape = shape.map_or(TextureShape::D2, |texture| texture.shape);
+        let at = self.expr(&sample.coordinates);
+        let (offset, offset_name) = match (sample.offset, shape) {
+            (Some([x, y, z]), TextureShape::D3) => (format!(", ivec3({x}, {y}, {z})"), "Offset"),
+            (Some([x, y, _]), _) => (format!(", ivec2({x}, {y})"), "Offset"),
+            (None, _) => (String::new(), ""),
+        };
+        match &sample.mode {
+            SampleMode::Implicit => format!("texture{offset_name}({name}, {at}{offset})"),
+            SampleMode::Bias(bias) => {
+                let bias = self.expr(bias);
+                format!("texture{offset_name}({name}, {at}{offset}, {bias})")
+            }
+            SampleMode::Level(level) => {
+                let level = self.expr(level);
+                format!("textureLod{offset_name}({name}, {at}, {level}{offset})")
+            }
+            SampleMode::Gradient(x, y) => {
+                let (x, y) = (self.expr(x), self.expr(y));
+                format!("textureGrad{offset_name}({name}, {at}, {x}, {y}{offset})")
+            }
+            SampleMode::Fetch(level) => {
+                let level = self.expr(level);
+                format!("texelFetch{offset_name}({name}, {at}, {level}{offset})")
+            }
+            SampleMode::Compare(value) => {
+                let value = self.expr(value);
+                let ty = if shape == TextureShape::D2 { 3 } else { 4 };
+                format!("texture{offset_name}(hlslcc_zcmp{name}, vec{ty}({at}, {value}){offset})")
+            }
+            SampleMode::CompareLevelZero(value) => {
+                let value = self.expr(value);
+                let name = format!("hlslcc_zcmp{name}");
+                match shape {
+                    TextureShape::D2 => {
+                        format!("textureLod{offset_name}({name}, vec3({at}, {value}), 0.0{offset})")
+                    }
+                    TextureShape::D2Array => format!(
+                        "textureGrad{offset_name}({name}, vec4({at}, {value}), vec2(0.0), \
+                         vec2(0.0){offset})"
+                    ),
+                    // There is no way to name a level, but shadow maps have one.
+                    _ => format!("texture({name}, vec4({at}, {value}))"),
+                }
+            }
+        }
+    }
+
+    fn place(&mut self, place: &Place) -> String {
+        match place {
+            Place::Temp { register, int } => {
+                self.temps.insert((*register, *int));
+                let kind = if *int { 'i' } else { 'r' };
+                format!("bf_{kind}{register}")
+            }
+            Place::Scratch(id) => format!("bf_s{id}"),
+            Place::Indexable { register, row } => format!("bf_x{register}[{}]", self.expr(row)),
+            Place::Immediates(row) => format!("bf_icb[{}]", self.expr(row)),
+            Place::Input(index) => match self.module.inputs.get(*index) {
+                Some(input) if self.is_vertex() => attribute(input),
+                Some(input) => passed(input),
+                None => String::new(),
+            },
+            Place::Output(index) => match self.module.outputs.get(*index) {
+                Some(output) if self.is_vertex() => passed(output),
+                Some(output) => target(output),
+                None => String::new(),
+            },
+            Place::Position if self.module.is_direct3d_position => "bf_position".into(),
+            Place::Position => "gl_Position".into(),
+            // Depth as Direct3D measures it, and w before the division.
+            Place::FragCoord => {
+                "vec4(gl_FragCoord.xy, 1.0 - gl_FragCoord.z, 1.0 / gl_FragCoord.w)".into()
+            }
+            Place::GlFragCoord => "gl_FragCoord".into(),
+            Place::FragDepth => "gl_FragDepth".into(),
+            Place::FrontFacing => "(gl_FrontFacing ? -1 : 0)".into(),
+            Place::VertexId => "gl_VertexID".into(),
+            Place::InstanceId => "gl_InstanceID".into(),
+            Place::Eye => {
+                self.eye = true;
+                self.eye_text()
+            }
+            Place::Uniform { uniform, row } => {
+                let Some(uniform) = self.module.uniforms.get(*uniform) else {
+                    return String::new();
+                };
+                let name = uniform_name(uniform);
+                match row {
+                    Some(row) => format!("{name}[{}]", self.expr(row)),
+                    None => name,
+                }
+            }
+            Place::Block { block, row } => {
+                let block = self.module.blocks.get(*block);
+                let name = block.map_or("", |block| block.name.as_str());
+                format!("bf_{name}[{}]", self.expr(row))
+            }
+            Place::StereoMatrix { name, row } => {
+                self.stereo = true;
+                format!("hlslcc_mtx4x4{name}[{}]", self.expr(row))
+            }
+            Place::StereoPosition => {
+                self.stereo = true;
+                format!("unity_StereoWorldSpaceCameraPos[{}]", self.eye_text())
+            }
+            Place::StereoPositionAt(eye) => {
+                self.stereo = true;
+                format!("unity_StereoWorldSpaceCameraPos[{}]", self.expr(eye))
+            }
+            Place::Word { buffer, index } => {
+                let buffer = self.module.buffers.get(*buffer);
+                let name = buffer.map_or("", |(_, name)| name.as_str());
+                format!("{name}_buf[{}]", self.expr(index))
+            }
+        }
+    }
+
+    fn eye_text(&self) -> String {
+        match (self.options.multiview, self.is_vertex()) {
+            (false, _) => "0".into(),
+            (true, true) => "int(gl_ViewID_OVR)".into(),
+            (true, false) => "bf_Eye".into(),
+        }
+    }
+}
+
+fn declare_uniform(out: &mut String, uniform: &Uniform) {
+    let name = uniform_name(uniform);
+    let ty = type_name(Type::new(uniform.scalar, uniform.columns));
+    let size = match (uniform.is_matrix, uniform.array_size) {
+        (true, count) => format!("[{}]", 4 * count.max(1)),
+        (false, 0) => String::new(),
+        (false, count) => format!("[{count}]"),
+    };
+    line(out, format_args!("uniform \t{ty} {name}{size};"));
+}
+
+fn uniform_name(uniform: &Uniform) -> String {
+    let prefix = if uniform.is_matrix {
+        "hlslcc_mtx4x4"
+    } else {
+        ""
+    };
+    format!("{prefix}{}", uniform.name)
+}
+
+fn block_start(out: &mut String, binding: usize, name: &str) {
+    line(
+        out,
+        format_args!(
+            "#if HLSLCC_ENABLE_UNIFORM_BUFFERS\nUNITY_BINDING({binding}) uniform {name} {{\n#endif"
+        ),
+    );
+}
+
+fn block_end(out: &mut String) {
+    out.push_str("#if HLSLCC_ENABLE_UNIFORM_BUFFERS\n};\n#endif\n");
+}
+
+fn declare_stereo(out: &mut String) {
+    block_start(out, 0, "UnityStereoGlobals");
+    for name in STEREO_MATRICES {
+        line(
+            out,
+            format_args!("\tUNITY_UNIFORM vec4 hlslcc_mtx4x4{name}[8];"),
+        );
+    }
+    out.push_str("\tUNITY_UNIFORM vec3 unity_StereoWorldSpaceCameraPos[2];\n");
+    out.push_str("\tUNITY_UNIFORM vec4 unity_StereoScaleOffset[2];\n");
+    block_end(out);
+}
+
+fn attribute(item: &Varying) -> String {
+    format!("in_{}{}", item.name, item.index)
+}
+
+fn passed(item: &Varying) -> String {
+    format!("vs_{}{}", item.name, item.index)
+}
+
+fn target(item: &Varying) -> String {
+    format!("SV_Target{}", item.index)
+}
+
+fn type_name(ty: Type) -> &'static str {
+    match (ty.scalar, ty.width) {
+        (Scalar::Float, 1) => "float",
+        (Scalar::Float, 2) => "vec2",
+        (Scalar::Float, 3) => "vec3",
+        (Scalar::Float, _) => "vec4",
+        (Scalar::Int, 1) => "int",
+        (Scalar::Int, 2) => "ivec2",
+        (Scalar::Int, 3) => "ivec3",
+        (Scalar::Int, _) => "ivec4",
+        (Scalar::Uint, 1) => "uint",
+        (Scalar::Uint, 2) => "uvec2",
+        (Scalar::Uint, 3) => "uvec3",
+        (Scalar::Uint, _) => "uvec4",
+    }
+}
+
+fn swizzle_text(components: &[u8]) -> String {
+    let mut text = String::from(".");
+    text.extend(components.iter().map(|component| match component {
+        0 => 'x',
+        1 => 'y',
+        2 => 'z',
+        _ => 'w',
+    }));
+    text
+}
+
+fn literal_text(scalar: Scalar, bits: &[u32]) -> String {
+    let one = |bits: u32| match scalar {
+        Scalar::Float => float_text(bits),
+        Scalar::Int => int_text(bits),
+        Scalar::Uint => format!("{bits}u"),
+    };
+    match bits {
+        [only] => one(*only),
+        [first, rest @ ..] => {
+            let ty = type_name(Type::new(scalar, bits.len() as u8));
+            if rest.iter().all(|item| item == first) {
+                return format!("{ty}({})", one(*first));
+            }
+            let parts: Vec<String> = bits.iter().map(|bits| one(*bits)).collect();
+            format!("{ty}({})", parts.join(", "))
+        }
+        [] => String::new(),
+    }
+}
+
+/// The shortest text that reads back as the same float.
+fn float_text(bits: u32) -> String {
+    let value = f32::from_bits(bits);
+    if value == 0.0 && value.is_sign_positive() || value.is_normal() {
+        if value < 0.0 {
+            return format!("({value:?})");
+        }
+        return format!("{value:?}");
+    }
+    format!("uintBitsToFloat({bits}u)")
+}
+
+fn int_text(bits: u32) -> String {
+    match bits as i32 {
+        i32::MIN => "int(2147483648u)".into(),
+        value if value < 0 => format!("({value})"),
+        value => value.to_string(),
+    }
+}

@@ -67,7 +67,7 @@ pub fn save(id: u32, asset: &[u8]) -> Result<()> {
 }
 
 /// The bundles in an asset, with their names if it is an archive.
-fn bundles(asset: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+pub fn bundles(asset: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     if asset.starts_with(Bundle::MAGIC) {
         return Ok(vec![(String::new(), asset.to_vec())]);
     }

@@ -187,10 +187,7 @@ impl Operand {
         };
         if extended {
             let mut token = Unpack(tokens.next()?);
-            if token.0 == 1 {
-                // Legal, but it would be lost because it changes nothing.
-                return Err(Error::Unsupported("empty operand modifier".into()));
-            }
+            // An extension may ask for nothing. It is legal and not written back.
             let form = token.take(0, 6);
             if form != 1 {
                 return Err(unsupported("extended operand", form));

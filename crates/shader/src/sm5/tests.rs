@@ -229,7 +229,7 @@ fn unknown_forms_are_unsupported() {
     ] {
         unsupported(PS_5_0, &[op(4, 4), operand, 0, 0]);
     }
-    for extension in [0, 1, 2, 1 << 8 | 1, 3 << 14 | 1, 1 << 31 | 1] {
+    for extension in [0, 2, 1 << 8 | 1, 3 << 14 | 1, 1 << 31 | 1] {
         unsupported(PS_5_0, &[op(4, 3), 1 << 31, extension]);
     }
     // An index whose register is itself indexed, without end.
@@ -241,6 +241,13 @@ fn unknown_forms_are_unsupported() {
         let result = Program::decode(&program(PS_5_0, &[instruction]));
         assert!(matches!(result, Err(Error::Malformed(_))));
     }
+}
+
+#[test]
+fn drops_operand_extensions_that_change_nothing() {
+    let read = |tokens: &[u32]| Program::decode(&program(PS_5_0, &[tokens])).unwrap();
+    let plain = read(&[op(4, 2), 0]);
+    assert_eq!(read(&[op(4, 3), 1 << 31, 1]), plain);
 }
 
 #[test]

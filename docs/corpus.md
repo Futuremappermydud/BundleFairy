@@ -93,4 +93,155 @@ macOS (Metal). The 68 files hold 82 bundles.
 - No shader runs its own code here. Of 409 shaders in the bundles, 98 count as
   supported, and all 98 name a fallback.
 
+**Converting to single-pass instanced**
+
+All 68 files convert to `pc-birp-spi`. Of their 329 PC shaders:
+
+| Shaders | Result |
+| --- | --- |
+| 220 | translated from their SP variants |
+| 78 | translated from single-eye variants, having no stereo ones |
+| 29 | already SPI (Unity 2021.3 and 6000.0), unchanged |
+| 2 | no programs, unchanged |
+
+- **Images:** the 298 translated shaders have 1,282 distinct variants. Drawn with D3D11
+  (D3DMetal) and made-up inputs, all 1,282 match the original in both eyes to within
+  0.1%, and in every one the two eyes differ. See the
+  [harness](../harness/README.md) for what that leaves out.
+- **Double-wide originals:** 1,090 of the 1,282 also match when the originals share one
+  wide target as in SP. The other 192 all work with screen positions, and the report
+  notes each of their shaders.
+- **Unity:** all 68 Windows bundles load and instantiate in the editor with no errors.
+  Only the 298 translated shaders changed.
+- **Not tested:** the game, a headset, or any Unity player drawing in SPI.
+
+**Converting to single-pass**
+
+- **Round trip (SP → SPI → SP):** all 966 distinct variants drawn with D3D11 (`cargo xtask render single-pass`)
+  match Unity's SP originals in both eyes.
+- **Unity-made SPI shaders (29 in Unity 2021.3 and 6000.0):** all 29 convert to `pc-birp-sp`.
+  Of 136 distinct variants drawn against the SPI originals slice by slice, 127 match in both eyes.
+  The 9 that differ are `BeatSaber/Unlit Glow` (1 variant, eye 1 empty) and
+  `Just_Ashtin_/FresnelAdvanced` (8 variants, eye 1 empty and eye 0 overdrawn) in `7919-0.bundle`,
+  whose Unity-compiled SPI vertex shaders do not output `SV_RenderTargetArrayIndex`.
+- **Extra `birp_spi` survey files (14):** 13 convert to `pc-birp-sp` (including `7930` and `7892`,
+  which use `bfi` and direct `and` writes to the eye output). `8155` (`Custom/rsih saber mat`) is
+  `Unsupported` because it uses an unshifted `iadd` on the raw instance id.
+
+**PC/Quest pairs**
+
+The two halves of all 14 pairs have the same objects, path ids and type trees. They
+differ only in shaders, textures, the bundle's name and the build target.
+
+- Unity turned DXT1 into ETC (34) and DXT5 into ETC2 RGBA8 (47), and left RGBA32 alone.
+- Every Quest shader has three copies of each variant, one for each hardware tier.
+- PC variants compiled for `SHADOWS_SCREEN` read a screen texture. The Quest ones read
+  the light's shadow map.
+
+**Converting to Quest**
+
+All 68 files convert to `quest-birp-multiview`, 54 of them from `.saber` to `.whacker`
+(including 7061 via the tessellation fallback and 7919, 7928, 7940, 7976, 8122, 8167 from
+Unity 2021.3 or 6000.0).
+
+For the 14 pairs, the PC half was converted and compared with Unity's Quest half:
+
+- **Objects:** the 2,641 that are not shaders or textures are equal, apart from the
+  bundle's name and texture stream positions. Render state is equal in all 80 shaders.
+- **Variants:** 8,610 are in both. We lack 96, all fragment programs in one pass of
+  `BeatSaber/Uber` (7885 and 8121) for which Unity's version has no vertex programs.
+- **Textures:** 201 are at least as close to the PC original as Unity's. Nine are further
+  off, two of them by more than 1 dB: 49.1 against 52.1 dB, and 42.1 against 43.5 dB.
+
+**Images:** all 68 files together have 608 distinct multiview variants (up from 562). Each
+was drawn with GLES and compared with the PC version drawn with D3D11, using made-up
+inputs:
+
+| Variants | Result |
+| --- | --- |
+| 589 | match in both eyes (all 46 new variants match). Unity's version also matches for 103, does not for 15, and does not exist for 471. |
+| 8 | differ, but no more than Unity's: `Urki/NoteSimple`, which cuts pixels at a threshold |
+| 10 | differ, but so does the D3D11 version from itself when its settings move by 0.0002% and its image by a 256th of a pixel: `StarNest` (5656) |
+| 1 | differs for an unknown reason: `Custom/FusionIsRetarded` (4666), a ray-marched fractal, in 17% of its pixels |
+
+There is no variant where Unity's version matches and ours does not.
+
+**Sabers to whackers:** 84 of the 86 trails in the 54 `.saber` files map to whacker trails.
+The other two (3968) are disabled by their author. 19 sabers have neither a description nor
+a cover image. One published whacker (7908) names a cover image it does not contain.
+
+**Unity:** all 122 bundles in the 61 converted files load and instantiate in the editor
+with no errors. The Quest shaders do not run there.
+
+**Not tested:** a headset, the Quest game or its mods, and speed or memory use there. All
+Quest references are from Unity 2019.3, so nothing shows that a Quest player accepts
+the output for older versions. No reference has a grab pass.
+
+**Parsing Quest GLSL ES**
+
+- `cargo xtask glsl` parses 306 of 306 distinct GLES3 programs from the 14 Android
+  bundles (154 multiview).
+- `cargo xtask render glsl` parses each program, writes it back with `glsl::write`, and
+  draws both with ANGLE on SwiftShader. 306 of 306 match in both eyes (0 clear in both
+  eyes, 0 differ, 0 draw errors).
+
+**Round-tripping IR to DXBC**
+
+`cargo xtask render emit` lowered 1,035 distinct D3D11 vertex and pixel pairs from the
+corpus (29 Unity 2021/6000 shader blobs excluded as version `202012090`) and re-emitted
+them through `emit`:
+
+| Mode | Tried | Emitted | Accepted | Matched (0.1%) | Differed |
+| --- | --- | --- | --- | --- | --- |
+| `Mono` | 1,035 | 1,030 | 1,030 | 990 | 40 |
+| `Instanced` | 552 | 547 | 547 | 523 | 24 |
+| `SinglePass` | 552 | 547 | 547 | 517 | 30 |
+
+All 5 unemitted pairs in each mode are `7061 ossocore/DistortionFlow` (tessellation). No
+emitted pair was rejected or blank. All 40 `Mono` and 24 `Instanced` diffs are `5656
+All4thlulz/StarNest/2D Double Sided (ViewDir)` (32/16) and `8121 Urki/NoteSimple` (8/8).
+`SinglePass` has 6 additional diffs (`5319 BeatSaber/Standard`, `5656 Olanigan/IceBreak`,
+`5968 N5KK7/Grabpass :3`, `7257 Alasta/Refraction`) from packed screen textures compared
+against separate-eye originals.
+
+**Converting Quest to PC**
+
+`cargo xtask corpus pc` takes the PC half away from the 14 pairs and makes it again from
+Unity's Quest half. The other 54 files have no Quest half, so they go to Quest and back.
+
+- **Pairs:** all 14 convert to both `pc-birp-spi` and `pc-birp-sp`. Every object that is not a
+  shader or texture equals the one in Unity's PC half, apart from the bundle's name.
+- **The others:** 48 of 54 convert. The other six are from Unity 2021 or later.
+- **Textures:** 209 of 210 in the pairs get the format Unity used. The other stays RGB24, where
+  Unity has DXT1. Compressing twice costs quality: 76 are within 1 dB of the Quest texture's
+  distance to Unity's PC one, 125 are 1 to 3 dB further and 9 more than that. One texture, in
+  7949 and 7977, falls below 30 dB: 28.3, where the Quest one has 29.5.
+- **Unity:** all 124 converted bundles load and instantiate in the editor with no errors.
+- **Images:** drawn with D3D11 and compared with the GLES programs they came from
+  (`cargo xtask render pc`), by the same rule as above:
+
+| Variants | Mono | SPI | SP |
+| --- | --- | --- | --- |
+| match | 551 | 552 | 552 |
+| differ, but the shader is unstable (`StarNest`), or listed with a reason | 11 | 12 | 12 |
+| differ otherwise | 0 | 0 | 0 |
+
+The two that are listed are `FusionIsRetarded` (4666), unexplained in both directions, and
+one variant of `FresnelAdvanced` (7949), where the Quest original picks the wrong eye for some
+pixels. With rounding added to that original, 2 pixels of the right eye differ instead of 422.
+
+**Compared with Unity's own PC shaders** (`cargo xtask render pc unity`), 103 of 126 variants from
+the pairs draw the same. The other 23 are in shaders whose Quest version by Unity differs too.
+Quest shaders are not always the same as PC ones, so an asset's own PC bundle is always kept.
+
+**Sabers outside the corpus**
+
+254 more PC sabers from the BeatMods listing were converted, without drawing them:
+
+| Target | Converted | Refused |
+| --- | --- | --- |
+| `pc-birp-spi` | 252 | 5033 (several graphics APIs), 5940 (geometry shader) |
+| `pc-birp-sp` | 253 | 8155 (unrecognised use of the instance id) |
+| `quest-birp-multiview` | 251 | 4829 (crunched texture), 5033 (old shader format), 5940 (geometry shader) |
+
 **Gaps:** no URP references, and only sabers have been examined.

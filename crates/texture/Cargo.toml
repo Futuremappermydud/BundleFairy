@@ -1,0 +1,14 @@
+[package]
+name = "bundle-fairy-texture"
+description = "Texture decoding and ETC2 encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bundle-fairy-core.workspace = true
+texture2ddecoder = { version = "0.1", default-features = false, features = ["alloc"] }

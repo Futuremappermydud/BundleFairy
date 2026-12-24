@@ -51,17 +51,10 @@ fn inspect_archive(input: &[u8], limits: &Limits) -> Result<Inspection> {
     let mut remaining = limits.max_unpacked_bytes;
     let mut bundles = Vec::new();
     for index in 0..archive.len() {
-        let entry = archive.by_index(index).map_err(|e| malformed(&e))?;
+        let mut entry = archive.by_index(index).map_err(|e| malformed(&e))?;
         let path = entry.name().to_owned();
-        let mut bytes = Vec::new();
-        // Zip headers can lie about sizes, so bound the read itself.
-        entry
-            .take(remaining.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| malformed(&e))?;
-        remaining = remaining
-            .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| Error::LimitExceeded("archive unpacked size".into()))?;
+        let bytes = read_entry(&mut entry, remaining)?;
+        remaining -= bytes.len() as u64;
         if bytes.starts_with(Bundle::MAGIC) {
             bundles.push(inspect_bundle(Some(path), &bytes, limits)?);
         }
@@ -75,6 +68,20 @@ fn inspect_archive(input: &[u8], limits: &Limits) -> Result<Inspection> {
         container: Container::Archive,
         bundles,
     })
+}
+
+/// Reads at most `limit` bytes. Zip headers can lie about sizes, so this bounds
+/// the read itself.
+pub(crate) fn read_entry(entry: &mut impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| Error::Malformed(format!("zip: {error}")))?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::LimitExceeded("archive unpacked size".into()));
+    }
+    Ok(bytes)
 }
 
 fn inspect_bundle(path: Option<String>, input: &[u8], limits: &Limits) -> Result<BundleInfo> {

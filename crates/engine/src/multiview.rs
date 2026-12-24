@@ -1,0 +1,1089 @@
+//! Turns D3D11 shaders into GLSL ES ones with multiview variants, for Quest.
+//!
+//! The output has the shape Unity 2019.3 gives the same shaders on Android. Each
+//! vertex entry holds the text of a whole program, and fragment entries are
+//! empty. See `docs/shaders.md`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
+use bundle_fairy_shader::{
+    glsl::{self, Linked, Options, STEREO_MATRICES},
+    ir::{
+        self, BufferLayout, CameraNames, MemberLayout, Scalar, StageInput, TextureShape, Uniform,
+    },
+};
+use bundle_fairy_unity::{
+    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
+    ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, StructParameter, Value,
+};
+
+use crate::shader_object::*;
+
+/// Unity's number for GLES3 among graphics APIs.
+pub const GLES3: u32 = 9;
+/// Program types.
+const GLES31_PROGRAM: i32 = 3;
+const GLES3_PROGRAM: i32 = 4;
+const SM5_PROGRAMS: [i32; 2] = [16, 18];
+
+/// Shadows from a screen-sized image, which Unity does not make on Android. The
+/// same keyword there means reading the light's own shadow map.
+pub const SCREEN_SHADOWS: &str = "SHADOWS_SCREEN";
+pub const MULTIVIEW: &str = "STEREO_MULTIVIEW_ON";
+/// What Unity adds to a variant's `m_ShaderRequirements` for multiview.
+pub const MULTIVIEW_REQUIREMENTS: i64 = 0xfeb;
+/// Unity stores every Android variant once for each of its hardware tiers.
+const TIERS: i64 = 3;
+
+const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, so displacement between vertices and patch culling are lost";
+/// The hull/domain bits of the pass mask and requirements word.
+const PATCH_PROGRAMS: i64 = 0x30;
+const PATCH_REQUIREMENTS: i64 = 0x30000;
+
+const LOOSE: &str = "$Globals";
+const STEREO_GLOBALS: &str = "UnityStereoGlobals";
+const STEREO_GLOBALS_SIZE: i32 = 1088;
+/// Unity scales screen positions by this, whose sign is that of the platform.
+pub const PROJECTION_PARAMETERS: &str = "_ProjectionParams";
+
+/// Single-eye matrices and their names in stereo.
+const CAMERA_MATRICES: [(&str, &str); 8] = [
+    ("glstate_matrix_projection", "unity_StereoMatrixP"),
+    ("unity_MatrixV", "unity_StereoMatrixV"),
+    ("unity_MatrixInvV", "unity_StereoMatrixInvV"),
+    ("unity_MatrixVP", "unity_StereoMatrixVP"),
+    ("unity_CameraProjection", "unity_StereoCameraProjection"),
+    (
+        "unity_CameraInvProjection",
+        "unity_StereoCameraInvProjection",
+    ),
+    ("unity_WorldToCamera", "unity_StereoWorldToCamera"),
+    ("unity_CameraToWorld", "unity_StereoCameraToWorld"),
+];
+const CAMERA: CameraNames = CameraNames {
+    matrices: &CAMERA_MATRICES,
+    position: "_WorldSpaceCameraPos",
+    eye: "unity_StereoEyeIndex",
+};
+/// Matrices whose depth Unity adapts to the graphics API. The
+/// `unity_CameraProjection` pair always follows OpenGL.
+const PROJECTIONS: [&str; 2] = ["glstate_matrix_projection", "unity_MatrixVP"];
+
+/// Converts every D3D11 shader in `file`.
+pub fn convert_shaders(
+    file: &mut SerializedFile,
+    limits: &Limits,
+    entries: &mut Vec<ReportEntry>,
+) -> Result<()> {
+    for object in file.objects.clone() {
+        if file.object_type(&object)?.class_id != SHADER_CLASS {
+            continue;
+        }
+        let mut shader = file.read_object(&object, limits)?;
+        let name = shader
+            .field("m_ParsedForm")?
+            .field("m_Name")?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let notes = convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
+        file.replace_object(object.path_id, &shader)?;
+        let mut note = String::from("from its Direct3D 11 variants");
+        let fidelity = if notes.contains(TESSELLATION_NOTE) {
+            Fidelity::Fallback
+        } else {
+            Fidelity::Translated
+        };
+        for extra in notes {
+            note.push_str("; ");
+            note.push_str(extra);
+        }
+        entries.push(ReportEntry {
+            kind: "shader".into(),
+            name,
+            fidelity,
+            note: Some(note),
+        });
+    }
+    Ok(())
+}
+
+/// Checks that every shader in a finished file is for GLES3 and can be read.
+pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
+    for object in &file.objects {
+        if file.object_type(object)?.class_id == SHADER_CLASS {
+            let shader = file.read_object(object, limits)?;
+            Blob::read_player(&shader, GLES3.into(), limits)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns notes for the report.
+fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'static str>> {
+    let form = shader.field("m_ParsedForm")?;
+    let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
+    for pass in passes(form)? {
+        if integer(pass, "m_Type")? == GRAB_PASS
+            && let Some(name) = pass.field("m_TextureName")?.as_str()
+            && !name.is_empty()
+        {
+            grabbed.insert(name.to_owned());
+        }
+    }
+    let source = Blob::read_player(shader, D3D11, limits)?;
+    let keyword_form = match form.get("m_KeywordNames") {
+        Some(_) => {
+            let form = shader.field_mut("m_ParsedForm")?;
+            let index = multiview_keyword(form)?;
+            Some((
+                fields(vec![(
+                    "m_KeywordNames",
+                    form.field("m_KeywordNames")?.clone(),
+                )]),
+                index,
+            ))
+        }
+        None => None,
+    };
+    let mut output = Output {
+        source: &source,
+        grabbed: &grabbed,
+        programs: Vec::new(),
+        known: HashMap::new(),
+        notes: BTreeSet::new(),
+        limits,
+        size: 0,
+    };
+    let multiple = shader
+        .field("platforms")?
+        .as_array()
+        .is_some_and(|values| values.len() > 1);
+    let form = shader.field_mut("m_ParsedForm")?;
+    for sub_shader in array_mut(form.field_mut("m_SubShaders")?)? {
+        for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
+            if multiple {
+                keep_d3d11(pass)?;
+            }
+            output.pass(pass, keyword_form.as_ref())?;
+        }
+    }
+    let Output {
+        programs, notes, ..
+    } = output;
+    let segmented = source.programs.segmented;
+    let mut blob = source;
+    blob.programs = ShaderPrograms {
+        programs,
+        segmented,
+    };
+    blob.write_only(shader, GLES3)?;
+    Ok(notes)
+}
+
+/// The legacy parsed form interleaves records from all APIs, each indexing its
+/// own segment. The GPU program type identifies Direct3D 11 records.
+fn keep_d3d11(pass: &mut Value) -> Result<()> {
+    for stage in STAGES {
+        let Some(stage) = pass.get_mut(stage) else {
+            continue;
+        };
+        let records = array_mut(stage.field_mut("m_SubPrograms")?)?;
+        if records.is_empty() {
+            continue;
+        }
+        records.retain(|record| {
+            matches!(
+                record.get("m_GpuProgramType").and_then(Value::as_i64),
+                Some(15..=22)
+            )
+        });
+        if records.is_empty() {
+            return Err(Error::Unsupported(
+                "a stage without Direct3D 11 variants".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One variant of a stage in the parsed form.
+pub struct Variant {
+    /// Sorted, with local ones included.
+    pub keywords: Vec<String>,
+    pub program: ShaderProgram,
+    pub parsed: Value,
+    pub group: usize,
+}
+
+struct Output<'a> {
+    source: &'a PlayerBlob,
+    grabbed: &'a BTreeSet<String>,
+    programs: Vec<ShaderEntry>,
+    /// Programs already stored, by content.
+    known: HashMap<Vec<u8>, usize>,
+    notes: BTreeSet<&'static str>,
+    limits: &'a Limits,
+    size: u64,
+}
+
+impl Output<'_> {
+    fn pass(&mut self, pass: &mut Value, player: Option<&(Value, u16)>) -> Result<()> {
+        if let Some(platforms) = pass.get_mut("m_Platforms") {
+            *platforms = Value::Bytes(vec![GLES3 as u8]);
+        }
+        if !stage_variants(pass, "progGeometry")?.is_empty() {
+            return Err(Error::Unsupported("geometry shaders on Quest".into()));
+        }
+        if !stage_variants(pass, "progRayTracing")?.is_empty() {
+            return Err(Error::Unsupported("ray tracing shaders on Quest".into()));
+        }
+        let tessellated = !stage_variants(pass, "progHull")?.is_empty()
+            || !stage_variants(pass, "progDomain")?.is_empty();
+        let old_names = names_by_index(pass)?;
+        let empty = Value::Array(Vec::new());
+        let form = player.map_or(&empty, |(form, _)| form);
+        let vertices = self.variants(form, pass, "progVertex", false)?;
+        let fragments = self.variants(form, pass, "progFragment", false)?;
+        let (hulls, domains) = if tessellated {
+            let hulls = self.variants(form, pass, "progHull", false)?;
+            let domains = self.variants(form, pass, "progDomain", false)?;
+            if hulls.is_empty() || domains.is_empty() {
+                return Err(Error::Unsupported("incomplete tessellation pass".into()));
+            }
+            self.notes.insert(TESSELLATION_NOTE);
+            (hulls, domains)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if vertices.is_empty()
+            && fragments.is_empty()
+            && stage_variants(pass, "progVertex")?.is_empty()
+            && stage_variants(pass, "progFragment")?.is_empty()
+        {
+            return Ok(());
+        }
+        let from_instanced =
+            player.is_some() && !tessellated && vertices.is_empty() && fragments.is_empty();
+        let (vertices, fragments) = if from_instanced {
+            self.notes
+                .insert("from stereo-keyword variants with no stereo or instance inputs");
+            (
+                self.variants(form, pass, "progVertex", true)?,
+                self.variants(form, pass, "progFragment", true)?,
+            )
+        } else {
+            (vertices, fragments)
+        };
+        if vertices.is_empty() || fragments.is_empty() {
+            return Err(Error::Unsupported(
+                "a pass without single-eye variants of both stages".into(),
+            ));
+        }
+
+        let mut names = Names::empty();
+        let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
+        let keyword = player.map(|(_, index)| *index);
+        for vertex in &vertices {
+            let mut source = vertex;
+            if vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
+                source = without_shadows(vertex, &vertices)?;
+                self.notes
+                    .insert("shadows from the main light are left out");
+            }
+            let fragment = matching(source, &fragments)?;
+            let patch = if tessellated {
+                Some((matching(source, &hulls)?, matching(source, &domains)?))
+            } else {
+                None
+            };
+            for multiview in [false, true] {
+                let (mut program, notes) =
+                    self.translate(source, fragment, patch, from_instanced, multiview)?;
+                program.keywords.clone_from(&vertex.program.keywords);
+                set_multiview(&mut program, multiview);
+                self.notes.extend(notes);
+                self.push_variant(
+                    &mut vertex_records,
+                    vertex,
+                    program,
+                    &mut names,
+                    &old_names,
+                    keyword,
+                )?;
+            }
+        }
+        for fragment in &fragments {
+            for multiview in [false, true] {
+                let mut empty = fragment
+                    .program
+                    .with_code(gles_kind(&fragment.program), Vec::new());
+                set_multiview(&mut empty, multiview);
+                self.push_variant(
+                    &mut fragment_records,
+                    fragment,
+                    empty,
+                    &mut names,
+                    &old_names,
+                    keyword,
+                )?;
+            }
+        }
+        for (stage, records) in [
+            ("progVertex", vertex_records),
+            ("progFragment", fragment_records),
+        ] {
+            records.write(pass.field_mut(stage)?, tessellated)?;
+        }
+        if tessellated {
+            let mask = pass.field_mut("m_ProgramMask")?;
+            set_integer(mask, mask.as_i64().unwrap_or_default() & !PATCH_PROGRAMS)?;
+            for stage in ["progHull", "progDomain"] {
+                let stage = pass.field_mut(stage)?;
+                for field in [
+                    "m_SubPrograms",
+                    "m_PlayerSubPrograms",
+                    "m_ParameterBlobIndices",
+                ] {
+                    if let Some(array) = stage.get_mut(field) {
+                        array_mut(array)?.clear();
+                    }
+                }
+            }
+        }
+        if let Some(index) = keyword {
+            if let Some(mask) = pass.get_mut("m_SerializedKeywordStateMask") {
+                let mask = array_mut(mask)?;
+                if !mask.contains(&Value::U16(index)) {
+                    mask.push(Value::U16(index));
+                    mask.sort_by_key(Value::as_u64);
+                }
+            }
+            self.notes.insert("the Unity 2021+ GLES layout is inferred from older Quest and newer Direct3D bundles");
+        }
+        names.write(pass)
+    }
+
+    fn variants(
+        &self,
+        form: &Value,
+        pass: &Value,
+        stage: &str,
+        instanced: bool,
+    ) -> Result<Vec<Variant>> {
+        let mut found = Vec::new();
+        for variant in stage_variants(pass, stage)? {
+            let mut parsed = variant.record.clone();
+            let mut words = variant_keywords(form, pass, &parsed)?;
+            let has_instancing = words.iter().any(|word| word == INSTANCED);
+            if has_instancing != instanced
+                || words
+                    .iter()
+                    .any(|word| [SINGLE_PASS, MULTIVIEW].contains(&word.as_str()))
+            {
+                continue;
+            }
+            let mut program = self.source.resolve(pass, stage, &variant)?;
+            if instanced {
+                let indices = array_mut(parsed.field_mut("m_KeywordIndices")?)?;
+                let mut words = words.iter();
+                indices.retain(|_| words.next().is_some_and(|word| word != INSTANCED));
+                program.keywords.retain(|word| word != INSTANCED);
+            }
+            words.retain(|word| word != INSTANCED);
+            words.sort_unstable();
+            found.push(Variant {
+                keywords: words,
+                program,
+                parsed,
+                group: variant.group,
+            });
+        }
+        Ok(found)
+    }
+
+    fn store(&mut self, entry: ShaderEntry) -> Result<usize> {
+        let bytes = match &entry {
+            ShaderEntry::Program(program) => program.write()?,
+            ShaderEntry::Parameters(parameters) => parameters.write()?,
+        };
+        if let Some(index) = self.known.get(&bytes) {
+            return Ok(*index);
+        }
+        self.size = self.size.saturating_add(bytes.len() as u64);
+        self.limits.check_unpacked(self.size)?;
+        let index = self.programs.len();
+        self.programs.push(entry);
+        self.known.insert(bytes, index);
+        Ok(index)
+    }
+
+    fn push_variant(
+        &mut self,
+        records: &mut Records,
+        variant: &Variant,
+        mut program: ShaderProgram,
+        names: &mut Names,
+        old_names: &BTreeMap<i64, String>,
+        keyword: Option<u16>,
+    ) -> Result<()> {
+        if let Some(keyword) = keyword {
+            let parsed = player_record(&variant.parsed, &program, keyword)?;
+            let parameters = ShaderParameters {
+                buffers: std::mem::take(&mut program.buffers),
+                bindings: std::mem::take(&mut program.bindings),
+            };
+            let params = self.store(ShaderEntry::Parameters(parameters))?;
+            let index = self.store(ShaderEntry::Program(program))?;
+            records.player.push((variant.group, parsed, index, params));
+        } else {
+            let parsed = record(&variant.parsed, &program, names, old_names)?;
+            let index = self.store(ShaderEntry::Program(program))?;
+            push_tiers(&mut records.legacy, parsed, index)?;
+        }
+        Ok(())
+    }
+
+    fn translate(
+        &self,
+        vertex: &Variant,
+        fragment: &Variant,
+        patch: Option<(&Variant, &Variant)>,
+        from_instanced: bool,
+        multiview: bool,
+    ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
+        let mut notes = BTreeSet::new();
+        let mut sources = vec![&vertex.program, &fragment.program];
+        let vertex_module = match patch {
+            Some((hull, domain)) => {
+                sources.push(&domain.program);
+                ir::lower_tessellation(
+                    &stage_input(&vertex.program)?,
+                    &stage_input(&hull.program)?,
+                    &stage_input(&domain.program)?,
+                )?
+            }
+            None => ir::lower(&stage_input(&vertex.program)?)?,
+        };
+        let is_screen = |name: &str| is_screen_texture(name, self.grabbed, false);
+        let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
+        for module in &mut modules {
+            if from_instanced {
+                check_eye_independent(module)?;
+            }
+            ir::direct3d_clip_space(module, &PROJECTIONS, PROJECTION_PARAMETERS);
+        }
+        let is_grabbed = |name: &str| self.grabbed.contains(name);
+        if modules
+            .iter()
+            .any(|module| module.textures.iter().any(|item| is_grabbed(&item.name)))
+        {
+            notes.insert("it distorts what is behind it, which has not been checked on Quest");
+        }
+        if multiview {
+            for module in &mut modules {
+                ir::multiview(module, &CAMERA, is_screen)?;
+            }
+        }
+        let [vertex_module, fragment_module] = &modules;
+        let kind = patch.is_some()
+            || sources
+                .iter()
+                .any(|program| SM5_PROGRAMS.contains(&program.kind));
+        let options = Options {
+            es31: kind,
+            multiview,
+        };
+        let linked = glsl::write(vertex_module, fragment_module, options)?;
+        let mut output = vertex.program.with_code(
+            if kind { GLES31_PROGRAM } else { GLES3_PROGRAM },
+            linked.source.clone().into_bytes(),
+        );
+        // Unity's own value for Direct3D has extra bits, so work it out.
+        output.source_map = vertex
+            .program
+            .channels
+            .iter()
+            .filter_map(|[source, _]| 1i32.checked_shl(u32::try_from(*source).ok()?))
+            .fold(0, |map, bit| map | bit);
+        describe(&mut output, &linked, &sources)?;
+        Ok((output, notes))
+    }
+}
+
+#[derive(Default)]
+struct Records {
+    legacy: Vec<Value>,
+    player: Vec<(usize, Value, usize, usize)>,
+}
+
+impl Records {
+    fn write(self, stage: &mut Value, tessellated: bool) -> Result<()> {
+        let mut legacy = self.legacy;
+        if tessellated {
+            for record in &mut legacy {
+                drop_patch_requirements(record)?;
+            }
+        }
+        *stage.field_mut("m_SubPrograms")? = Value::Array(legacy);
+        if self.player.is_empty() {
+            return Ok(());
+        }
+        let count = array_mut(stage.field_mut("m_PlayerSubPrograms")?)?.len();
+        let (mut records, mut indices) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+        for (group, mut record, index, params) in self.player {
+            if tessellated {
+                drop_patch_requirements(&mut record)?;
+            }
+            set_integer(record.field_mut("m_BlobIndex")?, index as i64)?;
+            records
+                .get_mut(group)
+                .ok_or_else(|| Error::Malformed("shader player group".into()))?
+                .push(record);
+            let params = u32::try_from(params)
+                .map_err(|_| Error::Unsupported("too many shader entries".into()))?;
+            indices
+                .get_mut(group)
+                .ok_or_else(|| Error::Malformed("shader player group".into()))?
+                .push(Value::U32(params));
+        }
+        *stage.field_mut("m_PlayerSubPrograms")? =
+            Value::Array(records.into_iter().map(Value::Array).collect());
+        *stage.field_mut("m_ParameterBlobIndices")? =
+            Value::Array(indices.into_iter().map(Value::Array).collect());
+        // All generated bindings are variant-specific, including loose uniforms.
+        let common = stage.field_mut("m_CommonParameters")?;
+        for field in [
+            "m_VectorParams",
+            "m_MatrixParams",
+            "m_TextureParams",
+            "m_BufferParams",
+            "m_ConstantBuffers",
+            "m_ConstantBufferBindings",
+            "m_UAVParams",
+            "m_Samplers",
+        ] {
+            array_mut(common.field_mut(field)?)?.clear();
+        }
+        Ok(())
+    }
+}
+
+fn drop_patch_requirements(record: &mut Value) -> Result<()> {
+    if let Some(value) = record.get_mut("m_ShaderRequirements") {
+        set_integer(
+            value,
+            value.as_i64().unwrap_or_default() & !PATCH_REQUIREMENTS,
+        )?;
+    }
+    Ok(())
+}
+
+fn multiview_keyword(form: &mut Value) -> Result<u16> {
+    let words = array_mut(form.field_mut("m_KeywordNames")?)?;
+    let (index, add) = words
+        .iter()
+        .position(|word| word.as_str() == Some(MULTIVIEW))
+        .map_or((words.len(), true), |index| (index, false));
+    if add {
+        words.push(Value::String(MULTIVIEW.into()));
+        let flags = form.field_mut("m_KeywordFlags")?;
+        let Value::Bytes(flags) = flags else {
+            return Err(Error::Malformed("shader keyword flags".into()));
+        };
+        if flags.len() != index {
+            return Err(Error::Malformed("unpaired shader keyword flags".into()));
+        }
+        flags.push(0);
+    }
+    u16::try_from(index).map_err(|_| Error::Unsupported("too many shader keywords".into()))
+}
+
+fn gles_kind(program: &ShaderProgram) -> i32 {
+    if SM5_PROGRAMS.contains(&program.kind) {
+        GLES31_PROGRAM
+    } else {
+        GLES3_PROGRAM
+    }
+}
+
+fn player_record(original: &Value, program: &ShaderProgram, keyword: u16) -> Result<Value> {
+    let mut record = original.clone();
+    set_integer(record.field_mut("m_GpuProgramType")?, program.kind.into())?;
+    if program.has_keyword(MULTIVIEW) {
+        let indices = array_mut(record.field_mut("m_KeywordIndices")?)?;
+        if !indices.contains(&Value::U16(keyword)) {
+            indices.push(Value::U16(keyword));
+            indices.sort_by_key(Value::as_u64);
+        }
+        let requirements = record.field_mut("m_ShaderRequirements")?;
+        set_integer(
+            requirements,
+            requirements.as_i64().unwrap_or(0) | MULTIVIEW_REQUIREMENTS,
+        )?;
+    }
+    Ok(record)
+}
+
+fn check_eye_independent(module: &mut ir::Module) -> Result<()> {
+    // A real SPI program encodes the eye in its instance ID or consumes
+    // stereo state. Such programs require a separate, checked lowering.
+    let uses_stereo_uniform = module
+        .uniforms
+        .iter()
+        .any(|uniform| uniform.name.starts_with("unity_Stereo") || uniform.name == CAMERA.eye);
+    let uses_layered_texture = module.textures.iter().any(|texture| {
+        matches!(
+            texture.shape,
+            TextureShape::D2Array | TextureShape::CubeArray
+        )
+    });
+    let mut uses_instance = false;
+    for statement in &mut module.body {
+        statement.walk_mut(&mut |expr| {
+            uses_instance |= matches!(expr.kind, ir::ExprKind::Read(ir::Place::InstanceId));
+        });
+    }
+    if uses_stereo_uniform || uses_layered_texture || uses_instance {
+        return Err(Error::Unsupported(
+            "only stereo variants, with stereo state or instance inputs".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn set_multiview(program: &mut ShaderProgram, multiview: bool) {
+    if multiview {
+        program.keywords.push(MULTIVIEW.into());
+        program.keywords.sort_unstable();
+    }
+}
+
+/// Repeats a record for each hardware tier.
+fn push_tiers(records: &mut Vec<Value>, record: Value, index: usize) -> Result<()> {
+    for tier in 0..TIERS {
+        let mut record = record.clone();
+        set_integer(record.field_mut("m_BlobIndex")?, index as i64)?;
+        set_integer(record.field_mut("m_ShaderHardwareTier")?, tier)?;
+        records.push(record);
+    }
+    Ok(())
+}
+
+pub fn names_by_index(pass: &Value) -> Result<BTreeMap<i64, String>> {
+    let names = pass.field("m_NameIndices")?.as_map().unwrap_or_default();
+    names
+        .iter()
+        .map(|(name, index)| Some((index.as_i64()?, name.as_str()?.to_owned())))
+        .collect::<Option<_>>()
+        .ok_or_else(|| Error::Malformed("shader name table".into()))
+}
+
+/// The variant that differs only in not having shadows from the main light.
+pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<&'a Variant> {
+    let wanted = || {
+        vertex
+            .keywords
+            .iter()
+            .filter(|word| *word != SCREEN_SHADOWS)
+    };
+    let mut candidates = vertices.iter();
+    candidates
+        .find(|variant| variant.keywords.iter().eq(wanted()))
+        .ok_or_else(|| Error::Unsupported("a shader that always has screen shadows".into()))
+}
+
+/// The fragment variant that Direct3D would use with a vertex variant. Some
+/// keywords, such as `VERTEXLIGHT_ON`, only exist for vertex programs.
+fn matching<'a>(vertex: &Variant, fragments: &'a [Variant]) -> Result<&'a Variant> {
+    fragments
+        .iter()
+        .filter(|fragment| {
+            let mut keywords = fragment.keywords.iter();
+            keywords.all(|keyword| vertex.keywords.binary_search(keyword).is_ok())
+        })
+        .max_by_key(|fragment| fragment.keywords.len())
+        .ok_or_else(|| {
+            let keywords = vertex.keywords.join(" ");
+            Error::Unsupported(format!("no fragment variant for [{keywords}]"))
+        })
+}
+
+/// Reads a program with the names from its metadata.
+fn stage_input(program: &ShaderProgram) -> Result<StageInput<'_>> {
+    let (_, container) = split(program)?;
+    let (mut buffers, mut resources) = (Vec::new(), Vec::new());
+    for binding in &program.bindings {
+        let register = unsigned(binding.register)?;
+        match binding.kind {
+            ShaderBindingKind::Texture { .. } | ShaderBindingKind::Other { kind: 2, .. } => {
+                resources.push((register, binding.name.clone()));
+            }
+            ShaderBindingKind::Other { .. } => {}
+            ShaderBindingKind::ConstantBuffer(_) => {
+                let mut known = program.buffers.iter();
+                let buffer = known
+                    .find(|buffer| buffer.name == binding.name)
+                    .ok_or_else(|| Error::Malformed(format!("no buffer {}", binding.name)))?;
+                buffers.push(layout(buffer, register)?);
+            }
+        }
+    }
+    Ok(StageInput {
+        container,
+        buffers,
+        resources,
+        projections: &PROJECTIONS,
+    })
+}
+
+fn layout(buffer: &ConstantBufferInfo, slot: u32) -> Result<BufferLayout> {
+    let element_rows = match buffer.structs.as_slice() {
+        [] => None,
+        [only] if only.offset == 0 && buffer.parameters.is_empty() && only.size % 16 == 0 => {
+            Some(unsigned(only.size)? / 16)
+        }
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "structures in buffer {}",
+                buffer.name
+            )));
+        }
+    };
+    let members = buffer.parameters.iter().map(|item| {
+        let is_matrix = item.is_matrix != 0;
+        if is_matrix && (item.rows, item.columns) != (4, 4) || !(1..=4).contains(&item.columns) {
+            return Err(Error::Unsupported(format!("the shape of {}", item.name)));
+        }
+        Ok(MemberLayout {
+            name: item.name.clone(),
+            offset: unsigned(item.offset)?,
+            scalar: match item.component {
+                0 => Scalar::Float,
+                // Booleans are stored as integers too.
+                1 | 2 => Scalar::Int,
+                other => {
+                    let name = &item.name;
+                    return Err(Error::Unsupported(format!("type {other} of {name}")));
+                }
+            },
+            columns: item.columns as u8,
+            is_matrix,
+            array_size: unsigned(item.array_size)?,
+        })
+    });
+    Ok(BufferLayout {
+        slot,
+        name: buffer.name.clone(),
+        members: members.collect::<Result<_>>()?,
+        element_rows,
+    })
+}
+
+/// Fills in what a linked program needs bound to it.
+fn describe(
+    program: &mut ShaderProgram,
+    linked: &Linked,
+    sources: &[&ShaderProgram],
+) -> Result<()> {
+    for uniforms in [&linked.fragment_uniforms, &linked.vertex_uniforms] {
+        if !uniforms.is_empty() {
+            program.buffers.push(loose_uniforms(uniforms)?);
+        }
+    }
+    for (index, texture) in linked.textures.iter().enumerate() {
+        let index = signed(u32::try_from(index).unwrap_or(u32::MAX))?;
+        let dimension = match texture.shape {
+            TextureShape::D2 => TEXTURE_2D,
+            TextureShape::D3 => 3,
+            TextureShape::Cube => 4,
+            TextureShape::D2Array => TEXTURE_2D_ARRAY,
+            TextureShape::CubeArray => 6,
+        };
+        program.bindings.push(ShaderBinding {
+            name: texture.name.clone(),
+            register: index,
+            kind: ShaderBindingKind::Texture {
+                dimension,
+                sampler: index,
+                multisampled: false,
+            },
+        });
+    }
+    for (index, block) in linked.blocks.iter().enumerate() {
+        let info = match block {
+            None => stereo_globals(),
+            Some(block) => {
+                let mut buffers = sources.iter().flat_map(|source| &source.buffers);
+                let source = buffers
+                    .find(|buffer| buffer.name == block.name)
+                    .ok_or_else(|| Error::Malformed(format!("no buffer {}", block.name)))?;
+                instanced(source)?
+            }
+        };
+        program.bindings.push(ShaderBinding {
+            name: info.name.clone(),
+            register: signed(u32::try_from(index).unwrap_or(u32::MAX))?,
+            kind: ShaderBindingKind::ConstantBuffer(0),
+        });
+        program.buffers.push(info);
+    }
+    for (slot, name) in &linked.buffers {
+        program.bindings.push(ShaderBinding {
+            name: name.clone(),
+            register: signed(*slot)?,
+            kind: ShaderBindingKind::Other { kind: 2, value: 0 },
+        });
+    }
+    Ok(())
+}
+
+/// Lays out the uniforms of one stage as Unity does: like a constant buffer,
+/// although OpenGL binds each by name.
+fn loose_uniforms(uniforms: &[Uniform]) -> Result<ConstantBufferInfo> {
+    let too_large = || Error::Unsupported("too many uniforms".into());
+    let (mut parameters, mut end) = (Vec::new(), 0u32);
+    for uniform in uniforms {
+        let columns = u32::from(uniform.columns);
+        let is_list = uniform.is_matrix || uniform.array_size > 0;
+        let (align, size) = if is_list {
+            let rows = if uniform.is_matrix { 4 } else { 1 };
+            let size = uniform.array_size.max(1).checked_mul(16 * rows);
+            (16, size.ok_or_else(too_large)?)
+        } else {
+            let align = match columns {
+                1 => 4,
+                2 => 8,
+                _ => 16,
+            };
+            (align, 4 * columns)
+        };
+        let offset = end.checked_next_multiple_of(align).ok_or_else(too_large)?;
+        end = offset.checked_add(size).ok_or_else(too_large)?;
+        parameters.push(ShaderParameter {
+            name: uniform.name.clone(),
+            component: match uniform.name.as_str() {
+                // Unity's own type for its only integer on Android.
+                "unity_BaseInstanceID" => 5,
+                _ => i32::from(uniform.scalar != Scalar::Float),
+            },
+            rows: if uniform.is_matrix { 4 } else { 1 },
+            columns: columns as i32,
+            is_matrix: uniform.is_matrix.into(),
+            array_size: signed(uniform.array_size)?,
+            offset: signed(offset)?,
+        });
+    }
+    // The parsed form keeps vectors and matrices apart, so the order must not
+    // depend on how they are mixed.
+    parameters.sort_by_key(|parameter| parameter.is_matrix);
+    Ok(ConstantBufferInfo {
+        name: LOOSE.into(),
+        size: signed(end)?,
+        parameters,
+        structs: Vec::new(),
+    })
+}
+
+fn stereo_globals() -> ConstantBufferInfo {
+    let parameter = |name: &str, columns, is_matrix: bool, offset| ShaderParameter {
+        name: name.into(),
+        component: 0,
+        rows: if is_matrix { 4 } else { 1 },
+        columns,
+        is_matrix: is_matrix.into(),
+        array_size: 2,
+        offset,
+    };
+    let mut parameters = vec![
+        parameter("unity_StereoWorldSpaceCameraPos", 3, false, 1024),
+        parameter("unity_StereoScaleOffset", 4, false, 1056),
+    ];
+    let matrices = STEREO_MATRICES.iter().zip((0..).step_by(128));
+    parameters.extend(matrices.map(|(name, offset)| parameter(name, 4, true, offset)));
+    ConstantBufferInfo {
+        name: STEREO_GLOBALS.into(),
+        size: STEREO_GLOBALS_SIZE,
+        parameters,
+        structs: Vec::new(),
+    }
+}
+
+/// A buffer with one structure for each instance. Unity declares two and lets
+/// the player raise that.
+fn instanced(source: &ConstantBufferInfo) -> Result<ConstantBufferInfo> {
+    const DECLARED: i32 = 2;
+    let structs: Vec<StructParameter> = source
+        .structs
+        .iter()
+        .map(|item| StructParameter {
+            array_size: DECLARED,
+            ..item.clone()
+        })
+        .collect();
+    let size = structs.iter().try_fold(0i32, |size, item| {
+        size.checked_add(item.size.checked_mul(DECLARED)?)
+    });
+    Ok(ConstantBufferInfo {
+        name: source.name.clone(),
+        size: size.ok_or_else(|| Error::Unsupported("large instance buffer".into()))?,
+        parameters: Vec::new(),
+        structs,
+    })
+}
+
+// The parsed form
+
+pub fn fields(fields: Vec<(&str, Value)>) -> Value {
+    let fields = fields.into_iter();
+    Value::Struct(fields.map(|(name, value)| (name.into(), value)).collect())
+}
+
+fn small(value: i32) -> Result<Value> {
+    let value = i8::try_from(value);
+    Ok(Value::I8(value.map_err(|_| {
+        Error::Unsupported("large value in shader metadata".into())
+    })?))
+}
+
+fn parameter_record(item: &ShaderParameter, names: &mut Names) -> Result<Value> {
+    let is_matrix = item.is_matrix != 0;
+    let (count, value) = if is_matrix {
+        ("m_RowCount", item.rows)
+    } else {
+        ("m_Dim", item.columns)
+    };
+    Ok(fields(vec![
+        ("m_NameIndex", Value::I32(names.index(&item.name))),
+        ("m_Index", Value::I32(item.offset)),
+        ("m_ArraySize", Value::I32(item.array_size)),
+        ("m_Type", small(item.component)?),
+        (count, small(value)?),
+    ]))
+}
+
+fn parameter_records(
+    items: &[ShaderParameter],
+    matrices: bool,
+    names: &mut Names,
+) -> Result<Value> {
+    let items = items
+        .iter()
+        .filter(|item| (item.is_matrix != 0) == matrices);
+    let records = items.map(|item| parameter_record(item, names));
+    Ok(Value::Array(records.collect::<Result<_>>()?))
+}
+
+/// Describes `program` as a `SerializedSubProgram`. The original record gives
+/// the fields that this Unity version has. The blob index and hardware tier are
+/// left for the caller.
+pub fn record(
+    original: &Value,
+    program: &ShaderProgram,
+    names: &mut Names,
+    old_names: &BTreeMap<i64, String>,
+) -> Result<Value> {
+    let mut record = original.clone();
+    let multiview = program.has_keyword(MULTIVIEW);
+    for field in keyword_fields(original) {
+        let is_global = *field != LOCAL_KEYWORDS;
+        let mut indices = Vec::new();
+        for index in original.field(field)?.as_array().unwrap_or_default() {
+            let name = index.as_i64().and_then(|index| old_names.get(&index));
+            let name = name.ok_or_else(|| Error::Malformed("unknown shader keyword".into()))?;
+            indices.push(names.index(name));
+        }
+        if multiview && is_global {
+            indices.push(names.index(MULTIVIEW));
+        }
+        let indices = indices.into_iter().map(|index| {
+            let index = u16::try_from(index);
+            index.map(Value::U16)
+        });
+        let indices: std::result::Result<_, _> = indices.collect();
+        *record.field_mut(field)? =
+            Value::Array(indices.map_err(|_| Error::Unsupported("too many shader names".into()))?);
+    }
+    *record.field_mut("m_Channels")? = fields(vec![
+        ("m_Channels", Value::Array(Vec::new())),
+        ("m_SourceMap", Value::I32(program.source_map)),
+    ]);
+    set_integer(record.field_mut("m_GpuProgramType")?, program.kind.into())?;
+
+    let (mut textures, mut structured, mut bindings) = (Vec::new(), Vec::new(), Vec::new());
+    for binding in &program.bindings {
+        let name = ("m_NameIndex", Value::I32(names.index(&binding.name)));
+        let index = ("m_Index", Value::I32(binding.register));
+        match binding.kind {
+            ShaderBindingKind::Texture {
+                dimension,
+                sampler,
+                multisampled,
+            } => textures.push(fields(vec![
+                name,
+                index,
+                ("m_SamplerIndex", Value::I32(sampler)),
+                ("m_MultiSampled", Value::Bool(multisampled)),
+                ("m_Dim", small(dimension)?),
+            ])),
+            ShaderBindingKind::ConstantBuffer(_) => bindings.push(fields(vec![name, index])),
+            ShaderBindingKind::Other { .. } => structured.push(fields(vec![name, index])),
+        }
+    }
+    let mut buffers = Vec::new();
+    // The first has no name and is only in the compiled copy.
+    for buffer in program
+        .buffers
+        .iter()
+        .filter(|buffer| !buffer.name.is_empty())
+    {
+        let mut structs = Vec::new();
+        for item in &buffer.structs {
+            structs.push(fields(vec![
+                ("m_NameIndex", Value::I32(names.index(&item.name))),
+                ("m_Index", Value::I32(item.offset)),
+                ("m_ArraySize", Value::I32(item.array_size)),
+                ("m_StructSize", Value::I32(item.size)),
+                (
+                    "m_VectorMembers",
+                    parameter_records(&item.members, false, names)?,
+                ),
+                (
+                    "m_MatrixMembers",
+                    parameter_records(&item.members, true, names)?,
+                ),
+            ]));
+        }
+        buffers.push(fields(vec![
+            ("m_NameIndex", Value::I32(names.index(&buffer.name))),
+            (
+                "m_MatrixParams",
+                parameter_records(&buffer.parameters, true, names)?,
+            ),
+            (
+                "m_VectorParams",
+                parameter_records(&buffer.parameters, false, names)?,
+            ),
+            ("m_StructParams", Value::Array(structs)),
+            ("m_Size", Value::I32(buffer.size)),
+        ]));
+    }
+    for (field, values) in [
+        ("m_VectorParams", Vec::new()),
+        ("m_MatrixParams", Vec::new()),
+        ("m_TextureParams", textures),
+        ("m_BufferParams", structured),
+        ("m_ConstantBuffers", buffers),
+        ("m_ConstantBufferBindings", bindings),
+        ("m_UAVParams", Vec::new()),
+        ("m_Samplers", Vec::new()),
+    ] {
+        *record.field_mut(field)? = Value::Array(values);
+    }
+    if multiview && let Some(requirements) = record.get_mut("m_ShaderRequirements") {
+        let old = requirements.as_i64().unwrap_or(0);
+        set_integer(requirements, old | MULTIVIEW_REQUIREMENTS)?;
+    }
+    Ok(record)
+}

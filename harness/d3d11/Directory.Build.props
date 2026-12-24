@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../../target/render/bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../target/render/obj/</BaseIntermediateOutputPath>
+    <!-- Job fields are filled by the JSON reader. -->
+    <NoWarn>CS0649</NoWarn>
+  </PropertyGroup>
+</Project>

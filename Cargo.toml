@@ -13,6 +13,7 @@ bundle-fairy = { path = "crates/engine" }
 bundle-fairy-core = { path = "crates/core" }
 bundle-fairy-unity = { path = "crates/unity" }
 bundle-fairy-shader = { path = "crates/shader" }
+bundle-fairy-texture = { path = "crates/texture" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -35,5 +36,21 @@ codegen-units = 1
 [profile.dev.package.bundle-fairy-unity]
 opt-level = 2
 
+# Encoding textures is slow without optimisation too.
+[profile.dev.package.bundle-fairy-texture]
+opt-level = 3
+
+# It decodes some blocks with arithmetic that is meant to wrap.
+[profile.dev.package.texture2ddecoder]
+opt-level = 2
+overflow-checks = false
+
 [profile.dev.package."*"]
+opt-level = 2
+
+# So is translating shaders.
+[profile.dev.package.bundle-fairy-shader]
+opt-level = 2
+
+[profile.dev.package.bundle-fairy]
 opt-level = 2
