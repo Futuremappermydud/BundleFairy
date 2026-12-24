@@ -11,6 +11,15 @@ impl<'a> Reader<'a> {
         Self { data, pos: 0 }
     }
 
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// The bytes not read yet.
+    pub fn rest(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or_default()
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len);
         let bytes = end

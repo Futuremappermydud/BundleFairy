@@ -1,4 +1,5 @@
 mod rewrite;
+mod serialized;
 
 use std::{
     env, fs,
@@ -32,7 +33,11 @@ fn main() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
         ["corpus", "fetch"] => for_each_asset(fetch),
-        ["corpus", "check"] => for_each_asset(check),
+        ["corpus", "check"] => {
+            let result = for_each_asset(check);
+            serialized::print_summary();
+            result
+        }
         ["ffi"] => ffi(),
         _ => bail!("usage: cargo xtask <corpus fetch | corpus check | ffi>"),
     }
@@ -113,7 +118,7 @@ fn check(asset: &Asset) -> Result<()> {
         rewritten == found.bundles.len(),
         "rewrote {rewritten} bundles of {found:?}"
     );
-    Ok(())
+    serialized::check(&bytes)
 }
 
 /// Compiles and runs the C++ smoke test against the static library.

@@ -10,6 +10,16 @@ pub enum BuildTarget {
     Other(i32),
 }
 
+impl BuildTarget {
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            5 | 19 => Self::Windows,
+            13 => Self::Android,
+            other => Self::Other(other),
+        }
+    }
+}
+
 /// The leading metadata of a serialized file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializedHeader {
@@ -41,11 +51,7 @@ impl SerializedHeader {
         Ok(Self {
             format,
             unity_version,
-            target: match target {
-                5 | 19 => BuildTarget::Windows,
-                13 => BuildTarget::Android,
-                other => BuildTarget::Other(other),
-            },
+            target: BuildTarget::from_raw(target),
         })
     }
 }
