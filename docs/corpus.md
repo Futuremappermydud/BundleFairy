@@ -26,4 +26,36 @@ Measured on 2026-12-23:
   will not cover the catalogue.
 - PC textures are mostly DXT1 and DXT5. Quest textures are mostly ETC and ETC2.
 
+**PC shader programs**
+
+The PC bundles hold 8,693 D3D11 programs, of which 1,151 are unique by container.
+All 1,151 decode and re-encode exactly, including their checksums.
+
+| Stage | SM 4.0 | SM 5.0 |
+| --- | --- | --- |
+| Vertex | 497 | 59 |
+| Pixel | 488 | 79 |
+| Hull | | 6 |
+| Domain | | 22 |
+
+There are no geometry or compute programs. The counts below are unique programs.
+
+- **Opcodes:** 54 distinct, not counting declarations. `mad`, `mul`, `add`, `mov`
+  and `dp3` are the most used. 245 programs branch and 72 loop.
+- **Rare opcodes** (12 programs or fewer): `ld_structured`, `imul`, `itof`, `utof`,
+  `rcp`, `ubfe`, `round_pi`, `round_ne`, `break`, `sample_b` and the hull phases.
+- **Textures:** 471 programs declare a 2D texture, 224 a 3D texture and 150 a cube
+  map. None declares a texture array or multisampled texture. 12 read a structured
+  buffer.
+- **Texture access:** only `sample`, `sample_l`, `sample_b` and `sample_c_lz`.
+- **Stereo:** Unity's metadata lists a stereo constant buffer for 413 programs: 280
+  vertex, 119 pixel and 14 hull or domain.
+- **Instancing:** 62 programs read the instance id, and 43 of those also use a
+  stereo buffer. 35 already write the render target array index from the vertex
+  shader, as SPI needs.
+- **Constant buffers:** 427 programs compute an index into one.
+
+`cargo xtask dxbc` prints all of these except the stereo count, which needs Unity's
+metadata.
+
 **Gaps:** no URP references, and only sabers have been examined.
