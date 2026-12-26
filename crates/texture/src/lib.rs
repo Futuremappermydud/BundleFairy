@@ -134,6 +134,46 @@ pub fn to_rgba8(data: &[u8], source: Source, layout: Layout, limits: &Limits) ->
     transcode(data, source, layout, [Target::Rgba8; 2], limits)
 }
 
+/// Unpack a Unity B5G6R5_UNormPack16 volume. Unlike an array, its depth
+/// shrinks at every mip. The low five bits of each little-endian word are red.
+pub fn unpack_bgr565_volume(
+    data: &[u8],
+    dimensions: [u32; 3],
+    mips: u32,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let invalid = || Error::Malformed("inconsistent packed volume layout".into());
+    let largest = dimensions.into_iter().max().unwrap_or_default();
+    if dimensions.contains(&0) || mips == 0 || mips > largest.ilog2() + 1 {
+        return Err(invalid());
+    }
+    let mut texels = 0u64;
+    for mip in 0..mips {
+        let level = dimensions.map(|n| u64::from((n >> mip).max(1)));
+        let count = level
+            .into_iter()
+            .try_fold(1u64, u64::checked_mul)
+            .ok_or_else(invalid)?;
+        texels = texels.checked_add(count).ok_or_else(invalid)?;
+    }
+    if texels.checked_mul(2) != Some(data.len() as u64) {
+        return Err(invalid());
+    }
+    limits.check_unpacked(texels.saturating_mul(4))?;
+    let mut out = Vec::with_capacity(data.len().checked_mul(2).ok_or_else(invalid)?);
+    let unorm = |channel: u16, max: u16| ((channel * 255 + max / 2) / max) as u8;
+    for bytes in data.as_chunks::<2>().0 {
+        let word = u16::from_le_bytes(*bytes);
+        out.extend([
+            unorm(word & 31, 31),
+            unorm((word >> 5) & 63, 63),
+            unorm(word >> 11, 31),
+            255,
+        ]);
+    }
+    Ok(out)
+}
+
 /// `targets` are the formats without and with alpha.
 fn transcode(
     data: &[u8],

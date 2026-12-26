@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
-use bundle_fairy_texture::{Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8};
+use bundle_fairy_texture::{
+    Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, unpack_bgr565_volume,
+};
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
@@ -14,6 +16,7 @@ const CUBEMAP: i32 = 89;
 const TEXTURE_3D: i32 = 117;
 const TEXTURE_ARRAY: i32 = 187;
 const CUBEMAP_ARRAY: i32 = 188;
+const B5G6R5_UNORM_PACK16: i64 = 69;
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;
 
@@ -250,10 +253,10 @@ pub fn convert(
         } else if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY) {
             let data = convert_array(&mut value, class, streamed, target, limits)?;
             changed |= data.is_some();
-            let note = if data.is_some() {
-                "decoded BC array layers and mip chains to RGBA8"
-            } else {
-                "preserved uncompressed array or volume texture"
+            let note = match (class, data.is_some()) {
+                (TEXTURE_3D, true) => "expanded B5G6R5 volume and mip chain to RGBA8 UNorm",
+                (_, true) => "decoded BC array layers and mip chains to RGBA8",
+                (_, false) => "preserved uncompressed array or volume texture",
             };
             entries.push(ReportEntry {
                 kind: "texture".into(),
@@ -313,29 +316,39 @@ fn convert_array(
     let format = integer(value, "m_Format")?;
     let source = match (class, target, format) {
         (_, _, 1..=8) => return Ok(None),
-        (TEXTURE_ARRAY, Platform::Android, 96 | 97) => Source::Bc1,
-        (TEXTURE_ARRAY, Platform::Android, 100 | 101) => Source::Bc3,
-        (TEXTURE_ARRAY, Platform::Android, 108 | 109) => Source::Bc7,
+        (TEXTURE_3D, Platform::Android, B5G6R5_UNORM_PACK16) => None,
+        (TEXTURE_ARRAY, Platform::Android, 96 | 97) => Some(Source::Bc1),
+        (TEXTURE_ARRAY, Platform::Android, 100 | 101) => Some(Source::Bc3),
+        (TEXTURE_ARRAY, Platform::Android, 108 | 109) => Some(Source::Bc7),
         _ => {
             return Err(Error::Unsupported(format!(
                 "texture class {class}, GraphicsFormat {format}"
             )));
         }
     };
-    let layout = Layout {
-        width: size(value, "m_Width")?,
-        height: size(value, "m_Height")?,
-        images: size(value, "m_Depth")?,
-        mips: size(value, "m_MipCount")?,
-    };
+    let width = size(value, "m_Width")?;
+    let height = size(value, "m_Height")?;
+    let depth = size(value, "m_Depth")?;
+    let mips = size(value, "m_MipCount")?;
     let data = texture_bytes(value, streamed)?;
-    if size(value, "m_DataSize")? as usize != data.len()
-        || layout.mips > layout.width.max(layout.height).ilog2() + 1
-    {
-        return Err(Error::Malformed("inconsistent texture array layout".into()));
+    if size(value, "m_DataSize")? as usize != data.len() {
+        return Err(Error::Malformed("inconsistent texture data size".into()));
     }
     // Avoid a second lossy encoding of vertex offset and normal map arrays.
-    let decoded = to_rgba8(data, source, layout, limits)?.data;
+    let decoded = if let Some(source) = source {
+        if mips > width.max(height).ilog2() + 1 {
+            return Err(Error::Malformed("inconsistent texture array layout".into()));
+        }
+        let layout = Layout {
+            width,
+            height,
+            images: depth,
+            mips,
+        };
+        to_rgba8(data, source, layout, limits)?.data
+    } else {
+        unpack_bgr565_volume(data, [width, height, depth], mips, limits)?
+    };
     let bytes = i64::try_from(decoded.len())
         .map_err(|_| Error::Unsupported("texture array is too large".into()))?;
     let rgba8 = if matches!(format, 96 | 100 | 108) {
@@ -668,6 +681,56 @@ mod tests {
         assert!(decode(&mut array(98), TEXTURE_ARRAY, &data).is_err());
         assert!(decode(&mut array(96), TEXTURE_ARRAY, &data[1..]).is_err());
         assert!(decode(&mut array(109), TEXTURE_ARRAY, &data).is_err());
+    }
+
+    #[test]
+    fn packed_volume_shrinks_depth_and_keeps_rgb_order() {
+        let data: Vec<_> = [31u16, 63 << 5, 31 << 11, 0, 0xffff, 16, 32 << 5]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut value = fields(vec![
+            ("m_Format", Value::I32(69)),
+            ("m_Width", Value::I32(1)),
+            ("m_Height", Value::I32(1)),
+            ("m_Depth", Value::I32(4)),
+            ("m_MipCount", Value::I32(3)),
+            ("m_DataSize", Value::U32(14)),
+            ("image data", Value::Bytes(data.clone())),
+        ]);
+        let limits = Limits::default();
+        assert!(
+            convert_array(&mut value, TEXTURE_ARRAY, None, Platform::Android, &limits).is_err()
+        );
+        let pixels = convert_array(&mut value, TEXTURE_3D, None, Platform::Android, &limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(integer(&value, "m_Format").unwrap(), 8);
+        assert_eq!(integer(&value, "m_DataSize").unwrap(), 28);
+        assert_eq!(
+            pixels,
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [0, 0, 0, 255],
+                [255, 255, 255, 255],
+                [132, 0, 0, 255],
+                [0, 130, 0, 255],
+            ]
+            .concat()
+        );
+        assert!(unpack_bgr565_volume(&data, [1, 1, 4], 4, &limits).is_err());
+        assert!(unpack_bgr565_volume(&data, [1, 1, 5], 3, &limits).is_err());
+        assert!(unpack_bgr565_volume(&data, [u32::MAX; 3], 1, &limits).is_err());
+        let small = Limits {
+            max_unpacked_bytes: 27,
+            ..limits
+        };
+        assert!(matches!(
+            unpack_bgr565_volume(&data, [1, 1, 4], 3, &small),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 
     #[test]
