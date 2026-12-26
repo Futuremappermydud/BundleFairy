@@ -64,6 +64,12 @@ pub fn check(
             } else if !PORTABLE.contains(&format) && !compressed.contains(&format) {
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
+        } else if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY)
+            && !matches!(integer(&value, "m_Format")?, 1..=8)
+        {
+            return Err(Error::Malformed(
+                "converted GraphicsFormat did not verify".into(),
+            ));
         }
     }
     Ok(())
@@ -172,26 +178,6 @@ pub fn convert(
     for object in file.objects.clone() {
         let class = file.object_type(&object)?.class_id;
         let mut value = file.read_object(&object, limits)?;
-        if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY) {
-            // Volume and array textures use GraphicsFormat rather than TextureFormat.
-            // Portable 8-bit channels need only the stream relocation below.
-            let format = integer(&value, "m_Format")?;
-            if !matches!(format, 1..=8) {
-                return Err(Error::Unsupported(format!(
-                    "texture class {class}, GraphicsFormat {format}"
-                )));
-            }
-            entries.push(ReportEntry {
-                kind: "texture".into(),
-                name: value
-                    .field("m_Name")?
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                fidelity: Fidelity::Exact,
-                note: Some("preserved uncompressed array or volume texture".into()),
-            });
-        }
         let mut changed = false;
         if class == ASSET_BUNDLE
             && let Some(name) = name
@@ -253,15 +239,40 @@ pub fn convert(
                 note: Some("the same video; whether the device can play it is not checked".into()),
             });
         }
-        if let Some(converted) = &converted {
+        let data = if let Some(converted) = converted {
             set_integer(value.field_mut("m_TextureFormat")?, converted.format)?;
             set_integer(
                 value.field_mut("m_CompleteImageSize")?,
                 converted.image_size,
             )?;
             changed = true;
-        }
-        let data = converted.map(|item| item.data);
+            Some(converted.data)
+        } else if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY) {
+            let data = convert_array(&mut value, class, streamed, target, limits)?;
+            changed |= data.is_some();
+            let note = if data.is_some() {
+                "decoded BC array layers and mip chains to RGBA8"
+            } else {
+                "preserved uncompressed array or volume texture"
+            };
+            entries.push(ReportEntry {
+                kind: "texture".into(),
+                name: value
+                    .field("m_Name")?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                fidelity: if data.is_some() {
+                    Fidelity::Translated
+                } else {
+                    Fidelity::Exact
+                },
+                note: Some(note.into()),
+            });
+            data
+        } else {
+            None
+        };
         if let (Some(stream), Some(old)) = (&stream, streamed) {
             let data = data.as_deref().unwrap_or(old);
             let offset = resources.push(&stream.path, data, limits)?;
@@ -288,6 +299,53 @@ fn texture_bytes<'a>(value: &'a Value, streamed: Option<&'a [u8]>) -> Result<&'a
         Some(data) => Ok(data),
         None => Ok(value.field("image data")?.as_bytes().unwrap_or_default()),
     }
+}
+
+/// Texture2DArray stores a full mip chain per layer. Its GraphicsFormat
+/// encodes the transfer function, and m_DataSize covers all layers combined.
+fn convert_array(
+    value: &mut Value,
+    class: i32,
+    streamed: Option<&[u8]>,
+    target: Platform,
+    limits: &Limits,
+) -> Result<Option<Vec<u8>>> {
+    let format = integer(value, "m_Format")?;
+    let source = match (class, target, format) {
+        (_, _, 1..=8) => return Ok(None),
+        (TEXTURE_ARRAY, Platform::Android, 96 | 97) => Source::Bc1,
+        (TEXTURE_ARRAY, Platform::Android, 100 | 101) => Source::Bc3,
+        (TEXTURE_ARRAY, Platform::Android, 108 | 109) => Source::Bc7,
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "texture class {class}, GraphicsFormat {format}"
+            )));
+        }
+    };
+    let layout = Layout {
+        width: size(value, "m_Width")?,
+        height: size(value, "m_Height")?,
+        images: size(value, "m_Depth")?,
+        mips: size(value, "m_MipCount")?,
+    };
+    let data = texture_bytes(value, streamed)?;
+    if size(value, "m_DataSize")? as usize != data.len()
+        || layout.mips > layout.width.max(layout.height).ilog2() + 1
+    {
+        return Err(Error::Malformed("inconsistent texture array layout".into()));
+    }
+    // Avoid a second lossy encoding of vertex offset and normal map arrays.
+    let decoded = to_rgba8(data, source, layout, limits)?.data;
+    let bytes = i64::try_from(decoded.len())
+        .map_err(|_| Error::Unsupported("texture array is too large".into()))?;
+    let rgba8 = if matches!(format, 96 | 100 | 108) {
+        4
+    } else {
+        8
+    }; // sRGB or UNorm
+    set_integer(value.field_mut("m_Format")?, rgba8)?;
+    set_integer(value.field_mut("m_DataSize")?, bytes)?;
+    Ok(Some(decoded))
 }
 
 fn is_crunch_fallback(class: i32, target: Platform, format: i64) -> bool {
@@ -535,6 +593,54 @@ mod tests {
         }
         assert!(converted(ETC2_RGB, [4, 4], &[7; 8], Platform::Android).is_none());
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
+    }
+
+    #[test]
+    fn array_preserves_layer_order_mips_and_transfer_function() {
+        let array = |format| {
+            fields(vec![
+                ("m_Format", Value::I32(format)),
+                ("m_Width", Value::I32(4)),
+                ("m_Height", Value::I32(4)),
+                ("m_Depth", Value::I32(2)),
+                ("m_MipCount", Value::I32(2)),
+                ("m_DataSize", Value::U32(32)),
+            ])
+        };
+        let mut data = Vec::new();
+        for color in [0xf800_u16, 0x07e0, 0x001f, 0xffff] {
+            data.extend(color.to_le_bytes());
+            data.extend([0; 6]);
+        }
+        let decode = |value: &mut Value, class, data: &[u8]| {
+            convert_array(
+                value,
+                class,
+                Some(data),
+                Platform::Android,
+                &Limits::default(),
+            )
+        };
+        for (format, expected) in [(96, 4), (97, 8)] {
+            let mut value = array(format);
+            let pixels = decode(&mut value, TEXTURE_ARRAY, &data).unwrap().unwrap();
+            assert_eq!(integer(&value, "m_Format").unwrap(), expected);
+            assert_eq!(integer(&value, "m_DataSize").unwrap(), 160);
+            assert_eq!(
+                pixels,
+                [
+                    [255, 0, 0, 255].repeat(16),
+                    [0, 255, 0, 255].repeat(4),
+                    [0, 0, 255, 255].repeat(16),
+                    [255, 255, 255, 255].repeat(4),
+                ]
+                .concat()
+            );
+        }
+        assert!(decode(&mut array(96), TEXTURE_3D, &data).is_err());
+        assert!(decode(&mut array(98), TEXTURE_ARRAY, &data).is_err());
+        assert!(decode(&mut array(96), TEXTURE_ARRAY, &data[1..]).is_err());
+        assert!(decode(&mut array(109), TEXTURE_ARRAY, &data).is_err());
     }
 
     #[test]
