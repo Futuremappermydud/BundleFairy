@@ -2,6 +2,7 @@
 //! to. That the images are right is checked by `cargo xtask render quest`.
 
 mod geometry;
+mod tessellation;
 
 use bundle_fairy_core::Error;
 

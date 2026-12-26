@@ -245,11 +245,7 @@ impl Output<'_> {
         let tessellated = !stage_variants(pass, "progHull")?.is_empty()
             || !stage_variants(pass, "progDomain")?.is_empty();
         if !stage_variants(pass, "progGeometry")?.is_empty() {
-            if tessellated {
-                // Corner-only tessellation would feed the wrong primitives to the GS.
-                return Err(Error::Unsupported("geometry after tessellation".into()));
-            }
-            return self.geometry_pass(pass, player);
+            return self.geometry_pass(pass, player, tessellated);
         }
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
@@ -975,6 +971,8 @@ fn describe(
         &linked.fragment_uniforms,
         &linked.vertex_uniforms,
         &linked.geometry_uniforms,
+        &linked.hull_uniforms,
+        &linked.domain_uniforms,
     ] {
         if !uniforms.is_empty() {
             program.buffers.push(loose_uniforms(uniforms)?);

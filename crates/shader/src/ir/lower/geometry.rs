@@ -29,7 +29,7 @@ pub fn check_geometry_link(
     check_interface(&outputs, &fragment_inputs, Stage::Pixel)
 }
 
-fn check_interface(
+pub(super) fn check_interface(
     outputs: &[SignatureElement],
     inputs: &[SignatureElement],
     consumer: Stage,

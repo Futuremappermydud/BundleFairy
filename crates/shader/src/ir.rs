@@ -13,12 +13,12 @@ mod tests;
 
 pub use lower::{
     BufferLayout, MemberLayout, StageInput, check_geometry_link, lower, lower_geometry,
-    lower_tessellation,
+    lower_tessellated_geometry, lower_tessellation, multiview_hull,
 };
 pub use multiview::{CameraNames, direct3d_clip_space, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};
 
-use crate::sm5::{InputPrimitive, OutputTopology, Stage};
+use crate::sm5::{InputPrimitive, OutputTopology, Stage, TessOutput, TessPartitioning};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scalar {
@@ -159,13 +159,15 @@ pub enum Place {
     /// A row of the immediate constant buffer, as unsigned integers.
     Immediates(Box<Expr>),
     Input(usize),
-    /// One corner of the preceding stage's output. None selects SV_Position.
+    /// One control point or geometry input corner. None selects SV_Position.
     GeometryInput {
         input: Option<usize>,
         corner: Box<Expr>,
     },
     PrimitiveId,
     GsInstanceId,
+    /// Barycentric coordinates at the current point of a triangular domain.
+    TessCoord,
     Output(usize),
     Position,
     FragCoord,
@@ -312,6 +314,16 @@ pub struct Geometry {
     pub output: OutputTopology,
     pub max_vertices: u32,
     pub invocations: u32,
+}
+
+/// A three-point pass-through hull with four scalar patch outputs (the
+/// three outer levels, then the inner level) and an evaluated domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tessellation {
+    pub hull: Module,
+    pub domain: Module,
+    pub partitioning: TessPartitioning,
+    pub output: TessOutput,
 }
 
 impl Type {

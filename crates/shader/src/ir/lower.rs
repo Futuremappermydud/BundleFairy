@@ -1,8 +1,10 @@
 //! Bytecode to IR.
 
 mod geometry;
+mod tessellation;
 
 pub use geometry::{check_geometry_link, lower_geometry};
+pub use tessellation::{lower_tessellated_geometry, multiview_hull};
 
 use bundle_fairy_core::{Error, Result};
 
@@ -95,7 +97,7 @@ struct Lower<'a> {
     scratch: u32,
     index: usize,
     temp_base: u32,
-    /// Number of corners in a geometry input primitive. Zero in other stages.
+    /// Number of geometry input corners or tessellation control points.
     corners: u32,
 }
 
@@ -619,7 +621,7 @@ impl Lower<'_> {
                 }
                 SignatureSemantic::Position if self.corners != 0 => Place::Position,
                 SignatureSemantic::PrimitiveId
-                    if self.corners != 0 && element.register.is_none() =>
+                    if self.program.stage == Stage::Geometry && element.register.is_none() =>
                 {
                     // vPrim has its own register file.
                     continue;
@@ -649,6 +651,11 @@ impl Lower<'_> {
         for element in elements {
             let place = match element.system {
                 SignatureSemantic::Position if !pixel => Place::Position,
+                SignatureSemantic::TriEdgeTessFactor | SignatureSemantic::TriInsideTessFactor
+                    if self.program.stage == Stage::Hull =>
+                {
+                    self.output(element)?
+                }
                 // Pixel shaders name these but give no system value.
                 SignatureSemantic::Target if pixel => self.output(element)?,
                 SignatureSemantic::None
@@ -765,7 +772,7 @@ impl Lower<'_> {
                 | Declaration::GsMaxOutputVertices(_)
                 | Declaration::GsInstances(_)
                 | Declaration::Stream(_),
-            ) if self.corners != 0 => {}
+            ) if self.program.stage == Stage::Geometry => {}
             Instruction::Declaration(
                 Declaration::GlobalFlags(_)
                 | Declaration::ConstantBuffer { .. }
@@ -848,7 +855,9 @@ impl Lower<'_> {
             (RegisterFile::Input, [Index::Immediate(register)]) if self.corners == 0 => {
                 self.input_components(*register, components, None)
             }
-            (RegisterFile::Input, [corner, Index::Immediate(register)]) if self.corners != 0 => {
+            (RegisterFile::Input, [corner, Index::Immediate(register)])
+                if self.program.stage == Stage::Geometry =>
+            {
                 if matches!(corner, Index::Immediate(n) if *n >= self.corners) {
                     return Err(Error::Malformed(
                         "geometry corner outside input primitive".into(),
@@ -857,8 +866,31 @@ impl Lower<'_> {
                 let corner = self.index_value(corner)?;
                 self.input_components(*register, components, Some(&corner))
             }
+            (RegisterFile::InputControlPoint, [corner, Index::Immediate(register)])
+                if matches!(self.program.stage, Stage::Hull | Stage::Domain) =>
+            {
+                if matches!(corner, Index::Immediate(n) if *n >= self.corners) {
+                    return Err(Error::Malformed("control point outside patch".into()));
+                }
+                let corner = self.index_value(corner)?;
+                self.input_components(*register, components, Some(&corner))
+            }
+            (RegisterFile::InputDomainPoint, []) if self.program.stage == Stage::Domain => {
+                if components.iter().any(|lane| *lane >= 3) {
+                    return Err(unsupported("non-triangular domain coordinate"));
+                }
+                Ok(Expr::read(Place::TessCoord, Type::new(Scalar::Float, 3)).swizzle(components))
+            }
+            (RegisterFile::InputPatchConstant, [Index::Immediate(level)])
+                if self.program.stage == Stage::Hull
+                    && *level < 3
+                    && components.iter().all(|c| *c == 0) =>
+            {
+                let edge = Expr::read(Place::Output(*level as usize), Type::new(Scalar::Float, 1));
+                Ok(edge.splat(components.len()))
+            }
             (RegisterFile::InputPrimitiveId | RegisterFile::GsInstanceId, [])
-                if self.corners != 0 =>
+                if self.program.stage == Stage::Geometry =>
             {
                 let place = if file == RegisterFile::InputPrimitiveId {
                     Place::PrimitiveId
@@ -1142,7 +1174,7 @@ impl Lower<'_> {
             | O::EmitStream
             | O::CutStream
             | O::EmitthencutStream => {
-                if self.corners == 0 {
+                if self.program.stage != Stage::Geometry {
                     return Err(unsupported("geometry instruction outside geometry stage"));
                 }
                 if !matches!(opcode, O::Cut | O::CutStream) {

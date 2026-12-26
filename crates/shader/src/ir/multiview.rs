@@ -123,7 +123,7 @@ pub fn multiview(
     Ok(changed)
 }
 
-fn remove_uniforms(module: &mut Module, kept: &[bool]) {
+pub(super) fn remove_uniforms(module: &mut Module, kept: &[bool]) {
     let mut next = 0;
     let renumbered: Vec<usize> = kept
         .iter()

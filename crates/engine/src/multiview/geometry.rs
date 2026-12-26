@@ -72,6 +72,7 @@ impl Output<'_> {
         &mut self,
         pass: &mut Value,
         player: Option<&(Value, u16)>,
+        tessellated: bool,
     ) -> Result<()> {
         if integer(pass, "m_ProgramMask")? & GS_MASK == 0 {
             return Err(Error::Malformed(
@@ -99,6 +100,26 @@ impl Output<'_> {
         }
         let g = pair(&vertices, &geometries)?;
         let f = pair(&vertices, &fragments)?;
+        let mut hulls = self.variants(form, pass, "progHull", false)?;
+        let stereo_hulls = self.variants(form, pass, "progHull", true)?;
+        let mut domains = self.variants(form, pass, "progDomain", false)?;
+        let patches = if tessellated {
+            if integer(pass, "m_ProgramMask")? & PATCH_PROGRAMS != PATCH_PROGRAMS
+                || hulls.iter().any(|v| v.program.kind != 21)
+                || domains.iter().any(|v| v.program.kind != 22)
+            {
+                return Err(Error::Unsupported(
+                    "incomplete D3D11 tessellation stages".into(),
+                ));
+            }
+            let h = pair(&vertices, &hulls)?;
+            let d = pair(&vertices, &domains)?;
+            self.notes
+                .insert("preserved hull and domain stages before geometry");
+            h.into_iter().zip(d).map(Some).collect()
+        } else {
+            vec![None; vertices.len()]
+        };
         let mut screen_hints = [
             StereoTextures::default(),
             StereoTextures::default(),
@@ -113,14 +134,30 @@ impl Output<'_> {
             }
         }
         let mut records = Records::default();
-        for ((vertex, gi), fi) in vertices.iter_mut().zip(g).zip(f) {
+        for (((vertex, gi), fi), patch) in vertices.iter_mut().zip(g).zip(f).zip(patches) {
             let geom = geometries
                 .get(gi)
                 .ok_or_else(|| Error::Malformed("geometry variant index".into()))?;
             let fragment = fragments
                 .get(fi)
                 .ok_or_else(|| Error::Malformed("fragment variant index".into()))?;
-            let required = requirements(vertex) | requirements(geom) | requirements(fragment);
+            let mut required = requirements(vertex) | requirements(geom) | requirements(fragment);
+            let pair = if let Some((hi, di)) = patch {
+                let h = hulls
+                    .get(hi)
+                    .ok_or_else(|| Error::Malformed("hull variant index".into()))?;
+                let d = domains
+                    .get(di)
+                    .ok_or_else(|| Error::Malformed("domain variant index".into()))?;
+                required |= requirements(h) | requirements(d) | PATCH_REQUIREMENTS;
+                let mut matching = stereo_hulls
+                    .iter()
+                    .filter(|other| other.group == h.group && other.keywords == h.keywords);
+                let authored = matching.next().filter(|_| matching.next().is_none());
+                Some((&h.program, &d.program, authored))
+            } else {
+                None
+            };
             require_geometry(vertex, required)?;
             let stages = [&*vertex, geom, fragment];
             let screens = screen_hints
@@ -132,10 +169,17 @@ impl Output<'_> {
                 self.notes
                     .insert("screen texture dimensions inferred from matching stereo variants");
             }
-            let sources = stages.map(|v| &v.program);
-            let [vs, gs, ps] = sources;
+            let [vs, gs, ps] = stages.map(|v| &v.program);
+            let mut sources = vec![vs, gs, ps];
             let (v, g, f) = (stage_input(vs)?, stage_input(gs)?, stage_input(ps)?);
-            ir::check_geometry_link(&v, &g, &f)?;
+            let mut tessellation = if let Some((hs, ds, _)) = pair {
+                sources.extend([hs, ds]);
+                let (h, d) = (stage_input(hs)?, stage_input(ds)?);
+                Some(ir::lower_tessellated_geometry(&v, &h, &d, &g, &f)?)
+            } else {
+                ir::check_geometry_link(&v, &g, &f)?;
+                None
+            };
             let mut vertex_module = ir::lower(&v)?;
             let mut geometry_module = ir::lower_geometry(&g)?;
             let mut fragment_module = ir::lower(&f)?;
@@ -154,6 +198,15 @@ impl Output<'_> {
             geometry_module.module.is_direct3d_position = true;
             for multiview in [false, true] {
                 if multiview {
+                    if let Some(tess) = &mut tessellation {
+                        let stereo = pair
+                            .and_then(|(_, _, hs)| hs)
+                            .map(|hs| stage_input(&hs.program))
+                            .transpose()?;
+                        if ir::multiview_hull(tess, stereo.as_ref(), &CAMERA)? {
+                            self.notes.insert("shared tessellation factors use the fixed camera index from the authored stereo hull");
+                        }
+                    }
                     for stage in [
                         &mut vertex_module,
                         &mut geometry_module.module,
@@ -164,15 +217,32 @@ impl Output<'_> {
                         })?;
                     }
                 }
-                let linked = glsl::write_geometry(
-                    &vertex_module,
-                    &geometry_module,
-                    &fragment_module,
-                    Options {
-                        es31: true,
-                        multiview,
-                    },
-                )?;
+                let options = Options {
+                    es31: true,
+                    multiview,
+                };
+                let linked = match &tessellation {
+                    Some(tess) => glsl::write_tessellated_geometry(
+                        &vertex_module,
+                        tess,
+                        &geometry_module,
+                        &fragment_module,
+                        options,
+                    )?,
+                    None => glsl::write_geometry(
+                        &vertex_module,
+                        &geometry_module,
+                        &fragment_module,
+                        options,
+                    )?,
+                };
+                if tessellation.is_some()
+                    && geometry_module.input == bundle_fairy_shader::sm5::InputPrimitive::Point
+                {
+                    self.notes.insert(
+                        "inferred tessellation point mode from the geometry input topology",
+                    );
+                }
                 let mut output = vs.with_code(GLES31_AEP, linked.source.clone().into_bytes());
                 output.source_map = channel_map(vs);
                 describe(&mut output, &linked, &sources)?;
@@ -216,7 +286,12 @@ impl Output<'_> {
         for (key, variants) in [
             ("progGeometry", &mut geometries),
             ("progFragment", &mut fragments),
+            ("progHull", &mut hulls),
+            ("progDomain", &mut domains),
         ] {
+            if variants.is_empty() {
+                continue;
+            }
             let stage = pass.field_mut(key)?;
             if player.is_some() {
                 Records::write_player(Vec::new(), stage, false)?;

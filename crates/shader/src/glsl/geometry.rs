@@ -14,6 +14,16 @@ pub fn write_geometry(
     fragment: &Module,
     options: Options,
 ) -> Result<Linked> {
+    link(vertex, None, geometry, fragment, options)
+}
+
+pub(super) fn link(
+    vertex: &Module,
+    tessellation: Option<&crate::ir::Tessellation>,
+    geometry: &Geometry,
+    fragment: &Module,
+    options: Options,
+) -> Result<Linked> {
     if vertex.stage != Stage::Vertex
         || geometry.module.stage != Stage::Geometry
         || fragment.stage != Stage::Pixel
@@ -35,7 +45,10 @@ pub fn write_geometry(
     // share a single compilation unit after the vertex math moves.
     let mut uniforms = std::collections::BTreeMap::new();
     let mut samplers = std::collections::BTreeMap::new();
-    for stage in [vertex, &geometry.module, fragment] {
+    for stage in [vertex, &geometry.module, fragment]
+        .into_iter()
+        .chain(tessellation.into_iter().flat_map(|t| [&t.hull, &t.domain]))
+    {
         for u in &stage.uniforms {
             if let Some(old) = uniforms.insert(uniform_name(u), u)
                 && old != u
@@ -59,6 +72,7 @@ pub fn write_geometry(
     }
     write_stages(
         vertex,
+        tessellation,
         Some(geometry),
         fragment,
         Options {
@@ -69,19 +83,27 @@ pub fn write_geometry(
 }
 
 pub(super) fn writer<'a>(
-    vertex: &Module,
-    geometry: &'a Geometry,
+    producer: &Module,
+    consumer: &'a Module,
     options: Options,
+    patch_input: Option<&'static str>,
+    patch_output: Option<&'static str>,
 ) -> Result<Writer<'a>> {
-    let mut writer = Writer::new(&geometry.module, options, &[]);
-    for input in &geometry.module.inputs {
-        let mut matches = vertex
+    let mut writer = Writer::new(consumer, options, &[]);
+    writer.patch_input = patch_input;
+    writer.patch_output = patch_output;
+    for input in &consumer.inputs {
+        let mut matches = producer
             .outputs
             .iter()
             .enumerate()
             .filter(|(_, o)| o.name == input.name && o.index == input.index);
-        let mismatch =
-            || Error::Unsupported(format!("geometry input {}{}", input.name, input.index));
+        let mismatch = || {
+            Error::Unsupported(format!(
+                "{:?} input {}{}",
+                consumer.stage, input.name, input.index
+            ))
+        };
         let (index, output) = matches.next().ok_or_else(mismatch)?;
         if matches.next().is_some()
             || input.ty.scalar != output.ty.scalar
@@ -102,38 +124,14 @@ pub(super) fn writer<'a>(
     Ok(writer)
 }
 
-pub(super) fn stages(
+fn corner_vertex(
     vs: &mut String,
     gs: &mut String,
-    geometry: &Geometry,
-    writer: &Writer,
     vertex: &Writer,
-    outputs: &[Varying],
+    writer: &Writer,
     shared: &Shared,
-) -> Result<()> {
-    let (primitive, count) = match geometry.input {
-        InputPrimitive::Triangle => ("triangles", 3),
-        InputPrimitive::Point => ("points", 1),
-        _ => return Err(Error::Unsupported("geometry input primitive".into())),
-    };
-    let multiview = shared.options.multiview;
-    let invocations = geometry.invocations * if multiview { 2 } else { 1 };
-    gs.push_str("\n#ifdef GEOMETRY\n");
-    shared.header(gs, writer.module);
-    if writer.module.blocks.is_empty() && !vertex.module.blocks.is_empty() {
-        gs.push_str(INSTANCING_SIZE);
-    }
-    line(
-        gs,
-        format_args!("layout({primitive}, invocations = {invocations}) in;"),
-    );
-    line(
-        gs,
-        format_args!(
-            "layout(triangle_strip, max_vertices = {}) out;",
-            geometry.max_vertices
-        ),
-    );
+    count: usize,
+) {
     let mut signals: Vec<_> = vertex
         .module
         .inputs
@@ -191,6 +189,51 @@ pub(super) fn stages(
     vertex.locals(gs);
     gs.push_str(&vertex.body);
     gs.push_str("}\n");
+}
+
+pub(super) fn stages(
+    vs: &mut String,
+    gs: &mut String,
+    geometry: &Geometry,
+    writer: &Writer,
+    upstream: &Writer,
+    outputs: &[Varying],
+    shared: &Shared,
+) -> Result<()> {
+    let (primitive, count) = match geometry.input {
+        InputPrimitive::Triangle => ("triangles", 3),
+        InputPrimitive::Point => ("points", 1),
+        _ => return Err(Error::Unsupported("geometry input primitive".into())),
+    };
+    let multiview = shared.options.multiview;
+    let invocations = geometry.invocations * if multiview { 2 } else { 1 };
+    gs.push_str("\n#ifdef GEOMETRY\n");
+    shared.header(gs, writer.module);
+    if upstream.is_vertex() && writer.module.blocks.is_empty() && !upstream.module.blocks.is_empty()
+    {
+        gs.push_str(INSTANCING_SIZE);
+    }
+    line(
+        gs,
+        format_args!("layout({primitive}, invocations = {invocations}) in;"),
+    );
+    line(
+        gs,
+        format_args!(
+            "layout(triangle_strip, max_vertices = {}) out;",
+            geometry.max_vertices
+        ),
+    );
+    if upstream.is_vertex() {
+        corner_vertex(vs, gs, upstream, writer, shared, count);
+    } else {
+        tessellation::domain_inputs(gs, upstream.module);
+        writer.declarations(gs, shared, None);
+        if writer.converts {
+            gs.push_str(TO_DIRECT3D);
+        }
+        gs.push_str("int bf_targetEye;\n");
+    }
     // EmitVertex invalidates real GLSL outputs. DXBC keeps its registers
     // across emits, including components that are only written once.
     gs.push_str("vec4 bf_position;\n");
@@ -221,8 +264,10 @@ pub(super) fn stages(
     } else {
         gs.push_str("    bf_targetEye = 0;\n");
     }
-    for corner in 0..count {
-        line(gs, format_args!("    bf_vertex({corner});"));
+    if upstream.is_vertex() {
+        for corner in 0..count {
+            line(gs, format_args!("    bf_vertex({corner});"));
+        }
     }
     gs.push_str(&writer.body);
     gs.push_str("}\n#endif\n");
@@ -391,5 +436,126 @@ mod tests {
         fragment.inputs.clear();
         fragment.textures.first_mut().unwrap().shape = TextureShape::Cube;
         assert!(write_geometry(&vertex, &geometry, &fragment, options).is_err());
+    }
+
+    #[test]
+    fn tessellation_evaluates_patch_before_layered_geometry() {
+        use crate::ir::Tessellation;
+        use crate::sm5::{TessOutput, TessPartitioning};
+        let (mut vertex, mut geometry, fragment) = stages();
+        vertex.body = vec![
+            assign(Place::Position, Place::Input(0)),
+            assign(Place::Output(0), Place::Input(0)),
+            Statement::Return,
+        ];
+        let mut hull = module(Stage::Hull);
+        hull.outputs.clear();
+        for i in 0..4 {
+            hull.outputs.push(Varying {
+                name: "FACTOR".into(),
+                index: i,
+                ty: Type::new(Scalar::Float, 1),
+                flat: false,
+                centroid: false,
+            });
+            hull.body.push(Statement::Assign {
+                place: Place::Output(i as usize),
+                components: vec![0],
+                value: Expr::float(i as f32 + 1.0),
+            });
+        }
+        hull.body.push(Statement::Return);
+        let mut domain = module(Stage::Domain);
+        let corner = |input| Place::GeometryInput {
+            input,
+            corner: Box::new(Expr::int(2)),
+        };
+        domain.body = vec![
+            Statement::Let(0, Expr::read(Place::TessCoord, Type::new(Scalar::Float, 3))),
+            assign(Place::Position, corner(None)),
+            assign(Place::Output(0), corner(Some(0))),
+            Statement::Return,
+        ];
+        let mut patch = Tessellation {
+            hull,
+            domain,
+            partitioning: TessPartitioning::Integer,
+            output: TessOutput::TriangleCw,
+        };
+        let options = Options {
+            es31: false,
+            multiview: true,
+        };
+        let result =
+            write_tessellated_geometry(&vertex, &patch, &geometry, &fragment, options).unwrap();
+        assert_eq!(result.hull_uniforms, patch.hull.uniforms);
+        assert_eq!(result.domain_uniforms, patch.domain.uniforms);
+        let source = result.source;
+        assert_eq!(source.matches("#version 310 es").count(), 5);
+        assert_eq!(
+            source
+                .matches("GL_EXT_tessellation_shader : require")
+                .count(),
+            2
+        );
+        assert!(source.contains("layout(vertices = 3) out;"));
+        assert!(source.contains("bf_patch0[gl_InvocationID] = bf_control0[gl_InvocationID];"));
+        assert!(source.contains("if (gl_InvocationID == 0)"));
+        assert!(source.contains("gl_TessLevelOuter[2] = bf_factor2;"));
+        assert!(source.contains("gl_TessLevelInner[0] = bf_factor3;"));
+        assert!(source.contains("layout(triangles, equal_spacing, ccw) in;"));
+        assert!(source.contains("vec3 bf_s0 = gl_TessCoord;"));
+        assert!(source.contains("bf_domain0 = bf_patch0[2];"));
+        assert!(source.contains("bf_output0 = bf_domain0[bf_s1];"));
+        assert!(source.contains("bf_position = gl_in[0].gl_Position;"));
+        assert!(source.contains("gl_Layer = bf_targetEye;"));
+        assert_eq!(source.matches("bf_position.w - 2.0").count(), 1);
+        assert!(!source.contains("bf_vertex("));
+        geometry.input = InputPrimitive::Line;
+        assert!(
+            write_tessellated_geometry(&vertex, &patch, &geometry, &fragment, options).is_err()
+        );
+        geometry.input = InputPrimitive::Point;
+        patch.partitioning = TessPartitioning::FractionalOdd;
+        let camera = |eye| {
+            Statement::Let(
+                2,
+                Expr::read(
+                    Place::StereoPositionAt(Box::new(eye)),
+                    Type::new(Scalar::Float, 3),
+                ),
+            )
+        };
+        patch.hull.body.insert(0, camera(Expr::int(0)));
+        let result =
+            write_tessellated_geometry(&vertex, &patch, &geometry, &fragment, options).unwrap();
+        assert_eq!(result.blocks, vec![None]);
+        assert!(
+            result
+                .source
+                .contains("layout(triangles, fractional_odd_spacing, ccw, point_mode) in;")
+        );
+        assert!(
+            result
+                .source
+                .contains("layout(points, invocations = 4) in;")
+        );
+        assert!(result.source.contains("unity_StereoWorldSpaceCameraPos[0]"));
+        for eye in [
+            Expr::int(2),
+            Expr::read(Place::Scratch(0), Type::new(Scalar::Int, 1)),
+        ] {
+            let mut invalid = patch.clone();
+            invalid.hull.body.insert(0, camera(eye));
+            assert!(
+                write_tessellated_geometry(&vertex, &invalid, &geometry, &fragment, options)
+                    .is_err()
+            );
+        }
+        geometry.input = InputPrimitive::Triangle;
+        patch.domain.outputs.clear();
+        assert!(
+            write_tessellated_geometry(&vertex, &patch, &geometry, &fragment, options).is_err()
+        );
     }
 }
