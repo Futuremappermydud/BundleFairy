@@ -1,6 +1,6 @@
-//! Writes a vertex and a fragment module as one GLSL ES program.
+//! Writes the stages of a pass as one GLSL ES program.
 //!
-//! The text follows what Unity 2019.3 stores for Quest: both stages in one
+//! The text follows what Unity 2019.3 stores for Quest: all stages in one
 //! string, separated by `#ifdef`, with the same macros at the top. Unity's
 //! player may edit those macros for the device it finds, so they are kept as
 //! they are. Names are Unity's too, because the player binds by name.
@@ -8,6 +8,9 @@
 use std::{collections::BTreeSet, fmt::Write as _};
 
 pub mod parse;
+mod pipeline;
+
+pub use pipeline::write_pipeline;
 
 use bundle_fairy_core::{Error, Result};
 
@@ -32,6 +35,8 @@ pub struct Linked {
     pub source: String,
     pub fragment_uniforms: Vec<Uniform>,
     pub vertex_uniforms: Vec<Uniform>,
+    /// Those of the hull, domain and geometry stages, if there are any.
+    pub other_uniforms: Vec<Vec<Uniform>>,
     /// In binding order.
     pub textures: Vec<Texture>,
     /// Uniform blocks in binding order. `None` is `UnityStereoGlobals`.
@@ -39,6 +44,16 @@ pub struct Linked {
     /// Binding and name of each storage buffer.
     pub buffers: Vec<(u32, String)>,
 }
+
+const MULTIVIEW: &str = "#extension GL_OVR_multiview2 : require\n";
+
+/// Prefixes of values that stages pass on, by the stage that writes them.
+const VS: &str = "vs";
+const HS: &str = "hs";
+const DS: &str = "ds";
+const GS: &str = "gs";
+/// For values that are kept until they can be passed on.
+const HELD: &str = "bf_out";
 
 const MACROS: &str = "\
 #define HLSLCC_ENABLE_UNIFORM_BUFFERS 1
@@ -84,14 +99,90 @@ vec4 bf_toDirect3d(vec4 row)
 }
 ";
 
+/// Writes the position for OpenGL's clip space.
+const TO_OPENGL: &str = "    gl_Position = vec4(bf_position.x, -bf_position.y, \
+    bf_position.w - 2.0 * bf_position.z, bf_position.w);\n";
+
 /// Links two stages. Interfaces are matched by semantic, as Direct3D does.
 pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
     if vertex.stage != Stage::Vertex || fragment.stage != Stage::Pixel {
         return Err(Error::Unsupported("stages other than two".into()));
     }
-    let mut outputs = vertex.outputs.clone();
+    let (outputs, inputs) = link(&vertex.outputs, &fragment.inputs)?;
+    let linked_widths: Vec<u8> = inputs.iter().map(|(_, input)| input.ty.width).collect();
+    let mut vertex_writer = Writer::new(vertex, options, &[]);
+    let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
+    vertex_writer.body();
+    fragment_writer.body();
+    let stereo = vertex_writer.stereo || fragment_writer.stereo;
+    let Resources {
+        textures,
+        blocks,
+        buffers,
+    } = resources(&[fragment, vertex], stereo)?;
+    if !buffers.is_empty() && !options.es31 {
+        return Err(Error::Unsupported(
+            "structured buffer in GLSL ES 3.00".into(),
+        ));
+    }
+
+    let shared = Shared {
+        options,
+        textures: &textures,
+        blocks: &blocks,
+        passes_eye: fragment_writer.eye || fragment_writer.stereo,
+        eye_location: outputs.len(),
+    };
+    let mut source = String::from("#ifdef VERTEX\n");
+    shared.header(&mut source, vertex);
+    if options.multiview {
+        source.push_str("layout(num_views = 2) in;\n");
+    }
+    for input in &vertex.inputs {
+        let (ty, name) = (type_name(input.ty), attribute(input));
+        line(&mut source, format_args!("in highp {ty} {name};"));
+    }
+    for (location, output) in outputs.iter().enumerate() {
+        shared.varying(&mut source, "out", location, output, &passed(VS, output));
+    }
+    shared.eye(&mut source, "out");
+    vertex_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n#ifdef FRAGMENT\n");
+
+    shared.header(&mut source, fragment);
+    for (location, input) in &inputs {
+        match location {
+            Some(location) => {
+                shared.varying(&mut source, "in", *location, input, &passed(VS, input));
+            }
+            None => declare_missing(&mut source, input, VS),
+        }
+    }
+    shared.eye(&mut source, "in");
+    declare_targets(&mut source, fragment);
+    fragment_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n");
+
+    Ok(Linked {
+        source,
+        fragment_uniforms: fragment.uniforms.clone(),
+        vertex_uniforms: vertex.uniforms.clone(),
+        other_uniforms: Vec::new(),
+        textures,
+        blocks,
+        buffers,
+    })
+}
+
+/// A value that a stage gets, and the location of the output it comes from.
+type LinkedInput = (Option<usize>, Varying);
+
+/// Finds the output for each input. What is returned is declared alike on both
+/// sides, so an input can be wider than the stage asked for.
+fn link(outputs: &[Varying], wanted: &[Varying]) -> Result<(Vec<Varying>, Vec<LinkedInput>)> {
+    let mut outputs = outputs.to_vec();
     let mut inputs = Vec::new();
-    for input in &fragment.inputs {
+    for input in wanted {
         let mut candidates = outputs.iter_mut().enumerate();
         let found = candidates
             .find(|(_, output)| (&output.name, output.index) == (&input.name, input.index));
@@ -114,19 +205,25 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
     for (_, input) in &mut inputs {
         input.flat |= input.ty.scalar != Scalar::Float;
     }
+    Ok((outputs, inputs))
+}
 
-    let linked_widths: Vec<u8> = inputs.iter().map(|(_, input)| input.ty.width).collect();
+/// What a host has to bind, as in [`Linked`].
+struct Resources {
+    textures: Vec<Texture>,
+    blocks: Vec<Option<Block>>,
+    buffers: Vec<(u32, String)>,
+}
+
+/// Lists what the stages need. `stereo` says if any reads `UnityStereoGlobals`.
+fn resources(modules: &[&Module], stereo: bool) -> Result<Resources> {
     let mut textures: Vec<Texture> = Vec::new();
     let mut blocks: Vec<Option<Block>> = Vec::new();
     let mut buffers: Vec<(u32, String)> = Vec::new();
-    let mut vertex_writer = Writer::new(vertex, options, &[]);
-    let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
-    vertex_writer.body();
-    fragment_writer.body();
-    if vertex_writer.stereo || fragment_writer.stereo {
+    if stereo {
         blocks.push(None);
     }
-    for module in [fragment, vertex] {
+    for module in modules {
         for texture in &module.textures {
             match textures.iter_mut().find(|known| known.name == texture.name) {
                 Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,
@@ -155,68 +252,14 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
             buffers.push(buffer.clone());
         }
     }
-    if !buffers.is_empty() && !options.es31 {
-        return Err(Error::Unsupported(
-            "structured buffer in GLSL ES 3.00".into(),
-        ));
-    }
-
-    let shared = Shared {
-        options,
-        textures: &textures,
-        blocks: &blocks,
-        passes_eye: fragment_writer.eye || fragment_writer.stereo,
-        eye_location: outputs.len(),
-    };
-    let mut source = String::from("#ifdef VERTEX\n");
-    shared.header(&mut source, vertex);
-    if options.multiview {
-        source.push_str("layout(num_views = 2) in;\n");
-    }
-    for input in &vertex.inputs {
-        let (ty, name) = (type_name(input.ty), attribute(input));
-        line(&mut source, format_args!("in highp {ty} {name};"));
-    }
-    for (location, output) in outputs.iter().enumerate() {
-        shared.varying(&mut source, "out", location, output);
-    }
-    shared.eye(&mut source, "out");
-    vertex_writer.finish(&mut source, &shared);
-    source.push_str("\n#endif\n#ifdef FRAGMENT\n");
-
-    shared.header(&mut source, fragment);
-    for (location, input) in &inputs {
-        match location {
-            Some(location) => shared.varying(&mut source, "in", *location, input),
-            None => {
-                let (ty, name) = (type_name(input.ty), passed(input));
-                line(&mut source, format_args!("const {ty} {name} = {ty}(0);"));
-            }
-        }
-    }
-    shared.eye(&mut source, "in");
-    for output in &fragment.outputs {
-        let (ty, index) = (type_name(output.ty), output.index);
-        let name = target(output);
-        line(
-            &mut source,
-            format_args!("layout(location = {index}) out highp {ty} {name};"),
-        );
-    }
-    fragment_writer.finish(&mut source, &shared);
-    source.push_str("\n#endif\n");
-
-    Ok(Linked {
-        source,
-        fragment_uniforms: fragment.uniforms.clone(),
-        vertex_uniforms: vertex.uniforms.clone(),
+    Ok(Resources {
         textures,
         blocks,
         buffers,
     })
 }
 
-/// What both stages declare alike.
+/// What all stages declare alike.
 struct Shared<'a> {
     options: Options,
     textures: &'a [Texture],
@@ -228,22 +271,34 @@ struct Shared<'a> {
 impl Shared<'_> {
     fn header(&self, out: &mut String, module: &Module) {
         let version = if self.options.es31 { "310" } else { "300" };
+        let extension = match module.stage {
+            Stage::Vertex if self.options.multiview => MULTIVIEW,
+            _ => "",
+        };
+        Self::start(out, module, version, extension);
+    }
+
+    fn start(out: &mut String, module: &Module, version: &str, extension: &str) {
         line(out, format_args!("#version {version} es"));
-        let vertex = module.stage == Stage::Vertex;
-        if vertex && self.options.multiview {
-            out.push_str("#extension GL_OVR_multiview2 : require\n");
-        }
+        out.push_str(extension);
         if !module.blocks.is_empty() {
             out.push_str(INSTANCING_SIZE);
         }
         out.push('\n');
-        if !vertex {
+        if module.stage == Stage::Pixel {
             out.push_str("precision highp float;\nprecision highp int;\n");
         }
         out.push_str(MACROS);
     }
 
-    fn varying(&self, out: &mut String, direction: &str, location: usize, item: &Varying) {
+    fn varying(
+        &self,
+        out: &mut String,
+        direction: &str,
+        location: usize,
+        item: &Varying,
+        name: &str,
+    ) {
         if self.options.es31 {
             let _ = write!(out, "layout(location = {location}) ");
         }
@@ -252,7 +307,7 @@ impl Shared<'_> {
             (false, true) => "centroid ",
             (false, false) => "",
         };
-        let (ty, name) = (type_name(item.ty), passed(item));
+        let ty = type_name(item.ty);
         line(out, format_args!("{how}{direction} highp {ty} {name};"));
     }
 
@@ -276,7 +331,17 @@ fn line(out: &mut String, text: std::fmt::Arguments) {
 struct Writer<'a> {
     module: &'a Module,
     options: Options,
+    /// Components that each input has in the stage before, where it is known.
+    /// Zero if that stage does not write it.
     linked_widths: &'a [u8],
+    /// Prefixes of the values this stage reads and writes.
+    reads: &'static str,
+    writes: &'static str,
+    /// Values that are different for each eye. In a vertex program these are
+    /// outputs, and in a geometry program inputs.
+    by_eye: &'a [bool],
+    /// Tells the pixel program which eye it is drawing.
+    passes_eye: bool,
     body: String,
     temps: BTreeSet<(u32, bool)>,
     /// Reads `UnityStereoGlobals`.
@@ -292,6 +357,10 @@ impl<'a> Writer<'a> {
             module,
             options,
             linked_widths,
+            reads: VS,
+            writes: VS,
+            by_eye: &[],
+            passes_eye: false,
             body: String::new(),
             temps: BTreeSet::new(),
             stereo: false,
@@ -304,6 +373,11 @@ impl<'a> Writer<'a> {
         self.module.stage == Stage::Vertex
     }
 
+    /// Whether the position is kept until it can be written.
+    fn holds_position(&self) -> bool {
+        self.module.is_direct3d_position || self.module.stage == Stage::Geometry
+    }
+
     fn body(&mut self) {
         let module = self.module;
         for statement in &module.body {
@@ -313,6 +387,17 @@ impl<'a> Writer<'a> {
     }
 
     fn finish(self, out: &mut String, shared: &Shared) {
+        self.declarations(out, shared);
+        out.push_str("void main()\n{\n");
+        if self.is_vertex() && shared.passes_eye {
+            out.push_str("    bf_Eye = int(gl_ViewID_OVR);\n");
+        }
+        out.push_str(&self.body);
+        out.push_str("}\n");
+    }
+
+    /// Everything before `main` that is not passed between stages.
+    fn declarations(&self, out: &mut String, shared: &Shared) {
         for uniform in &self.module.uniforms {
             declare_uniform(out, uniform);
         }
@@ -391,18 +476,12 @@ impl<'a> Writer<'a> {
                 false => line(out, format_args!("vec4 bf_r{register};")),
             }
         }
-        if self.module.is_direct3d_position {
+        if self.holds_position() {
             out.push_str("vec4 bf_position;\n");
         }
         if self.converts {
             out.push_str(TO_DIRECT3D);
         }
-        out.push_str("void main()\n{\n");
-        if self.is_vertex() && shared.passes_eye {
-            out.push_str("    bf_Eye = int(gl_ViewID_OVR);\n");
-        }
-        out.push_str(&self.body);
-        out.push_str("}\n");
     }
 
     fn statement(&mut self, statement: &Statement) -> String {
@@ -446,12 +525,12 @@ impl<'a> Writer<'a> {
             Statement::Break => "    break;\n".into(),
             Statement::Continue => "    continue;\n".into(),
             Statement::Discard => "    discard;\n".into(),
-            Statement::Return if self.module.is_direct3d_position => "    \
-                gl_Position = vec4(bf_position.x, -bf_position.y, \
-                bf_position.w - 2.0 * bf_position.z, bf_position.w);\n    return;\n"
-                .into(),
+            Statement::Return if self.module.is_direct3d_position && self.is_vertex() => {
+                format!("{TO_OPENGL}    return;\n")
+            }
             Statement::Return => "    return;\n".into(),
-            Statement::Emit | Statement::EndPrimitive => String::new(),
+            Statement::Emit => self.emit(),
+            Statement::EndPrimitive => "    EndPrimitive();\n".into(),
         }
     }
 
@@ -638,32 +717,20 @@ impl<'a> Writer<'a> {
             Place::Input(index) => match self.module.inputs.get(*index) {
                 Some(input) if self.is_vertex() => attribute(input),
                 Some(input) => {
-                    let mut name = passed(input);
-                    let linked = self
-                        .linked_widths
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(input.ty.width);
-                    if linked > input.ty.width
-                        && let Some(suffix) = match input.ty.width {
-                            1 => Some(".x"),
-                            2 => Some(".xy"),
-                            3 => Some(".xyz"),
-                            _ => None,
-                        }
-                    {
-                        name.push_str(suffix);
-                    }
-                    name
+                    let name = passed(self.reads, input);
+                    format!("{name}{}", self.narrow(*index, input))
                 }
                 None => String::new(),
             },
             Place::Output(index) => match self.module.outputs.get(*index) {
-                Some(output) if self.is_vertex() => passed(output),
-                Some(output) => target(output),
+                Some(output) if self.module.stage == Stage::Pixel => target(output),
+                Some(output) if self.by_eye.get(*index) == Some(&true) && self.is_vertex() => {
+                    passed(HELD, output)
+                }
+                Some(output) => passed(self.writes, output),
                 None => String::new(),
             },
-            Place::Position if self.module.is_direct3d_position => "bf_position".into(),
+            Place::Position if self.holds_position() => "bf_position".into(),
             Place::Position => "gl_Position".into(),
             // Depth as Direct3D measures it, and w before the division.
             Place::FragCoord => {
@@ -710,18 +777,38 @@ impl<'a> Writer<'a> {
                 let name = buffer.map_or("", |(_, name)| name.as_str());
                 format!("{name}_buf[{}]", self.expr(index))
             }
-            Place::VertexInput { .. }
-            | Place::PrimitiveId
-            | Place::DomainPoint
-            | Place::Patch(_) => String::new(),
+            Place::VertexInput { vertex, input } => {
+                let vertex = self.expr(vertex);
+                self.vertex_input(*input, &vertex)
+            }
+            Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
+            Place::DomainPoint => "gl_TessCoord".into(),
+            Place::Patch(row) => format!("bf_patch[{}]", self.expr(row)),
         }
     }
 
     fn eye_text(&self) -> String {
-        match (self.options.multiview, self.is_vertex()) {
+        let by_eye = !self.by_eye.is_empty();
+        match (self.options.multiview, self.module.stage) {
             (false, _) => "0".into(),
-            (true, true) => "int(gl_ViewID_OVR)".into(),
-            (true, false) => "bf_Eye".into(),
+            (true, Stage::Vertex) if !by_eye => "int(gl_ViewID_OVR)".into(),
+            (true, Stage::Pixel) => "bf_Eye".into(),
+            (true, _) => "bf_view".into(),
+        }
+    }
+
+    /// Picks the components of an input that this stage knows of, if there are
+    /// more.
+    fn narrow(&self, index: usize, input: &Varying) -> &'static str {
+        let linked = self.linked_widths.get(index);
+        if linked.is_none_or(|linked| *linked <= input.ty.width) {
+            return "";
+        }
+        match input.ty.width {
+            1 => ".x",
+            2 => ".xy",
+            3 => ".xyz",
+            _ => "",
         }
     }
 }
@@ -776,8 +863,25 @@ fn attribute(item: &Varying) -> String {
     format!("in_{}{}", item.name, item.index)
 }
 
-fn passed(item: &Varying) -> String {
-    format!("vs_{}{}", item.name, item.index)
+fn passed(prefix: &str, item: &Varying) -> String {
+    format!("{prefix}_{}{}", item.name, item.index)
+}
+
+/// Declares an input that the stage before does not write.
+fn declare_missing(out: &mut String, input: &Varying, prefix: &str) {
+    let (ty, name) = (type_name(input.ty), passed(prefix, input));
+    line(out, format_args!("const {ty} {name} = {ty}(0);"));
+}
+
+fn declare_targets(out: &mut String, fragment: &Module) {
+    for output in &fragment.outputs {
+        let (ty, index) = (type_name(output.ty), output.index);
+        let name = target(output);
+        line(
+            out,
+            format_args!("layout(location = {index}) out highp {ty} {name};"),
+        );
+    }
 }
 
 fn target(item: &Varying) -> String {
