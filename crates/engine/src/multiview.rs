@@ -23,6 +23,7 @@ use crate::shader_object::*;
 mod geometry;
 pub(crate) mod instancing;
 pub(crate) mod point_mesh;
+mod samplers;
 
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
@@ -81,8 +82,13 @@ pub fn convert_shaders(
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
     mut defaults: Option<&mut crate::bump::BumpDefaults>,
+    closed: bool,
 ) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
     let mut ordinary = BTreeSet::new();
+    let unbound = closed
+        .then(|| samplers::inspect(file, limits))
+        .flatten()
+        .unwrap_or_default();
     let mut point_shaders = BTreeSet::new();
     for object in file.objects.clone() {
         if file.object_type(&object)?.class_id != SHADER_CLASS {
@@ -95,8 +101,11 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (fidelity, note, draws) = convert_shader(&mut shader, limits, defaults.is_some())
-            .map_err(|error| in_shader(&name, error))?;
+        let white = samplers::eligible(shader.field("m_ParsedForm")?, unbound.get(&object.path_id))
+            .unwrap_or_default();
+        let (fidelity, note, draws) =
+            convert_shader(&mut shader, limits, defaults.is_some(), &white)
+                .map_err(|error| in_shader(&name, error))?;
         if draws.paired {
             ordinary.insert(object.path_id);
         }
@@ -140,7 +149,11 @@ fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, 
     } else {
         String::from("no executable program emitted from the source passes")
     };
-    let fidelity = if !has_code || notes.contains(TESSELLATION_NOTE) {
+    let fidelity = if !has_code
+        || notes.contains(TESSELLATION_NOTE)
+        || notes.contains(samplers::SHARED)
+        || notes.contains(samplers::EXCESS)
+    {
         Fidelity::Fallback
     } else {
         Fidelity::Translated
@@ -161,6 +174,7 @@ fn convert_shader(
     shader: &mut Value,
     limits: &Limits,
     birp: bool,
+    white: &BTreeSet<String>,
 ) -> Result<(Fidelity, String, Draws)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
@@ -188,6 +202,7 @@ fn convert_shader(
         None => None,
     };
     let mut output = Output {
+        white: birp.then_some(white),
         source: &source,
         grabbed: &grabbed,
         programs: Vec::new(),
@@ -265,6 +280,7 @@ pub struct Variant {
 }
 
 struct Output<'a> {
+    white: Option<&'a BTreeSet<String>>,
     source: &'a PlayerBlob,
     grabbed: &'a BTreeSet<String>,
     programs: Vec<ShaderEntry>,
@@ -566,6 +582,10 @@ impl Output<'_> {
             for module in &mut modules {
                 ir::multiview(module, &CAMERA, is_screen)?;
             }
+        }
+        if let (None, Some(white)) = (patch, self.white) {
+            let [vertex, fragment] = &mut modules;
+            samplers::lower(vertex, fragment, white, &mut notes);
         }
         let [vertex_module, fragment_module] = &modules;
         let kind = patch.is_some()

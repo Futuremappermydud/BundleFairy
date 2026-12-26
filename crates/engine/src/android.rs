@@ -23,6 +23,13 @@ pub fn convert_bundle(
     report: &mut Report,
 ) -> Result<Vec<u8>> {
     let mut bundle = Bundle::parse(input, limits)?;
+    let closed = pipeline == Pipeline::BuiltIn
+        && bundle
+            .files
+            .iter()
+            .filter(|f| f.flags & IS_SERIALIZED != 0)
+            .count()
+            == 1;
     let mut rebuilt = Vec::new();
     let mut resources = Resources::for_android(pipeline);
     for entry in &bundle.files {
@@ -36,8 +43,13 @@ pub fn convert_bundle(
         // Path IDs are local to one serialized file. The host supplies the
         // actual D3D11 default texture when loading a converted BiRP material.
         let mut defaults = (pipeline == Pipeline::BuiltIn).then(BumpDefaults::default);
-        let (ordinary, point_shaders) =
-            multiview::convert_shaders(&mut file, limits, &mut report.entries, defaults.as_mut())?;
+        let (ordinary, point_shaders) = multiview::convert_shaders(
+            &mut file,
+            limits,
+            &mut report.entries,
+            defaults.as_mut(),
+            closed,
+        )?;
         if let Some(defaults) = defaults {
             // Apply both changes to the same material before serializing it.
             for object in file.objects.clone() {
