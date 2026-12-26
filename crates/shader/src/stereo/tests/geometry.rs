@@ -244,7 +244,8 @@ fn temp(component: Component) -> Operand {
 }
 
 /// A geometry shader as Unity makes them for instanced stereo: the instance id
-/// is in `v[3][1].x`, and the slice in `o1.y`, next to the instance id.
+/// is in `v[3][1].x`, the vertex shader's eye in `v[3][2].x`, and the slice in
+/// `o1.y`, next to the instance id.
 fn by_unity(code: Vec<Instruction>) -> Vec<u8> {
     let slice = SignatureElement {
         mask: mask(Component::Y),
@@ -256,7 +257,11 @@ fn by_unity(code: Vec<Instruction>) -> Vec<u8> {
         )
     };
     let signatures = [
-        vec![float4("DATA", 0), x("SV_InstanceID", 1)],
+        vec![
+            float4("DATA", 0),
+            x("SV_InstanceID", 1),
+            x("BLENDINDICES", 2),
+        ],
         vec![float4("DATA", 0), x("SV_InstanceID", 1), slice],
     ];
     let mut declarations = triangles(3);
@@ -275,7 +280,11 @@ fn by_unity(code: Vec<Instruction>) -> Vec<u8> {
         1,
         declare_input(RegisterFile::Input, 1, Components::Mask(mask(Component::X))),
     );
-    declarations.insert(2, declare(Declaration::Temps(1)));
+    declarations.insert(
+        2,
+        declare_input(RegisterFile::Input, 2, Components::Mask(mask(Component::X))),
+    );
+    declarations.insert(3, declare(Declaration::Temps(1)));
     shader(Stage::Geometry, signatures, [declarations, code].concat())
 }
 
@@ -568,19 +577,11 @@ fn a_round_trip_keeps_the_instance() {
     }
 }
 
-/// [`passes_instance`], but with `source` as the instance id of the next stage.
-fn makes_up_instance(target: Operand, source: Operand) -> Vec<u8> {
-    let program = passes_instance();
-    let chunks = dxbc::chunks(&program).unwrap();
+/// Changes the code of a container.
+fn edited(container: &[u8], edit: impl FnOnce(&mut Vec<Instruction>)) -> Vec<u8> {
+    let chunks = dxbc::chunks(container).unwrap();
     let mut changed = decode_program(&chunks).unwrap();
-    for item in &mut changed.instructions {
-        if let Instruction::Operation(operation) = item
-            && operation.opcode == Opcode::Mov
-            && operation.operands[1] == read(RegisterFile::Input, 1, Component::X)
-        {
-            operation.operands = vec![target.clone(), source.clone()];
-        }
-    }
+    edit(&mut changed.instructions);
     let code = changed.encode().unwrap();
     let chunks: Vec<_> = chunks
         .iter()
@@ -594,6 +595,20 @@ fn makes_up_instance(target: Operand, source: Operand) -> Vec<u8> {
         })
         .collect();
     dxbc::build(&chunks).unwrap()
+}
+
+/// [`passes_instance`], but with `source` as the instance id of the next stage.
+fn makes_up_instance(target: Operand, source: Operand) -> Vec<u8> {
+    edited(&passes_instance(), |code| {
+        for item in code {
+            if let Instruction::Operation(operation) = item
+                && operation.opcode == Opcode::Mov
+                && operation.operands[1] == read(RegisterFile::Input, 1, Component::X)
+            {
+                operation.operands = vec![target.clone(), source.clone()];
+            }
+        }
+    })
 }
 
 fn in_both_directions(program: &[u8]) -> [Result<Vec<u8>>; 2] {
@@ -643,4 +658,142 @@ fn a_shader_may_leave_the_instance_id_at_zero() {
             assert!(text.contains(line), "{text}");
         }
     }
+}
+
+fn index_range(file: RegisterFile, first: u32, components: Components, count: u32) -> Instruction {
+    declare(Declaration::IndexRange {
+        register: register(file, vec![Index::Immediate(first)], components),
+        count,
+    })
+}
+
+/// A pixel shader with the instance id in `v1.x` that also runs
+/// `mov r0, v[r0.x + 2]` for these components.
+fn picks_an_input(components: Components, range: Option<Instruction>) -> Vec<u8> {
+    edited(&uses_instance(Stage::Pixel), |code| {
+        let pick = register(RegisterFile::Input, vec![relative(2)], components);
+        let target = match components {
+            Components::Select(_) => temp(Component::Y),
+            _ => register(
+                RegisterFile::Temp,
+                vec![Index::Immediate(0)],
+                Components::Mask(ComponentMask::ALL),
+            ),
+        };
+        let end = code.len() - 1;
+        code.insert(end, operation(Opcode::Mov, vec![target, pick]));
+        code.splice(1..1, range);
+    })
+}
+
+#[test]
+fn computed_indices_do_not_become_the_instance_id() {
+    let all = Components::Mask(ComponentMask::ALL);
+    for (components, line) in [
+        (Components::Select(Component::X), "mov r0.y, v[r0.x + 2].x"),
+        (
+            Components::Swizzle(Component::ALL),
+            "mov r0.xyzw, v[r0.x + 2].xyzw",
+        ),
+    ] {
+        let range = index_range(RegisterFile::Input, 2, all, 4);
+        for result in in_both_directions(&picks_an_input(components, Some(range))) {
+            let text = text(&result.unwrap());
+            assert!(text.contains(line), "{text}");
+        }
+    }
+}
+
+#[test]
+fn refuses_computed_indices_that_may_reach_the_instance_id() {
+    let all = Components::Mask(ComponentMask::ALL);
+    let one = Components::Select(Component::X);
+    for range in [Some(index_range(RegisterFile::Input, 1, all, 4)), None] {
+        for result in in_both_directions(&picks_an_input(one, range)) {
+            match result {
+                Err(Error::Unsupported(why)) => assert!(why.contains("computed index"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+/// [`by_unity`], with this instead of the eye as the slice.
+fn picks_slice(opcode: Opcode, sources: Vec<Operand>) -> Vec<u8> {
+    let slice = write(RegisterFile::Output, 1, Component::Y);
+    let code = vec![
+        operation(opcode, [vec![slice], sources].concat()),
+        simple(Opcode::Emit),
+    ];
+    by_unity(code)
+}
+
+#[test]
+fn keeps_outputs_that_a_computed_index_picks() {
+    let all = Components::Mask(ComponentMask::ALL);
+    let program = edited(
+        &picks_slice(Opcode::Mov, vec![read(RegisterFile::Temp, 0, Component::X)]),
+        |code| {
+            let pick = register(
+                RegisterFile::Output,
+                vec![relative(2)],
+                Components::Mask(mask(Component::Y)),
+            );
+            let end = code.len() - 2;
+            code.insert(end, operation(Opcode::Mov, vec![pick, scalar(5)]));
+            code.insert(1, index_range(RegisterFile::Output, 2, all, 2));
+        },
+    );
+    let sp = single_pass(&program, &SinglePassInput::default()).unwrap();
+    let text = text(&sp.container);
+    assert!(text.contains("mov o[r0.x + 2].y, l(5)"), "{text}");
+}
+
+#[test]
+fn refuses_a_slice_that_is_not_the_eye() {
+    let id = || instance_id(RegisterFile::Input);
+    let other = vertex_input(RegisterFile::Input, 0, 0, Components::Select(Component::X));
+    let run =
+        |opcode, sources| single_pass(&picks_slice(opcode, sources), &SinglePassInput::default());
+    for (opcode, sources) in [
+        (Opcode::Mov, vec![scalar(1)]),
+        (Opcode::Mov, vec![eye_index(3)]),
+        (Opcode::Mov, vec![other]),
+    ] {
+        match run(opcode, sources) {
+            Err(Error::Unsupported(why)) => assert!(why.contains("slice"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Zero is the left eye.
+    let from_vertex = vertex_input(RegisterFile::Input, 0, 2, Components::Select(Component::X));
+    for (opcode, sources) in [
+        (Opcode::Mov, vec![from_vertex]),
+        (Opcode::And, vec![id(), scalar(1)]),
+        (Opcode::Mov, vec![read(RegisterFile::Temp, 0, Component::X)]),
+        (Opcode::Mov, vec![scalar(0)]),
+    ] {
+        let result = run(opcode, sources);
+        assert!(result.is_ok(), "{result:?}");
+    }
+}
+
+#[test]
+fn tessellation_factors_are_not_the_eye() {
+    // Each control point has the eye in `o1.x`, and the patch a factor.
+    let signatures = [
+        vec![float4("DATA", 0), x(EYE_SEMANTIC, 1)],
+        vec![float4("DATA", 0), x(EYE_SEMANTIC, 1)],
+    ];
+    let factor = || write(RegisterFile::Output, 1, Component::X);
+    let code = vec![
+        simple(Opcode::HsForkPhase),
+        declare_output(factor(), Some(SystemName::FinalTriVeq0EdgeTessFactor)),
+        operation(Opcode::Mov, vec![factor(), scalar(5)]),
+    ];
+    let program = shader(Stage::Hull, signatures, code);
+    let sp = single_pass(&program, &SinglePassInput::default()).unwrap();
+    let text = text(&sp.container);
+    assert!(text.contains("mov o1.x, l(5)"), "{text}");
+    assert!(text.contains("dcl_output_siv o1.x"), "{text}");
 }

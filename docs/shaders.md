@@ -176,9 +176,9 @@ In both cases:
 
 These are `Unsupported`: geometry shaders with several output streams or instances of their own
 (`dcl_gsinstances`), or with more output values than Direct3D allows once the slice is added, hull
-control point phases, computed indices near a camera value, and passes with no free register for the
-eye. So are shaders that pick an output slice themselves, or pass on something else as the instance
-id. The corpus has none of these.
+control point phases, computed indices near a camera value or that may reach the instance id, and
+passes with no free register for the eye. So are shaders that pick an output slice themselves, or pass
+on something else as the instance id. The corpus has none of these.
 
 ### SPI to SP
 
@@ -189,7 +189,8 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 - `SV_InstanceID` eye reads become `UnityStereoEyeIndex`, including `and dst, id, 1`,
   `ishl dst, id, k; and dst, dst, 1 << k`, and `bfi dst, 1, k, id, 0`. `id >> 1` becomes `id`.
 - `SV_RenderTargetArrayIndex` and the interstage eye are removed, and single-component bitwise
-  or move writes directly to the output eye are dropped. Between stages, the raw instance id becomes
+  or move writes directly to the output eye are dropped. A slice from a temporary is taken to be the
+  eye, and one from a constant or another input is refused. Between stages, the raw instance id becomes
   the plain one, so that every stage still finds its own settings with GPU instancing.
 - Screen textures become 2D again with UVs mapped by `unity_StereoScaleOffset`.
 - Feature bit `0x2000` in `SFI0` is cleared when no viewport array index remains.
@@ -200,8 +201,8 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 
 These are `Unsupported`: screen textures in hull shaders, hull control point phases, computing with
 the instance id in a hull shader, multisampled stereo screen textures, combined reads/writes of the
-stereo eye, and unrecognised uses of the raw instance id (such as unshifted `iadd`). So are geometry
-shaders with several output streams or instances of their own.
+stereo eye, output slices other than the eye, and computed indices that may reach the eye or the
+instance id. So are geometry shaders with several output streams or instances of their own.
 
 ### D3D11 to GLSL ES
 

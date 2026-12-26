@@ -157,6 +157,11 @@ pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
     } else {
         passed_instance(&signatures, SignatureDirection::Input)?
     };
+    check_computed(
+        &program,
+        [pass.instance, None],
+        [pass.instance_output, None],
+    )?;
     let changed = pass.program(&mut program)?;
     if !changed {
         return Ok(StereoOutput {
@@ -842,28 +847,71 @@ impl Lane {
         }
     }
 
+    /// Whether an operand includes this. Computed indices do not, after
+    /// [`check_computed`].
     fn overlaps(self, operand: &Operand, file: RegisterFile) -> bool {
+        matches!(&operand.kind, OperandKind::Register { file: actual, indices }
+            if *actual == file && indices.last() == Some(&Index::Immediate(self.0)))
+            && self.shares_component(operand)
+    }
+
+    fn shares_component(self, operand: &Operand) -> bool {
+        match operand.components {
+            Components::Select(component) => component == self.1,
+            Components::Mask(mask) => mask.contains(self.1),
+            Components::Swizzle(components) => components.contains(&self.1),
+            _ => true,
+        }
+    }
+
+    /// Fails if a computed index in `operand` may pick this. `ranges` are those
+    /// that the program declares.
+    fn check_computed(
+        self,
+        operand: &Operand,
+        file: RegisterFile,
+        ranges: &[(&Operand, u32)],
+    ) -> Result<()> {
         let OperandKind::Register {
             file: actual,
             indices,
         } = &operand.kind
         else {
-            return false;
+            return Ok(());
         };
-        if *actual != file {
-            return false;
-        }
-        let same_register = match indices.last() {
-            Some(Index::Immediate(slot)) => *slot == self.0,
-            _ => true,
-        };
-        same_register
-            && match operand.components {
-                Components::Select(component) => component == self.1,
-                Components::Mask(mask) => mask.contains(self.1),
-                Components::Swizzle(components) => components.contains(&self.1),
-                _ => true,
+        for index in indices {
+            if let Index::Relative { base, .. } = index {
+                self.check_computed(base, file, ranges)?;
             }
+        }
+        if *actual != file
+            || !matches!(indices.last(), Some(Index::Relative { .. }))
+            || !self.shares_component(operand)
+        {
+            return Ok(());
+        }
+        let mut declared = ranges
+            .iter()
+            .filter_map(|(register, count)| match &register.kind {
+                OperandKind::Register {
+                    file: actual,
+                    indices,
+                } if *actual == file => match indices.last() {
+                    Some(Index::Immediate(first)) => Some((*first, *count)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .peekable();
+        // Without a range it could be any register.
+        if declared.peek().is_none()
+            || declared.any(|(first, count)| (first..first.saturating_add(count)).contains(&self.0))
+        {
+            return Err(unsupported(
+                "computed index near the stereo eye or instance id",
+            ));
+        }
+        Ok(())
     }
 
     /// Whether an operand is just this, from any vertex.
@@ -903,20 +951,57 @@ impl Lane {
     /// Fails if an operation that is no copy writes something else than zero to
     /// this output. Zero is the first instance, with or without the eye.
     fn check_made_up(self, operation: &Operation) -> Result<()> {
-        let zero = match (operation.opcode, operation.operands.get(1)) {
-            (Opcode::Mov, Some(source)) => matches!(
-                source.kind,
-                OperandKind::Immediate(0) | OperandKind::Immediate4([0, 0, 0, 0])
-            ),
-            _ => false,
-        };
         let targets = operation.opcode.destinations();
         let mut targets = operation.operands.iter().take(targets);
-        if !zero && targets.any(|target| self.overlaps(target, RegisterFile::Output)) {
+        if !writes_zero(operation)
+            && targets.any(|target| self.overlaps(target, RegisterFile::Output))
+        {
             return Err(unsupported("passing on another value as the instance id"));
         }
         Ok(())
     }
+}
+
+fn writes_zero(operation: &Operation) -> bool {
+    operation.opcode == Opcode::Mov
+        && operation.operands.get(1).is_some_and(|source| {
+            matches!(
+                source.kind,
+                OperandKind::Immediate(0) | OperandKind::Immediate4([0, 0, 0, 0])
+            )
+        })
+}
+
+/// Fails if a computed index may pick one of these inputs or outputs. Direct3D
+/// has programs declare which registers they pick from.
+fn check_computed(
+    program: &Program,
+    inputs: [Option<Lane>; 2],
+    outputs: [Option<Lane>; 2],
+) -> Result<()> {
+    let ranges: Vec<_> = program
+        .instructions
+        .iter()
+        .filter_map(|item| match item {
+            Instruction::Declaration(Declaration::IndexRange { register, count }) => {
+                Some((register, *count))
+            }
+            _ => None,
+        })
+        .collect();
+    let inputs = inputs.map(|lane| (lane, input_file(program.stage)));
+    let outputs = outputs.map(|lane| (lane, RegisterFile::Output));
+    for (lane, file) in inputs.into_iter().chain(outputs) {
+        let Some(lane) = lane else { continue };
+        for item in &program.instructions {
+            if let Instruction::Operation(operation) = item {
+                for operand in &operation.operands {
+                    lane.check_computed(operand, file, &ranges)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The registers that a stage takes in.

@@ -425,6 +425,16 @@ fn tessellation_stays_only_with_a_geometry_program() {
     }
 }
 
+#[test]
+fn geometry_shaders_are_rated_as_a_fallback() {
+    // No headset has run one yet.
+    for stages in [&PLAIN[..], &TESSELLATED[..]] {
+        let notes = convert_shader(&mut shader(false, stages), &Limits::default()).unwrap();
+        assert_eq!(fidelity(&notes), Fidelity::Fallback, "{notes:?}");
+    }
+    assert_eq!(fidelity(&BTreeSet::new()), Fidelity::Translated);
+}
+
 /// As pixel programs have in both.
 #[test]
 fn other_stages_are_empty_in_unity_2019_and_gone_in_unity_2021() {

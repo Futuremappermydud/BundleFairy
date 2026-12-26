@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Unity's vertex shaders pass the eye to geometry shaders by this name. It stays
+/// there as an ordinary value.
+const VERTEX_EYE: &str = "BLENDINDICES";
+
 #[derive(Debug, Clone, Default)]
 pub struct SinglePassInput {
     /// Binding of UnityStereoGlobals, when it is present.
@@ -32,6 +36,7 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
     }
     let mut signatures = Vec::new();
     let mut input_eye = None;
+    let mut vertex_eye = None;
     let mut output_eye = None;
     let mut instance = None;
     let mut instance_output = None;
@@ -69,12 +74,24 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                     _ => {}
                 }
             }
+            if direction == SignatureDirection::Input && item.name.eq_ignore_ascii_case(VERTEX_EYE)
+            {
+                vertex_eye = Lane::from_element(&item).ok();
+            }
             keep_feature |= item.system == SignatureSemantic::ViewportArrayIndex;
             elements.push(item);
         }
         signature.elements = elements;
         signatures.push((chunk.tag, direction, signature));
     }
+    // Outside of the control point phase, which is refused, a hull shader's
+    // outputs belong to the patch.
+    let output_eye = output_eye.filter(|_| program.stage != Stage::Hull);
+    check_computed(
+        &program,
+        [input_eye, instance],
+        [output_eye, instance_output],
+    )?;
     let input_file = input_file(program.stage);
     let first_slot = next_slot(&program);
     let mut rewrite = Rewrite {
@@ -151,6 +168,18 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                         .first()
                         .is_some_and(|operand| operand.components == Components::Mask(mask(lane.1)))
                     {
+                        // A temporary is taken to hold the eye.
+                        let is_eye = |source: &Operand| {
+                            matches!(source.register(), Some((RegisterFile::Temp, _)))
+                                || [input_eye, instance, vertex_eye]
+                                    .iter()
+                                    .flatten()
+                                    .any(|lane| lane.is(source, input_file))
+                        };
+                        if !writes_zero(operation) && !operation.operands.iter().skip(1).any(is_eye)
+                        {
+                            return Err(unsupported("output slice other than the eye"));
+                        }
                         continue;
                     }
                     return Err(unsupported("combined output write of the stereo eye"));

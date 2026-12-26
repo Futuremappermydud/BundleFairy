@@ -98,11 +98,7 @@ pub fn convert_shaders(
         let notes = convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
         file.replace_object(object.path_id, &shader)?;
         let mut note = String::from("from its Direct3D 11 variants");
-        let fidelity = if notes.contains(TESSELLATION_NOTE) {
-            Fidelity::Fallback
-        } else {
-            Fidelity::Translated
-        };
+        let fidelity = fidelity(&notes);
         for extra in notes {
             note.push_str("; ");
             note.push_str(extra);
@@ -115,6 +111,15 @@ pub fn convert_shaders(
         });
     }
     Ok(())
+}
+
+/// How a shader with these notes is expected to look.
+fn fidelity(notes: &BTreeSet<&str>) -> Fidelity {
+    if notes.contains(TESSELLATION_NOTE) || notes.contains(GEOMETRY_NOTE) {
+        Fidelity::Fallback
+    } else {
+        Fidelity::Translated
+    }
 }
 
 /// Checks that every shader in a finished file is for GLES3 and can be read.
