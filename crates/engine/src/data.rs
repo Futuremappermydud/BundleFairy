@@ -37,8 +37,9 @@ const ETC1: i64 = 34;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
 const ETC2_RGBA8: i64 = 47;
+const R8: i64 = 63;
 /// Formats that both platforms read.
-const PORTABLE: [i64; 3] = [ALPHA8, RGB24, RGBA32];
+const PORTABLE: [i64; 4] = [ALPHA8, RGB24, RGBA32, R8];
 
 /// Alignment of each piece of data in a resource file.
 const RESOURCE_ALIGN: usize = 16;
@@ -447,6 +448,11 @@ pub fn pixels(value: &Value, bundle: &Bundle, limits: &Limits) -> Result<(Vec<[u
     let count = u64::from(width) * u64::from(height);
     limits.check_unpacked(count.saturating_mul(4))?;
     let pixels = match integer(value, "m_TextureFormat")? {
+        R8 => data
+            .iter()
+            .take(count as usize)
+            .map(|&r| [r, 0, 0, 255])
+            .collect(),
         RGB24 => {
             let pixels = data.chunks_exact(3).take(count as usize);
             let pixels = pixels.filter_map(|pixel| <[u8; 3]>::try_from(pixel).ok());
@@ -648,8 +654,8 @@ mod tests {
     #[test]
     fn keeps_formats_that_both_platforms_have() {
         for platform in [Platform::Windows, Platform::Android] {
-            for format in PORTABLE {
-                assert!(converted(format, [4, 4], &[7; 64], platform).is_none());
+            for (format, channels) in [(ALPHA8, 1), (RGB24, 3), (RGBA32, 4), (R8, 1)] {
+                assert!(converted(format, [4, 4], &vec![7; 16 * channels], platform).is_none());
             }
         }
         assert!(converted(ETC2_RGB, [4, 4], &[7; 8], Platform::Android).is_none());
