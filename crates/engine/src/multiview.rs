@@ -1001,7 +1001,7 @@ fn describe(
         &linked.domain_uniforms,
     ] {
         if !uniforms.is_empty() {
-            program.buffers.push(loose_uniforms(uniforms)?);
+            program.buffers.push(uniform_layout(LOOSE, uniforms)?);
         }
     }
     for (index, texture) in linked.textures.iter().enumerate() {
@@ -1023,17 +1023,22 @@ fn describe(
             },
         });
     }
-    for (index, block) in linked.blocks.iter().enumerate() {
-        let info = match block {
-            None => stereo_globals(),
-            Some(block) => {
-                let mut buffers = sources.iter().flat_map(|source| &source.buffers);
-                let source = buffers
-                    .find(|buffer| buffer.name == block.name)
-                    .ok_or_else(|| Error::Malformed(format!("no buffer {}", block.name)))?;
-                instanced(source)?
-            }
-        };
+    let blocks = linked.blocks.iter().map(|block| match block {
+        None => Ok(stereo_globals()),
+        Some(block) => {
+            let mut buffers = sources.iter().flat_map(|source| &source.buffers);
+            let source = buffers
+                .find(|buffer| buffer.name == block.name)
+                .ok_or_else(|| Error::Malformed(format!("no buffer {}", block.name)))?;
+            instanced(source)
+        }
+    });
+    let arrays = linked
+        .array_blocks
+        .iter()
+        .map(|block| uniform_layout(&block.name, &block.members));
+    for (index, info) in blocks.chain(arrays).enumerate() {
+        let info = info?;
         program.bindings.push(ShaderBinding {
             name: info.name.clone(),
             register: signed(u32::try_from(index).unwrap_or(u32::MAX))?,
@@ -1051,9 +1056,9 @@ fn describe(
     Ok(())
 }
 
-/// Lays out the uniforms of one stage as Unity does: like a constant buffer,
-/// although OpenGL binds each by name.
-fn loose_uniforms(uniforms: &[Uniform]) -> Result<ConstantBufferInfo> {
+/// Unity describes loose uniforms like a constant buffer. Its 16-byte row
+/// stride for arrays also gives exactly the std140 layout of our array blocks.
+fn uniform_layout(name: &str, uniforms: &[Uniform]) -> Result<ConstantBufferInfo> {
     let too_large = || Error::Unsupported("too many uniforms".into());
     let (mut parameters, mut end) = (Vec::new(), 0u32);
     for uniform in uniforms {
@@ -1091,7 +1096,7 @@ fn loose_uniforms(uniforms: &[Uniform]) -> Result<ConstantBufferInfo> {
     // depend on how they are mixed.
     parameters.sort_by_key(|parameter| parameter.is_matrix);
     Ok(ConstantBufferInfo {
-        name: LOOSE.into(),
+        name: name.into(),
         size: signed(end)?,
         parameters,
         structs: Vec::new(),
@@ -1356,6 +1361,73 @@ mod tests {
             parsed: fields(vec![("m_ShaderHardwareTier", Value::I32(3))]),
             group: 0,
         }
+    }
+
+    #[test]
+    fn array_blocks_roundtrip_after_stereo_with_std140_offsets() {
+        let mut program = variant(&[], &[]).program;
+        let field = |name: &str, columns, is_matrix, array_size| Uniform {
+            name: name.into(),
+            scalar: Scalar::Float,
+            columns,
+            is_matrix,
+            array_size,
+        };
+        let linked = Linked {
+            source: String::new(),
+            vertex_uniforms: vec![],
+            fragment_uniforms: vec![field("Scale", 1, false, 0)],
+            hull_uniforms: vec![],
+            domain_uniforms: vec![],
+            geometry_uniforms: vec![],
+            textures: vec![],
+            blocks: vec![None],
+            array_blocks: vec![glsl::ArrayBlock {
+                name: "Packed".into(),
+                members: vec![
+                    field("Positions", 3, false, 192),
+                    field("Transforms", 4, true, 32),
+                ],
+            }],
+            buffers: vec![],
+        };
+        describe(&mut program, &linked, &[]).unwrap();
+        // Unity 2021 stores the parameter table separately from the code.
+        let metadata = ShaderParameters {
+            bindings: program.bindings,
+            buffers: program.buffers,
+        };
+        let parsed = ShaderParameters::parse(&metadata.write().unwrap()).unwrap();
+        assert_eq!(parsed.bindings.len(), 2);
+        assert_eq!(parsed.bindings[0].name, STEREO_GLOBALS);
+        assert_eq!(
+            parsed.bindings[1],
+            ShaderBinding {
+                name: "Packed".into(),
+                register: 1,
+                kind: ShaderBindingKind::ConstantBuffer(0),
+            }
+        );
+        assert_eq!(parsed.buffers.len(), 3);
+        assert_eq!(parsed.buffers[0].name, LOOSE);
+        assert_eq!(parsed.buffers[0].parameters.len(), 1);
+        assert_eq!(parsed.buffers[0].parameters[0].name, "Scale");
+        let packed = &parsed.buffers[2];
+        assert_eq!(packed.name, "Packed");
+        assert_eq!(packed.size, 192 * 16 + 32 * 64);
+        let positions = &packed.parameters[0];
+        assert_eq!(positions.name, "Positions");
+        assert_eq!(
+            (positions.columns, positions.array_size, positions.offset),
+            (3, 192, 0)
+        );
+        let transforms = &packed.parameters[1];
+        assert_eq!(transforms.name, "Transforms");
+        assert_eq!(
+            (transforms.columns, transforms.rows, transforms.is_matrix),
+            (4, 4, 1)
+        );
+        assert_eq!((transforms.array_size, transforms.offset), (32, 192 * 16));
     }
 
     #[test]

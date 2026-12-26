@@ -7,9 +7,11 @@
 
 use std::{collections::BTreeSet, fmt::Write as _};
 
+mod array_blocks;
 mod geometry;
 pub mod parse;
 mod tessellation;
+pub use array_blocks::ArrayBlock;
 pub use geometry::write_geometry;
 pub use tessellation::write_tessellated_geometry;
 
@@ -41,6 +43,8 @@ pub struct Linked {
     pub textures: Vec<Texture>,
     /// Uniform blocks in binding order. `None` is `UnityStereoGlobals`.
     pub blocks: Vec<Option<Block>>,
+    /// Array blocks occupy the next bindings after stereo and instancing.
+    pub array_blocks: Vec<ArrayBlock>,
     /// Binding and name of each storage buffer.
     pub buffers: Vec<(u32, String)>,
 }
@@ -166,11 +170,11 @@ fn write_stages(
     {
         blocks.push(None);
     }
-    for module in [fragment, vertex]
+    let stages = [fragment, vertex]
         .into_iter()
         .chain(tessellation.into_iter().flat_map(|t| [&t.hull, &t.domain]))
-        .chain(geometry.map(|g| &g.module))
-    {
+        .chain(geometry.map(|g| &g.module));
+    for module in stages.clone() {
         for texture in &module.textures {
             match textures.iter_mut().find(|known| known.name == texture.name) {
                 Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,
@@ -219,10 +223,12 @@ fn write_stages(
         ));
     }
 
+    let array_blocks = array_blocks::plan(stages, &textures)?;
     let shared = Shared {
         options,
         textures: &textures,
         blocks: &blocks,
+        array_blocks: &array_blocks,
         passes_eye: fragment_writer.eye || fragment_writer.stereo,
         eye_location: outputs.len(),
     };
@@ -289,19 +295,20 @@ fn write_stages(
 
     Ok(Linked {
         source,
-        fragment_uniforms: fragment.uniforms.clone(),
-        vertex_uniforms: vertex.uniforms.clone(),
+        fragment_uniforms: shared.loose(fragment),
+        vertex_uniforms: shared.loose(vertex),
         hull_uniforms: tessellation
-            .map(|t| t.hull.uniforms.clone())
+            .map(|t| shared.loose(&t.hull))
             .unwrap_or_default(),
         domain_uniforms: tessellation
-            .map(|t| t.domain.uniforms.clone())
+            .map(|t| shared.loose(&t.domain))
             .unwrap_or_default(),
         geometry_uniforms: geometry
-            .map(|g| g.module.uniforms.clone())
+            .map(|g| shared.loose(&g.module))
             .unwrap_or_default(),
         textures,
         blocks,
+        array_blocks,
         buffers,
     })
 }
@@ -311,11 +318,27 @@ struct Shared<'a> {
     options: Options,
     textures: &'a [Texture],
     blocks: &'a [Option<Block>],
+    array_blocks: &'a [ArrayBlock],
     passes_eye: bool,
     eye_location: usize,
 }
 
 impl Shared<'_> {
+    fn packed(&self, uniform: &Uniform) -> bool {
+        self.array_blocks
+            .iter()
+            .any(|b| b.members.contains(uniform))
+    }
+
+    fn loose(&self, module: &Module) -> Vec<Uniform> {
+        module
+            .uniforms
+            .iter()
+            .filter(|u| !self.packed(u))
+            .cloned()
+            .collect()
+    }
+
     fn header(&self, out: &mut String, module: &Module) {
         let version = if self.options.es31 { "310" } else { "300" };
         line(out, format_args!("#version {version} es"));
@@ -433,10 +456,10 @@ impl<'a> Writer<'a> {
 
     fn declarations(&self, out: &mut String, shared: &Shared, prior: Option<&Module>) {
         for uniform in &self.module.uniforms {
-            if prior.is_some_and(|m| m.uniforms.contains(uniform)) {
+            if shared.packed(uniform) || prior.is_some_and(|m| m.uniforms.contains(uniform)) {
                 continue;
             }
-            declare_uniform(out, uniform);
+            declare_uniform(out, uniform, "uniform \t");
         }
         if self.stereo && prior.is_none() {
             declare_stereo(out);
@@ -458,6 +481,16 @@ impl<'a> Writer<'a> {
                 ),
             );
             block_end(out);
+        }
+        for (index, block) in shared.array_blocks.iter().enumerate() {
+            let uses = |m: &Module| m.uniforms.iter().any(|u| block.members.contains(u));
+            if uses(self.module) && !prior.is_some_and(uses) {
+                block_start(out, shared.blocks.len() + index, &block.name);
+                for member in &block.members {
+                    declare_uniform(out, member, "\tUNITY_UNIFORM ");
+                }
+                block_end(out);
+            }
         }
         for texture in &self.module.textures {
             if prior.is_some_and(|m| m.textures.contains(texture)) {
@@ -939,7 +972,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-fn declare_uniform(out: &mut String, uniform: &Uniform) {
+fn declare_uniform(out: &mut String, uniform: &Uniform, qualifier: &str) {
     let name = uniform_name(uniform);
     let ty = type_name(Type::new(uniform.scalar, uniform.columns));
     let size = match (uniform.is_matrix, uniform.array_size) {
@@ -947,7 +980,7 @@ fn declare_uniform(out: &mut String, uniform: &Uniform) {
         (false, 0) => String::new(),
         (false, count) => format!("[{count}]"),
     };
-    line(out, format_args!("uniform \t{ty} {name}{size};"));
+    line(out, format_args!("{qualifier}{ty} {name}{size};"));
 }
 
 fn uniform_name(uniform: &Uniform) -> String {
