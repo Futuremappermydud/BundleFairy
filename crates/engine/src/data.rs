@@ -63,7 +63,13 @@ pub fn check(
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
             let format = integer(&value, "m_TextureFormat")?;
             if is_crunch_fallback(class, target, format) {
-                check_crunch(&value, texture_bytes(&value, streamed)?, format, limits)?;
+                check_crunch(
+                    &value,
+                    class,
+                    texture_bytes(&value, streamed)?,
+                    format,
+                    limits,
+                )?;
             } else if !PORTABLE.contains(&format) && !compressed.contains(&format) {
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
@@ -203,7 +209,7 @@ pub fn convert(
             let (fidelity, note) = if is_crunch_fallback(class, target, format) {
                 // Unity Crunch stores all mips together. The decoder exposes only
                 // the top mip, so leave the entire stream and metadata intact.
-                check_crunch(&value, data, format, limits)?;
+                check_crunch(&value, class, data, format, limits)?;
                 (
                     Fidelity::Fallback,
                     Some(format!(
@@ -362,16 +368,32 @@ fn convert_array(
 }
 
 fn is_crunch_fallback(class: i32, target: Platform, format: i64) -> bool {
-    class == TEXTURE_2D
+    matches!(class, TEXTURE_2D | CUBEMAP)
         && target == Platform::Android
         && matches!(format, DXT1_CRUNCHED | DXT5_CRUNCHED)
 }
 
 /// Validate the big-endian CRN header and mip extents against the Unity
 /// metadata. The compressed contents are left to the runtime decoder.
-fn check_crunch(value: &Value, data: &[u8], format: i64, limits: &Limits) -> Result<()> {
+fn check_crunch(
+    value: &Value,
+    class: i32,
+    data: &[u8],
+    format: i64,
+    limits: &Limits,
+) -> Result<()> {
     const MIP_TABLE: usize = 70;
     let invalid = || Error::Malformed("inconsistent Unity Crunch texture".into());
+    // A Unity cubemap stores all six faces in one CRN stream and reserves
+    // m_CompleteImageSize bytes per face. Never interpret the padding as mips.
+    let faces = if class == CUBEMAP { 6u8 } else { 1 };
+    let payload = size(value, "m_CompleteImageSize")? as usize;
+    if size(value, "m_ImageCount")? != u32::from(faces)
+        || payload.checked_mul(usize::from(faces)) != Some(data.len())
+    {
+        return Err(invalid());
+    }
+    let data = data.get(..payload).ok_or_else(invalid)?;
     let word = |i| {
         data.get(i..)
             .and_then(|bytes: &[u8]| bytes.first_chunk::<2>())
@@ -392,13 +414,12 @@ fn check_crunch(value: &Value, data: &[u8], format: i64, limits: &Limits) -> Res
     let header = usize::from(word(2)?);
     let codec = if format == DXT1_CRUNCHED { 0 } else { 2 };
     if !data.starts_with(b"Hx")
-        || size(value, "m_ImageCount")? != 1
-        || size(value, "m_CompleteImageSize")? as usize != data.len()
+        || (class == CUBEMAP && width != height)
         || dword(6)? as usize != data.len()
         || u32::from(word(12)?) != width
         || u32::from(word(14)?) != height
         || mips > width.max(height).ilog2() + 1
-        || data.get(16..19) != Some(&[mips as u8, 1, codec])
+        || data.get(16..19) != Some(&[mips as u8, faces, codec])
         || header != MIP_TABLE + 4 * mips as usize
     {
         return Err(invalid());
@@ -413,7 +434,7 @@ fn check_crunch(value: &Value, data: &[u8], format: i64, limits: &Limits) -> Res
         next = offset;
         decoded += u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4;
     }
-    limits.check_unpacked(decoded)
+    limits.check_unpacked(decoded * u64::from(faces))
 }
 
 /// The largest image of a texture as RGBA, and its width and height.
@@ -734,10 +755,10 @@ mod tests {
     }
 
     #[test]
-    fn crunch_requires_a_matching_2d_header_and_complete_mip_chain() {
+    fn crunch_requires_a_matching_header_and_complete_mip_chain() {
         for (format, codec) in [(DXT1_CRUNCHED, 0), (DXT5_CRUNCHED, 2)] {
             assert!(is_crunch_fallback(TEXTURE_2D, Platform::Android, format));
-            assert!(!is_crunch_fallback(CUBEMAP, Platform::Android, format));
+            assert!(is_crunch_fallback(CUBEMAP, Platform::Android, format));
             assert!(!is_crunch_fallback(TEXTURE_2D, Platform::Windows, format));
             let mut value = texture(format, 4, 4);
             *value.field_mut("m_MipCount").unwrap() = Value::I32(2);
@@ -750,7 +771,8 @@ mod tests {
             data.resize(70, 0);
             data.extend([0, 0, 0, 78, 0, 0, 0, 82]);
             data.resize(86, 0);
-            let validate = |data: &[u8]| check_crunch(&value, data, format, &Limits::default());
+            let validate =
+                |data: &[u8]| check_crunch(&value, TEXTURE_2D, data, format, &Limits::default());
             validate(&data).unwrap();
             assert!(validate(&[]).is_err());
             for index in [0, 3, 9, 13, 15, 16, 17, 18, 73, 77] {
@@ -763,9 +785,27 @@ mod tests {
                 ..Limits::default()
             };
             assert!(matches!(
-                check_crunch(&value, &data, format, &small),
+                check_crunch(&value, TEXTURE_2D, &data, format, &small),
                 Err(Error::LimitExceeded(_))
             ));
+            *value.field_mut("m_ImageCount").unwrap() = Value::I32(6);
+            data.resize(86 * 6, 0xcd);
+            let cube =
+                |data: &[u8]| check_crunch(&value, CUBEMAP, data, format, &Limits::default());
+            assert!(cube(&data).is_err());
+            data[17] = 6;
+            cube(&data).unwrap();
+            assert!(cube(&data[1..]).is_err());
+            let small = Limits {
+                max_unpacked_bytes: 479,
+                ..Limits::default()
+            };
+            assert!(matches!(
+                check_crunch(&value, CUBEMAP, &data, format, &small),
+                Err(Error::LimitExceeded(_))
+            ));
+            data[77] = 87; // a second mip pointing into padding
+            assert!(cube(&data).is_err());
         }
     }
 
