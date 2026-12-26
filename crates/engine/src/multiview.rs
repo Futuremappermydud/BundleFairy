@@ -27,6 +27,7 @@ pub(crate) mod instancing;
 mod layers;
 pub(crate) mod point_mesh;
 mod samplers;
+mod shadows;
 
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
@@ -455,37 +456,52 @@ impl Output<'_> {
         let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
         let keyword = player.map(|(_, index)| *index);
         for vertex in &vertices {
-            let mut source = vertex;
-            if vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
-                source = without_shadows(vertex, &vertices)?;
-                self.notes
-                    .insert("shadows from the main light are left out");
-            }
-            let fragment = matching(source, &fragments)?;
-            let (source, fragment) = if !from_instanced
-                && !tessellated
-                && let Some(pair) = authored_mono_pair(source, fragment, &vertices, &fragments)
-            {
-                self.notes.insert(
-                    "rebuilt authored Unity stereo variants from their matching single-eye pair",
-                );
-                pair
-            } else {
-                (source, fragment)
-            };
-            let screens = stereo.screens(
-                fragment.group,
-                &fragment.keywords,
-                &fragment.program.bindings,
-            );
-            let patch = if tessellated {
-                Some((matching(source, &hulls)?, matching(source, &domains)?))
+            let screen = vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS);
+            // Only commit a receiver when both its mono and stereo programs
+            // translate. Preserve the existing fallback for every other case.
+            let mobile = if screen && self.white.is_some() && !from_instanced && !tessellated {
+                shadows::pair(self, vertex, &fragments, &stereo)
             } else {
                 None
             };
-            for multiview in [false, true] {
-                let (mut program, notes) =
-                    self.translate(source, fragment, patch, from_instanced, multiview, &screens)?;
+            let variants = if let Some(pair) = mobile {
+                pair
+            } else {
+                let source = if screen {
+                    self.notes
+                        .insert("shadows from the main light are left out");
+                    without_shadows(vertex, &vertices)?
+                } else {
+                    vertex
+                };
+                let fragment = matching(source, &fragments)?;
+                let (source, fragment) = if !from_instanced
+                    && !tessellated
+                    && let Some(pair) = authored_mono_pair(source, fragment, &vertices, &fragments)
+                {
+                    self.notes.insert(
+                        "rebuilt authored Unity stereo variants from their matching single-eye pair",
+                    );
+                    pair
+                } else {
+                    (source, fragment)
+                };
+                let screens = stereo.screens(
+                    fragment.group,
+                    &fragment.keywords,
+                    &fragment.program.bindings,
+                );
+                let patch = if tessellated {
+                    Some((matching(source, &hulls)?, matching(source, &domains)?))
+                } else {
+                    None
+                };
+                let mut translate = |multiview| {
+                    self.translate(source, fragment, patch, from_instanced, multiview, &screens)
+                };
+                [translate(false)?, translate(true)?]
+            };
+            for (multiview, (mut program, notes)) in [false, true].into_iter().zip(variants) {
                 program.keywords.clone_from(&vertex.program.keywords);
                 set_multiview(&mut program, multiview);
                 self.notes.extend(notes);
@@ -655,7 +671,12 @@ impl Output<'_> {
             }
             None => ir::lower(&stage_input(&vertex.program)?)?,
         };
-        let fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
+        let mut fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
+        if vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
+            shadows::lower(&mut fragment_module)
+                .ok_or_else(|| Error::Unsupported("unsupported projected shadow lookup".into()))?;
+            notes.insert(shadows::NOTE);
+        }
         let blit = multiview
             && self.blit.is_some_and(|mode| mode.accepts(&fragment_module))
             && fullscreen::source(&vertex.program, &fragment.program);

@@ -14,4 +14,4 @@ pub use report::{Fidelity, Report, ReportEntry};
 ///
 /// Hosts compare this with the revision stored beside a generated asset to
 /// decide whether to regenerate it. It is part of every cache key.
-pub const TRANSLATOR_REVISION: u32 = 37;
+pub const TRANSLATOR_REVISION: u32 = 38;
