@@ -520,6 +520,12 @@ fn convert_texture(
     let output = match platform {
         // Preserve both decoded channels of normal/data maps exactly.
         Platform::Android if matches!(format, BC4 | BC5) => to_rgba8(data, source, layout, limits)?,
+        // Small lookup tables and bitmap fonts can use a single dark texel as
+        // a mask. A second lossy encode can flip its threshold at a lower mip.
+        // One KiB of DXT blocks expands to at most eight KiB of RGBA.
+        Platform::Android if matches!(format, DXT1 | DXT5) && data.len() <= 1024 => {
+            to_rgba8(data, source, layout, limits)?
+        }
         Platform::Android => to_etc2(data, source, layout, limits)?,
         Platform::Windows if is_whole => to_bc(data, source, layout, limits)?,
         Platform::Windows => to_rgba8(data, source, layout, limits)?,
@@ -531,6 +537,7 @@ fn convert_texture(
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
         (Target::Rgba8, BC4 | BC5) => (RGBA32, "decoded BC4/BC5 data channels to RGBA32"),
+        (Target::Rgba8, DXT1 | DXT5) => (RGBA32, "preserved small DXT texture mips as RGBA32"),
         (Target::Rgba8, _) => (RGBA32, "from ETC to RGBA32, because of its size"),
     };
     let texture = one_image(output.data, new, note)?;
@@ -562,6 +569,26 @@ mod tests {
     fn converted(format: i64, size: [i32; 2], data: &[u8], platform: Platform) -> Option<Texture> {
         let value = texture(format, size[0], size[1]);
         convert_texture(&value, data, platform, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn keeps_dark_lookup_texels_in_smaller_mips() {
+        let mut value = texture(DXT1, 8, 8);
+        set_integer(value.field_mut("m_MipCount").unwrap(), 2).unwrap();
+        let mut bytes = [0xff; 40];
+        // Four white blocks at mip zero. The last block selects RGB565(1,2,1)
+        // at two positions in the lower mip and white everywhere else.
+        bytes[32..].copy_from_slice(&[255, 255, 65, 8, 0, 4, 4, 0]);
+        let out = convert_texture(&value, &bytes, Platform::Android, &Limits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!((out.format, out.image_size), (RGBA32, 320));
+        for (i, pixel) in out.data[256..].chunks_exact(4).enumerate() {
+            let level = if i == 5 || i == 9 { 8 } else { 255 };
+            assert_eq!(pixel, [level, level, level, 255]);
+        }
+        let large = converted(DXT1, [64, 64], &[0; 2048], Platform::Android).unwrap();
+        assert_eq!(large.format, ETC2_RGB);
     }
 
     #[test]
