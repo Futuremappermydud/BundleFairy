@@ -488,7 +488,7 @@ impl Rewrite {
             }
         }
         if !matched_fast && let Some(lane) = self.instance_output {
-            lane.check_unwritten(operation)?;
+            lane.check_made_up(operation)?;
         }
         for operand in &mut operation.operands {
             self.eye_operand(operand)?;

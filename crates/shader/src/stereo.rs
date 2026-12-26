@@ -451,7 +451,7 @@ impl Pass<'_> {
                 // As Unity does, pass on the whole id. Each stage halves it.
                 if !self.passes_instance(operation) {
                     if let Some(lane) = self.instance_output {
-                        lane.check_unwritten(operation)?;
+                        lane.check_made_up(operation)?;
                     }
                     for operand in &mut operation.operands {
                         self.operand(operand, temp, &mut needs)?;
@@ -895,11 +895,19 @@ impl Lane {
             && output.overlaps(dest, RegisterFile::Output)
     }
 
-    /// Fails if an operation writes this output.
-    fn check_unwritten(self, operation: &Operation) -> Result<()> {
+    /// Fails if an operation that is no copy writes something else than zero to
+    /// this output. Zero is the first instance, with or without the eye.
+    fn check_made_up(self, operation: &Operation) -> Result<()> {
+        let zero = match (operation.opcode, operation.operands.get(1)) {
+            (Opcode::Mov, Some(source)) => matches!(
+                source.kind,
+                OperandKind::Immediate(0) | OperandKind::Immediate4([0, 0, 0, 0])
+            ),
+            _ => false,
+        };
         let targets = operation.opcode.destinations();
         let mut targets = operation.operands.iter().take(targets);
-        if targets.any(|target| self.overlaps(target, RegisterFile::Output)) {
+        if !zero && targets.any(|target| self.overlaps(target, RegisterFile::Output)) {
             return Err(unsupported("passing on another value as the instance id"));
         }
         Ok(())

@@ -550,9 +550,9 @@ fn a_round_trip_keeps_the_instance() {
     }
 }
 
-#[test]
-fn refuses_an_instance_id_that_a_stage_makes_up() {
-    let mut program = passes_instance();
+/// [`passes_instance`], but with `source` as the instance id of the next stage.
+fn makes_up_instance(target: Operand, source: Operand) -> Vec<u8> {
+    let program = passes_instance();
     let chunks = dxbc::chunks(&program).unwrap();
     let mut changed = decode_program(&chunks).unwrap();
     for item in &mut changed.instructions {
@@ -560,7 +560,7 @@ fn refuses_an_instance_id_that_a_stage_makes_up() {
             && operation.opcode == Opcode::Mov
             && operation.operands[1] == read(RegisterFile::Input, 1, Component::X)
         {
-            operation.operands[1] = read(RegisterFile::Temp, 0, Component::X);
+            operation.operands = vec![target.clone(), source.clone()];
         }
     }
     let code = changed.encode().unwrap();
@@ -575,16 +575,54 @@ fn refuses_an_instance_id_that_a_stage_makes_up() {
             },
         })
         .collect();
-    program = dxbc::build(&chunks).unwrap();
+    dxbc::build(&chunks).unwrap()
+}
+
+fn in_both_directions(program: &[u8]) -> [Result<Vec<u8>>; 2] {
     let input = StereoInput {
         eye_register: 2,
         ..Default::default()
     };
-    let back = single_pass(&program, &SinglePassInput::default()).map(|_| ());
-    for result in [instance(&program, &input).map(|_| ()), back] {
-        match result {
-            Err(Error::Unsupported(why)) => assert!(why.contains("instance id"), "{why}"),
-            other => panic!("{other:?}"),
+    [
+        instance(program, &input).map(|output| output.container),
+        single_pass(program, &SinglePassInput::default()).map(|output| output.container),
+    ]
+}
+
+#[test]
+fn refuses_an_instance_id_that_a_stage_makes_up() {
+    let lane = || write(RegisterFile::Output, 1, Component::X);
+    let sources = [read(RegisterFile::Temp, 0, Component::X), scalar(2)];
+    for source in sources {
+        for result in in_both_directions(&makes_up_instance(lane(), source)) {
+            match result {
+                Err(Error::Unsupported(why)) => assert!(why.contains("instance id"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shader_may_leave_the_instance_id_at_zero() {
+    // `UNITY_INITIALIZE_OUTPUT` does that if the author does not pass it on.
+    let both = register(
+        RegisterFile::Output,
+        vec![Index::Immediate(1)],
+        Components::Mask(ComponentMask::from_bits(0b0011)),
+    );
+    let zeros = Operand {
+        kind: OperandKind::Immediate4([0; 4]),
+        ..swizzle(RegisterFile::Temp, vec![])
+    };
+    let lane = write(RegisterFile::Output, 1, Component::X);
+    for (target, source, line) in [
+        (lane, scalar(0), "mov o1.x, l(0)"),
+        (both, zeros, "mov o1.xy, l(0, 0, 0, 0)"),
+    ] {
+        for result in in_both_directions(&makes_up_instance(target, source)) {
+            let text = text(&result.unwrap());
+            assert!(text.contains(line), "{text}");
         }
     }
 }
