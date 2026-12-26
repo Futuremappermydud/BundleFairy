@@ -11,8 +11,9 @@ use crate::shader_object::{integer, set_integer};
 
 const TEXTURE_2D: i32 = 28;
 const CUBEMAP: i32 = 89;
-/// Texture classes that no asset seen so far has.
-const OTHER_TEXTURES: [i32; 3] = [117, 187, 188];
+const TEXTURE_3D: i32 = 117;
+const TEXTURE_ARRAY: i32 = 187;
+const CUBEMAP_ARRAY: i32 = 188;
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;
 
@@ -25,6 +26,8 @@ const DXT1: i64 = 10;
 const DXT5: i64 = 12;
 const BC6H: i64 = 24;
 const BC7: i64 = 25;
+const BC4: i64 = 26;
+const BC5: i64 = 27;
 const ETC1: i64 = 34;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
@@ -164,10 +167,27 @@ pub fn convert(
 ) -> Result<()> {
     for object in file.objects.clone() {
         let class = file.object_type(&object)?.class_id;
-        if OTHER_TEXTURES.contains(&class) {
-            return Err(Error::Unsupported(format!("texture of class {class}")));
-        }
         let mut value = file.read_object(&object, limits)?;
+        if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY) {
+            // Volume and array textures use GraphicsFormat rather than TextureFormat.
+            // Portable 8-bit channels need only the stream relocation below.
+            let format = integer(&value, "m_Format")?;
+            if !matches!(format, 1..=8) {
+                return Err(Error::Unsupported(format!(
+                    "texture class {class}, GraphicsFormat {format}"
+                )));
+            }
+            entries.push(ReportEntry {
+                kind: "texture".into(),
+                name: value
+                    .field("m_Name")?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                fidelity: Fidelity::Exact,
+                note: Some("preserved uncompressed array or volume texture".into()),
+            });
+        }
         let mut changed = false;
         if class == ASSET_BUNDLE
             && let Some(name) = name
@@ -299,6 +319,8 @@ fn compressed(format: i64) -> Option<Source> {
         DXT5 => Source::Bc3,
         BC6H => Source::Bc6h,
         BC7 => Source::Bc7,
+        BC4 => Source::Bc4,
+        BC5 => Source::Bc5,
         ETC1 => Source::Etc1,
         ETC2_RGB => Source::Etc2Rgb,
         ETC2_RGBA1 => Source::Etc2Rgba1,
@@ -362,6 +384,8 @@ fn convert_texture(
     // Direct3D only takes block formats in whole blocks at the largest level.
     let is_whole = layout.width.is_multiple_of(4) && layout.height.is_multiple_of(4);
     let output = match platform {
+        // Preserve both decoded channels of normal/data maps exactly.
+        Platform::Android if matches!(format, BC4 | BC5) => to_rgba8(data, source, layout, limits)?,
         Platform::Android => to_etc2(data, source, layout, limits)?,
         Platform::Windows if is_whole => to_bc(data, source, layout, limits)?,
         Platform::Windows => to_rgba8(data, source, layout, limits)?,
@@ -372,6 +396,7 @@ fn convert_texture(
         (Target::Etc2Rgba, _) => (ETC2_RGBA8, "from DXT or BC7 to ETC2 with alpha"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
+        (Target::Rgba8, BC4 | BC5) => (RGBA32, "decoded BC4/BC5 data channels to RGBA32"),
         (Target::Rgba8, _) => (RGBA32, "from ETC to RGBA32, because of its size"),
     };
     let texture = one_image(output.data, new, note)?;

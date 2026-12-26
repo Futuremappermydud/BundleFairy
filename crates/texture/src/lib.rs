@@ -14,6 +14,8 @@ pub enum Source {
     Bc1,
     /// DXT5.
     Bc3,
+    Bc4,
+    Bc5,
     /// Colours above one are cut off, as they are read into bytes.
     Bc6h,
     Bc7,
@@ -54,8 +56,8 @@ const TEXEL: usize = 4;
 impl Source {
     fn block_bytes(self) -> usize {
         match self {
-            Self::Bc1 | Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba1 => 8,
-            Self::Bc3 | Self::Bc6h | Self::Bc7 | Self::Etc2Rgba8 => 16,
+            Self::Bc1 | Self::Bc4 | Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba1 => 8,
+            Self::Bc3 | Self::Bc5 | Self::Bc6h | Self::Bc7 | Self::Etc2Rgba8 => 16,
         }
     }
 
@@ -65,6 +67,8 @@ impl Source {
         let result = match self {
             Self::Bc1 => texture2ddecoder::decode_bc1a(data, width, height, &mut pixels),
             Self::Bc3 => texture2ddecoder::decode_bc3(data, width, height, &mut pixels),
+            Self::Bc4 => texture2ddecoder::decode_bc4(data, width, height, &mut pixels),
+            Self::Bc5 => texture2ddecoder::decode_bc5(data, width, height, &mut pixels),
             Self::Bc6h => texture2ddecoder::decode_bc6(data, width, height, &mut pixels, false),
             Self::Bc7 => texture2ddecoder::decode_bc7(data, width, height, &mut pixels),
             Self::Etc1 => texture2ddecoder::decode_etc1(data, width, height, &mut pixels),
@@ -79,7 +83,12 @@ impl Source {
         result.map_err(|error| Error::Malformed(format!("texture: {error}")))?;
         let pixels = pixels.into_iter().map(|pixel| {
             let [b, g, r, a] = pixel.to_le_bytes();
-            [r, g, b, a]
+            // Missing channels sample as zero, except alpha which is one.
+            match self {
+                Self::Bc4 => [r, 0, 0, 255],
+                Self::Bc5 => [r, g, 0, 255],
+                _ => [r, g, b, a],
+            }
         });
         Ok(pixels.collect())
     }
@@ -209,6 +218,17 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bc_channels_match_d3d_sampling() {
+        let mut block = [0; 16];
+        block[0] = 73;
+        block[8] = 211;
+        for (format, green) in [(Source::Bc4, 0), (Source::Bc5, 211)] {
+            let pixels = to_rgba(&block, format, 4, 4, &Limits::default()).unwrap();
+            assert_eq!(pixels, vec![[73, green, 0, 255]; 16]);
+        }
+    }
 
     /// BC1 blocks with a colour ramp that differs from block to block.
     fn bc1(blocks: usize) -> Vec<u8> {

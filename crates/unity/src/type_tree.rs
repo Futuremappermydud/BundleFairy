@@ -307,9 +307,8 @@ impl Names<'_> {
         let start = start as usize;
         // Unity 2019.4 also encodes "vector" with the suffix of "staticvector".
         // Only allow that documented alias, never arbitrary suffixes of local input.
-        let at_start = start == 0
-            || table.as_bytes().get(start - 1) == Some(&0)
-            || offset == (COMMON | 0x341);
+        let at_start =
+            start == 0 || table.as_bytes().get(start - 1) == Some(&0) || offset == (COMMON | 0x341);
         let name: Arc<str> = table
             .get(start..)
             .filter(|_| at_start)
