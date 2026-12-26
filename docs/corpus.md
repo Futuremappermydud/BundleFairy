@@ -233,6 +233,11 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   Unity's version for the same mode in every pixel, but Unity's two versions differ from each other.
   Its SPI version of `fogSphere` reads the left eye's depth for both eyes. Why the Poiyomi ones differ,
   in at most 19 pixels, is not known.
+- **On an AMD driver** under Windows, instead of Game Porting Toolkit's Direct3D, fewer differ. From
+  SP to SPI 5,452 variants match and 63 are empty, so none differ. From Unity's SPI to SP 2,906
+  match, 62 are empty, 2 are at the edge and 2 are `fogSphere`. One of those has 533 other pixels,
+  where the list allows 532, so the test reports it. The nine Quest variants with tessellation or of
+  `Snail/Marker` match there too. The other conversions were not drawn there.
 - **Left out:** 36 of Unity's own SPI variants (in 7919, 7928, 7976, 8122 and five map bundles) never
   say which eye they draw, or always say the left one, so they draw both into the left one's image. Eight
   are the grass of map 50158, whose geometry shader takes in points. For Quest, 1,578 variants
