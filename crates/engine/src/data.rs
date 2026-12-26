@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
 use bundle_fairy_texture::{
-    Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, unpack_bgr565_volume,
+    Layout, Source, Target, bc6h_to_rgba_half, rgba_half_size, to_bc, to_etc2, to_rgba, to_rgba8,
+    unpack_bgr565_volume,
 };
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
@@ -28,6 +29,7 @@ const RGBA32: i64 = 4;
 const ARGB32: i64 = 5;
 const DXT1: i64 = 10;
 const DXT5: i64 = 12;
+const RGBA_HALF: i64 = 17;
 const BC6H: i64 = 24;
 const BC7: i64 = 25;
 const BC4: i64 = 26;
@@ -66,6 +68,14 @@ pub fn check(
             let format = integer(&value, "m_TextureFormat")?;
             if is_crunch_fallback(class, target, format) {
                 check_crunch(
+                    &value,
+                    class,
+                    texture_bytes(&value, streamed)?,
+                    format,
+                    limits,
+                )?;
+            } else if format == RGBA_HALF {
+                check_hdr(
                     &value,
                     class,
                     texture_bytes(&value, streamed)?,
@@ -221,11 +231,11 @@ pub fn convert(
                     )),
                 )
             } else {
-                converted = convert_texture(&value, data, target, limits)?;
-                let fidelity = match &converted {
-                    Some(texture) if texture.loses_range => Fidelity::Fallback,
-                    Some(_) => Fidelity::Translated,
-                    None => Fidelity::Exact,
+                converted = convert_texture(&value, class, data, target, limits)?;
+                let fidelity = if converted.is_some() {
+                    Fidelity::Translated
+                } else {
+                    Fidelity::Exact
                 };
                 (fidelity, converted.as_ref().map(|item| item.note.into()))
             };
@@ -533,13 +543,41 @@ struct Texture {
     /// Size of one image, such as a face of a cube map.
     image_size: i64,
     note: &'static str,
-    /// Values above one are cut off.
-    loses_range: bool,
+}
+
+fn check_hdr(
+    value: &Value,
+    class: i32,
+    data: &[u8],
+    format: i64,
+    limits: &Limits,
+) -> Result<Layout> {
+    let layout = texture_layout(value)?;
+    let faces = if class == CUBEMAP { 6 } else { 1 };
+    if layout.images != faces
+        || (class == CUBEMAP && layout.width != layout.height)
+        || (size(value, "m_CompleteImageSize")? as usize).checked_mul(faces as usize)
+            != Some(data.len())
+        || (format == RGBA_HALF && rgba_half_size(layout, limits)? != data.len())
+    {
+        return Err(Error::Malformed("inconsistent HDR texture data".into()));
+    }
+    Ok(layout)
+}
+
+fn texture_layout(value: &Value) -> Result<Layout> {
+    Ok(Layout {
+        width: size(value, "m_Width")?,
+        height: size(value, "m_Height")?,
+        mips: size(value, "m_MipCount")?,
+        images: size(value, "m_ImageCount")?,
+    })
 }
 
 /// Returns `None` for a format that `platform` has too.
 fn convert_texture(
     value: &Value,
+    class: i32,
     data: &[u8],
     platform: Platform,
     limits: &Limits,
@@ -549,7 +587,10 @@ fn convert_texture(
         Platform::Windows => [DXT1, DXT5, BC6H, BC7, ARGB32].contains(&format),
         Platform::Android => [ETC1, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format),
     };
-    if PORTABLE.contains(&format) || is_native || data.is_empty() {
+    if PORTABLE.contains(&format)
+        || is_native
+        || (data.is_empty() && !matches!(format, BC6H | RGBA_HALF))
+    {
         return Ok(None);
     }
     let images = size(value, "m_ImageCount")?;
@@ -561,9 +602,20 @@ fn convert_texture(
             image_size: image_size
                 .map_err(|_| Error::Unsupported("texture is too large".into()))?,
             note,
-            loses_range: false,
         }))
     };
+    if matches!(format, BC6H | RGBA_HALF) {
+        let layout = check_hdr(value, class, data, format, limits)?;
+        if format == RGBA_HALF {
+            return Ok(None);
+        }
+        let decoded = bc6h_to_rgba_half(data, layout, limits)?;
+        return one_image(
+            decoded,
+            RGBA_HALF,
+            "decoded unsigned BC6H to RGBAHalf with HDR range and all mips",
+        );
+    }
     if format == ARGB32 {
         let mut data = data.to_vec();
         for pixel in data.chunks_exact_mut(4) {
@@ -573,12 +625,7 @@ fn convert_texture(
     }
     let source = compressed(format);
     let source = source.ok_or_else(|| Error::Unsupported(format!("texture format {format}")))?;
-    let layout = Layout {
-        width: size(value, "m_Width")?,
-        height: size(value, "m_Height")?,
-        mips: size(value, "m_MipCount")?,
-        images,
-    };
+    let layout = texture_layout(value)?;
     // Direct3D only takes block formats in whole blocks at the largest level.
     let is_whole = layout.width.is_multiple_of(4) && layout.height.is_multiple_of(4);
     let output = match platform {
@@ -595,7 +642,6 @@ fn convert_texture(
         Platform::Windows => to_rgba8(data, source, layout, limits)?,
     };
     let (new, note) = match (output.target, format) {
-        (Target::Etc2Rgb, BC6H) => (ETC2_RGB, "from BC6H to ETC2; values above 1 are cut off"),
         (Target::Etc2Rgb, _) => (ETC2_RGB, "from DXT or BC7 to ETC2"),
         (Target::Etc2Rgba, _) => (ETC2_RGBA8, "from DXT or BC7 to ETC2 with alpha"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
@@ -604,11 +650,7 @@ fn convert_texture(
         (Target::Rgba8, DXT1 | DXT5) => (RGBA32, "preserved small DXT texture mips as RGBA32"),
         (Target::Rgba8, _) => (RGBA32, "from ETC to RGBA32, because of its size"),
     };
-    let texture = one_image(output.data, new, note)?;
-    Ok(texture.map(|texture| Texture {
-        loses_range: format == BC6H,
-        ..texture
-    }))
+    one_image(output.data, new, note)
 }
 
 #[cfg(test)]
@@ -632,7 +674,7 @@ mod tests {
 
     fn converted(format: i64, size: [i32; 2], data: &[u8], platform: Platform) -> Option<Texture> {
         let value = texture(format, size[0], size[1]);
-        convert_texture(&value, data, platform, &Limits::default()).unwrap()
+        convert_texture(&value, TEXTURE_2D, data, platform, &Limits::default()).unwrap()
     }
 
     #[test]
@@ -643,9 +685,15 @@ mod tests {
         // Four white blocks at mip zero. The last block selects RGB565(1,2,1)
         // at two positions in the lower mip and white everywhere else.
         bytes[32..].copy_from_slice(&[255, 255, 65, 8, 0, 4, 4, 0]);
-        let out = convert_texture(&value, &bytes, Platform::Android, &Limits::default())
-            .unwrap()
-            .unwrap();
+        let out = convert_texture(
+            &value,
+            TEXTURE_2D,
+            &bytes,
+            Platform::Android,
+            &Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!((out.format, out.image_size), (RGBA32, 320));
         for (i, pixel) in out.data[256..].chunks_exact(4).enumerate() {
             let level = if i == 5 || i == 9 { 8 } else { 255 };
@@ -884,8 +932,41 @@ mod tests {
     }
 
     #[test]
-    fn reports_lost_range() {
-        let texture = converted(BC6H, [4, 4], &[0; 16], Platform::Android).unwrap();
-        assert!(texture.loses_range);
+    fn converts_hdr_cubemaps_and_verifies_per_face_size() {
+        let mut value = fields(vec![
+            ("m_TextureFormat", Value::I32(24)),
+            ("m_Width", Value::I32(4)),
+            ("m_Height", Value::I32(4)),
+            ("m_MipCount", Value::I32(3)),
+            ("m_ImageCount", Value::I32(6)),
+            ("m_CompleteImageSize", Value::I32(48)),
+        ]);
+        let input = [0; 48 * 6];
+        let limits = Limits::default();
+        let convert = |v: &Value, class, data: &[u8]| {
+            convert_texture(v, class, data, Platform::Android, &limits)
+        };
+        assert!(convert(&value, TEXTURE_2D, &input).is_err());
+        assert!(convert(&value, CUBEMAP, &input[1..]).is_err());
+        let output = convert(&value, CUBEMAP, &input).unwrap().unwrap();
+        assert_eq!((output.format, output.image_size), (17, (16 + 4 + 1) * 8));
+        assert_eq!(output.data.len(), output.image_size as usize * 6);
+        assert!(output.note.contains("RGBAHalf"));
+        set_integer(value.field_mut("m_TextureFormat").unwrap(), output.format).unwrap();
+        assert!(convert(&value, CUBEMAP, &output.data).is_err());
+        set_integer(
+            value.field_mut("m_CompleteImageSize").unwrap(),
+            output.image_size,
+        )
+        .unwrap();
+        assert!(convert(&value, CUBEMAP, &output.data).unwrap().is_none());
+        assert!(convert(&value, CUBEMAP, &input).is_err());
+    }
+
+    #[test]
+    fn leaves_windows_bc6h_and_android_bc7_on_their_own_paths() {
+        assert!(converted(BC6H, [4, 4], &[0; 16], Platform::Windows).is_none());
+        let out = converted(BC7, [4, 4], &[0; 16], Platform::Android).unwrap();
+        assert!(matches!(out.format, ETC2_RGB | ETC2_RGBA8));
     }
 }

@@ -4,8 +4,10 @@
 
 mod bc;
 mod etc2;
+mod hdr;
 
 use bundle_fairy_core::{Error, Limits, Result};
+pub use hdr::{bc6h_to_rgba_half, rgba_half_size};
 
 /// A block-compressed format to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,7 @@ pub enum Source {
     Bc3,
     Bc4,
     Bc5,
-    /// Colours above one are cut off, as they are read into bytes.
+    /// Byte previews clip highlights. Use [`bc6h_to_rgba_half`] to preserve HDR.
     Bc6h,
     Bc7,
     Etc1,

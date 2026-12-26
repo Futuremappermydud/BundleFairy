@@ -10,5 +10,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bcdec_rs = "0.2.1"
 bundle-fairy-core.workspace = true
 texture2ddecoder = { version = "0.1", default-features = false, features = ["alloc"] }
