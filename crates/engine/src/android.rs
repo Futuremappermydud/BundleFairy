@@ -36,7 +36,7 @@ pub fn convert_bundle(
         // Path IDs are local to one serialized file. The host supplies the
         // actual D3D11 default texture when loading a converted BiRP material.
         let mut defaults = (pipeline == Pipeline::BuiltIn).then(BumpDefaults::default);
-        let ordinary =
+        let (ordinary, point_shaders) =
             multiview::convert_shaders(&mut file, limits, &mut report.entries, defaults.as_mut())?;
         if let Some(defaults) = defaults {
             // Apply both changes to the same material before serializing it.
@@ -65,6 +65,10 @@ pub fn convert_bundle(
             limits,
             &mut report.entries,
         )?;
+        // Keep the rebuilt vertex stream shared with the original mesh.
+        if !point_shaders.is_empty() {
+            multiview::point_mesh::apply(&mut file, &point_shaders, limits, &mut report.entries)?;
+        }
         file.raw_target = BuildTarget::ANDROID;
         rebuilt.push((entry.path.clone(), file.write()?));
     }

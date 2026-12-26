@@ -22,6 +22,7 @@ use crate::shader_object::*;
 
 mod geometry;
 pub(crate) mod instancing;
+pub(crate) mod point_mesh;
 
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
@@ -73,15 +74,16 @@ const CAMERA: CameraNames = CameraNames {
 /// `unity_CameraProjection` pair always follows OpenGL.
 const PROJECTIONS: [&str; 2] = ["glstate_matrix_projection", "unity_MatrixVP"];
 
-/// Converts every D3D11 shader in `file`. Returns the local shader paths
-/// with a verified alternative to automatic material instancing on BiRP.
+/// Converts each D3D11 shader. Returns local paths with ordinary draw
+/// alternatives and those requiring direct point draws on BiRP.
 pub fn convert_shaders(
     file: &mut SerializedFile,
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
     mut defaults: Option<&mut crate::bump::BumpDefaults>,
-) -> Result<BTreeSet<i64>> {
+) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
     let mut ordinary = BTreeSet::new();
+    let mut point_shaders = BTreeSet::new();
     for object in file.objects.clone() {
         if file.object_type(&object)?.class_id != SHADER_CLASS {
             continue;
@@ -93,10 +95,13 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (fidelity, note, paired) = convert_shader(&mut shader, limits, defaults.is_some())
+        let (fidelity, note, draws) = convert_shader(&mut shader, limits, defaults.is_some())
             .map_err(|error| in_shader(&name, error))?;
-        if paired {
+        if draws.paired {
             ordinary.insert(object.path_id);
+        }
+        if draws.points {
+            point_shaders.insert(object.path_id);
         }
         if let Some(defaults) = defaults.as_deref_mut() {
             defaults.record_shader(object.path_id, shader.field_mut("m_ParsedForm")?);
@@ -109,7 +114,7 @@ pub fn convert_shaders(
             note: Some(note),
         });
     }
-    Ok(ordinary)
+    Ok((ordinary, point_shaders))
 }
 
 /// Checks that every shader in a finished file is for GLES3 and can be read.
@@ -147,11 +152,16 @@ fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, 
     (fidelity, note)
 }
 
+struct Draws {
+    paired: bool,
+    points: bool,
+}
+
 fn convert_shader(
     shader: &mut Value,
     limits: &Limits,
     birp: bool,
-) -> Result<(Fidelity, String, bool)> {
+) -> Result<(Fidelity, String, Draws)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
     for pass in passes(form)? {
@@ -183,6 +193,7 @@ fn convert_shader(
         programs: Vec::new(),
         known: HashMap::new(),
         notes: BTreeSet::new(),
+        point_only: birp,
         limits,
         size: 0,
     };
@@ -200,8 +211,12 @@ fn convert_shader(
         }
     }
     let Output {
-        programs, notes, ..
+        programs,
+        notes,
+        point_only,
+        ..
     } = output;
+    let points = point_only && !programs.is_empty();
     let (fidelity, note) = shader_report(&programs, notes);
     let segmented = source.programs.segmented;
     let mut blob = source;
@@ -211,7 +226,7 @@ fn convert_shader(
     };
     let paired = birp && instancing::eligible(form, &blob.programs);
     blob.write_only(shader, GLES3)?;
-    Ok((fidelity, note, paired))
+    Ok((fidelity, note, Draws { paired, points }))
 }
 
 /// The legacy parsed form interleaves records from all APIs, each indexing its
@@ -256,6 +271,8 @@ struct Output<'a> {
     /// Programs already stored, by content.
     known: HashMap<Vec<u8>, usize>,
     notes: BTreeSet<&'static str>,
+    /// Only a direct point-input GS on every pass can require a point mesh.
+    point_only: bool,
     limits: &'a Limits,
     size: u64,
 }
@@ -273,6 +290,7 @@ impl Output<'_> {
         if !stage_variants(pass, "progGeometry")?.is_empty() {
             return self.geometry_pass(pass, player, tessellated);
         }
+        self.point_only = false;
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
         let form = player.map_or(&empty, |(form, _)| form);

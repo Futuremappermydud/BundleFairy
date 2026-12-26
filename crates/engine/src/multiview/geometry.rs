@@ -182,6 +182,11 @@ impl Output<'_> {
             };
             let mut vertex_module = ir::lower(&v)?;
             let mut geometry_module = ir::lower_geometry(&g)?;
+            self.point_only &= point_mesh::direct_input(
+                integer(pass, "m_ProgramMask")?,
+                tessellated,
+                geometry_module.input,
+            );
             let mut fragment_module = ir::lower(&f)?;
             // VS output is still in Direct3D space when read by GS. Only the
             // final position handed to the rasterizer gets the GLES transform.
