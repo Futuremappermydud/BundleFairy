@@ -151,6 +151,77 @@ fn projected(previous: &ir::Statement, coordinates: &Expr) -> bool {
         && coordinates == &Expr::read(temp.clone(), Type::new(Scalar::Float, 4)).swizzle(components)
 }
 
+// D3D11 can write a full register for a one-channel attenuation lookup.
+// Track the still-live sampled lanes. A later ordinary write kills the old
+// value only on its own path, so join branches by taking the union.
+fn red_only(body: &mut [ir::Statement], target: &Place) -> bool {
+    use ir::Statement;
+    let mut live = 0b1111u8;
+    let mut branches = Vec::new();
+    let mut used = false;
+    for stmt in body {
+        let mut reads = 0;
+        let mut safe = 0;
+        stmt.walk_mut(&mut |e| match &e.kind {
+            ExprKind::Read(p) if p == target => {
+                reads += 1;
+                if live & !1 == 0 {
+                    safe += 1;
+                }
+            }
+            ExprKind::Swizzle(v, lanes)
+                if live & !1 != 0
+                    && matches!(&v.kind, ExprKind::Read(p) if p == target)
+                    && lanes
+                        .iter()
+                        .all(|&n| n == 0 || (n < 4 && live & (1 << n) == 0)) =>
+            {
+                safe += 1;
+                used |= live & 1 != 0 && lanes.contains(&0);
+            }
+            _ => {}
+        });
+        if reads != safe {
+            return false;
+        }
+        match stmt {
+            Statement::Assign {
+                place, components, ..
+            } => {
+                if place == target {
+                    for &lane in components.iter() {
+                        if lane >= 4 {
+                            return false;
+                        }
+                        live &= !(1 << lane);
+                    }
+                }
+            }
+            Statement::Let(..) => {}
+            Statement::If(_) => branches.push((live, None)),
+            Statement::Else => {
+                let Some((before, first @ None)) = branches.last_mut() else {
+                    return false;
+                };
+                *first = Some(live);
+                live = *before;
+            }
+            Statement::EndIf => {
+                let Some((before, first)) = branches.pop() else {
+                    return false;
+                };
+                live |= first.unwrap_or(before);
+            }
+            Statement::Return | Statement::Discard => live = 0,
+            _ => return false,
+        }
+        if live & !1 == 0 && branches.is_empty() {
+            break;
+        }
+    }
+    used && branches.is_empty()
+}
+
 pub(super) fn lower(module: &mut Module) -> Option<()> {
     let fade = vector(module, FADE)?;
     let light = vector(module, LIGHT)?;
@@ -180,30 +251,60 @@ pub(super) fn lower(module: &mut Module) -> Option<()> {
                 _ => {}
             }
         });
-        if let ir::Statement::Assign { value, .. } = statement
-            && let ExprKind::Swizzle(inner, components) = &value.kind
-            && components == &[0]
-            && let ExprKind::Sample(s) = &inner.kind
+        let ir::Statement::Assign {
+            place,
+            components,
+            value,
+        } = statement
+        else {
+            continue;
+        };
+        let (sample, target) = match &value.kind {
+            ExprKind::Swizzle(inner, lanes)
+                if lanes == &[0] && value.ty == Type::new(Scalar::Float, 1) =>
+            {
+                (&inner.kind, None)
+            }
+            ExprKind::Sample(_)
+                if value.ty == Type::new(Scalar::Float, 4)
+                    && components == &[0, 1, 2, 3]
+                    && matches!(place, Place::Temp { int: false, .. }) =>
+            {
+                (&value.kind, Some(place.clone()))
+            }
+            _ => continue,
+        };
+        if let ExprKind::Sample(s) = sample
             && s.texture == texture
             && matches!(s.mode, SampleMode::Implicit)
             && s.offset.is_none()
-            && value.ty == Type::new(Scalar::Float, 1)
         {
-            read = Some((i, s.coordinates.clone()));
+            read = Some((i, s.coordinates.clone(), target));
         }
     }
     if unsupported || reads != 1 {
         return None;
     }
     let world = source?;
-    let (index, at) = read?;
+    let (index, at, target) = read?;
     if !projected(module.body.get(index.checked_sub(1)?)?, &at) {
         return None;
     }
 
-    let ir::Statement::Assign { value, .. } = module.body.get_mut(index)? else {
+    if let Some(target) = &target
+        && !red_only(module.body.get_mut(index + 1..)?, target)
+    {
+        return None;
+    }
+    let ir::Statement::Assign {
+        value, components, ..
+    } = module.body.get_mut(index)?
+    else {
         return None;
     };
+    if target.is_some() {
+        components.truncate(1);
+    }
     *value = attenuation(world, light, module.uniforms.len(), texture);
     module.uniforms.push(Uniform {
         name: MATRIX.to_owned(),
@@ -291,6 +392,118 @@ mod tests {
             ],
         }
     }
+
+    fn vector_fixture() -> Module {
+        let mut m = fixture();
+        let Statement::Assign {
+            place,
+            components,
+            value,
+        } = &mut m.body[2]
+        else {
+            unreachable!()
+        };
+        let ExprKind::Swizzle(sample, _) = value.kind.clone() else {
+            unreachable!()
+        };
+        *value = *sample;
+        *components = vec![0, 1, 2, 3];
+        let r = Expr::read(place.clone(), Type::new(Scalar::Float, 4));
+        m.body.push(Statement::Let(1, r.swizzle(&[0])));
+        m
+    }
+
+    #[test]
+    fn narrow_vector_shadow_when_only_red_survives() {
+        let mut m = vector_fixture();
+        let place = Place::Temp {
+            register: 1,
+            int: false,
+        };
+        m.body.push(Statement::Assign {
+            place: place.clone(),
+            components: vec![1, 2],
+            value: Expr::float(0.).swizzle(&[0, 0]),
+        });
+        m.body.push(Statement::Let(
+            2,
+            Expr::read(place, Type::new(Scalar::Float, 4)).swizzle(&[0, 1, 2]),
+        ));
+        let original = m.clone();
+        assert_eq!(lower(&mut m), Some(()));
+        assert_eq!(m.body[3..], original.body[3..]);
+        assert!(
+            matches!(&m.body[2], Statement::Assign { components, value, .. }
+            if components == &[0] && value.ty.width == 1)
+        );
+        assert!(m.textures[0].shadow);
+    }
+
+    #[test]
+    fn ambiguous_vector_shadow_uses_do_not_change_the_module() {
+        let place = Place::Temp {
+            register: 1,
+            int: false,
+        };
+        let read = || Expr::read(place.clone(), Type::new(Scalar::Float, 4));
+        for i in 0..7 {
+            let mut m = vector_fixture();
+            match i {
+                0 => m.body.push(Statement::Let(2, read().swizzle(&[1]))),
+                1 => m.body.push(Statement::Let(2, read())),
+                2 => m.body.push(Statement::If(Expr::int(1))),
+                3 => m.body.push(Statement::Assign {
+                    place: place.clone(),
+                    components: vec![2],
+                    value: read().swizzle(&[2]),
+                }),
+                4 => {
+                    m.body.pop();
+                }
+                5 => {
+                    if let Statement::Assign { components, .. } = &mut m.body[2] {
+                        components.pop();
+                    }
+                }
+                _ => {
+                    if let Statement::Assign { place, .. } = &mut m.body[2] {
+                        *place = Place::Scratch(0);
+                    }
+                }
+            }
+            let before = m.clone();
+            assert_eq!(lower(&mut m), None, "{i}");
+            assert_eq!(before, m);
+        }
+    }
+
+    #[test]
+    fn both_branches_must_protect_unused_shadow_lanes() {
+        let mut m = vector_fixture();
+        let place = Place::Temp {
+            register: 1,
+            int: false,
+        };
+        let read = || Expr::read(place.clone(), Type::new(Scalar::Float, 4)).swizzle(&[3]);
+        let kill = Statement::Assign {
+            place: place.clone(),
+            components: vec![3],
+            value: Expr::float(4.),
+        };
+        m.body.extend([
+            Statement::If(Expr::int(1)),
+            kill.clone(),
+            Statement::Let(2, read()),
+            Statement::Else,
+            Statement::EndIf,
+        ]);
+        assert_eq!(lower(&mut m.clone()), Some(()));
+        m.body.push(Statement::Let(3, read()));
+        assert_eq!(lower(&mut m.clone()), None);
+        m.body.insert(m.body.len() - 2, kill);
+        assert_eq!(lower(&mut m), Some(()));
+    }
+
     #[test]
     fn shadow_depth_comparison_uses_world_position_and_keeps_fade() {
         let mut module = fixture();
