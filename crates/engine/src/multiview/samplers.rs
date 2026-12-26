@@ -10,7 +10,7 @@ pub(super) const SHARED: &str =
     "fragment sampler budget exceeded; shared identical white defaults on private prefab materials";
 pub(super) const EXCESS: &str =
     "fragment sampler budget exceeded; no proven default sharing can fit 16 units";
-const MAX: usize = 16;
+pub(super) const MAX: usize = 16;
 const GAME_OBJECT: i32 = 1;
 const TRANSFORM: i64 = 4;
 const MATERIAL: i32 = 21;

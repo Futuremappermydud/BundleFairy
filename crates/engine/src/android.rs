@@ -48,7 +48,7 @@ pub fn convert_bundle(
             limits,
             &mut report.entries,
             defaults.as_mut(),
-            closed,
+            closed.then_some(&bundle),
         )?;
         if let Some(defaults) = defaults {
             // Apply both changes to the same material before serializing it.

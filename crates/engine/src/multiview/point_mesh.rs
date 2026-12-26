@@ -53,9 +53,9 @@ fn points(mesh: &mut Value) -> Result<bool> {
     Ok(true)
 }
 
-/// Preserve every original dependency, including the triangle mesh. Insert
-/// the clone beside the filter in each owning range. Ranges can overlap.
-fn add_preloads(bundle: &mut Value, targets: &BTreeMap<i64, i64>) -> Result<()> {
+/// Preserve every original dependency and insert a new dependency beside
+/// its owner in each range. Ranges can overlap.
+pub(super) fn add_preloads(bundle: &mut Value, targets: &BTreeMap<i64, i64>) -> Result<()> {
     let table = array_mut(bundle.field_mut("m_PreloadTable")?)?;
     let mut offsets = vec![0];
     for item in std::mem::take(table) {
@@ -69,7 +69,7 @@ fn add_preloads(bundle: &mut Value, targets: &BTreeMap<i64, i64>) -> Result<()> 
     }
 
     let update = |entry: &mut Value| -> Result<()> {
-        let bad = || Error::Malformed("invalid mesh preload range".into());
+        let bad = || Error::Malformed("invalid asset preload range".into());
         let size = usize::try_from(integer(entry, "preloadSize")?).map_err(|_| bad())?;
         if size == 0 {
             return Ok(());

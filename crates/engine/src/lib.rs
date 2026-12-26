@@ -3,6 +3,7 @@
 //! This crate does no file, network or thread work. Heads own all of that.
 
 mod android;
+mod array_asset;
 mod bump;
 mod convert;
 mod d3d11;

@@ -20,8 +20,10 @@ use bundle_fairy_unity::{
 
 use crate::shader_object::*;
 
+mod arrays;
 mod geometry;
 pub(crate) mod instancing;
+mod layers;
 pub(crate) mod point_mesh;
 mod samplers;
 
@@ -82,12 +84,11 @@ pub fn convert_shaders(
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
     mut defaults: Option<&mut crate::bump::BumpDefaults>,
-    closed: bool,
+    closed: Option<&bundle_fairy_unity::Bundle>,
 ) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
     let mut ordinary = BTreeSet::new();
     let unbound = closed
-        .then(|| samplers::inspect(file, limits))
-        .flatten()
+        .and_then(|_| samplers::inspect(file, limits))
         .unwrap_or_default();
     let mut point_shaders = BTreeSet::new();
     for object in file.objects.clone() {
@@ -103,9 +104,28 @@ pub fn convert_shaders(
             .to_owned();
         let white = samplers::eligible(shader.field("m_ParsedForm")?, unbound.get(&object.path_id))
             .unwrap_or_default();
-        let (fidelity, note, draws) =
-            convert_shader(&mut shader, limits, defaults.is_some(), &white)
-                .map_err(|error| in_shader(&name, error))?;
+        let mut converted = convert_shader(
+            &mut shader,
+            limits,
+            defaults.is_some(),
+            &white,
+            &BTreeMap::new(),
+        )
+        .map_err(|error| in_shader(&name, error))?;
+        // Never change the material or re-encode its textures if ordinary
+        // lowering already fits. Commit the retry only when every pass fits.
+        if let Some(bundle) = closed
+            && converted.2.need.save > 0
+            && let Some((packed, groups, mut candidate)) =
+                arrays::pack(bundle, file, object.path_id, &converted.2.need, limits)
+            && let Ok(retry) = convert_shader(&mut candidate, limits, true, &white, &groups)
+            && retry.2.need.save == 0
+        {
+            *file = packed;
+            shader = candidate;
+            converted = retry;
+        }
+        let (fidelity, note, draws) = converted;
         if draws.paired {
             ordinary.insert(object.path_id);
         }
@@ -168,6 +188,7 @@ fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, 
 struct Draws {
     paired: bool,
     points: bool,
+    need: arrays::Need,
 }
 
 fn convert_shader(
@@ -175,6 +196,7 @@ fn convert_shader(
     limits: &Limits,
     birp: bool,
     white: &BTreeSet<String>,
+    groups: &BTreeMap<String, Vec<String>>,
 ) -> Result<(Fidelity, String, Draws)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
@@ -203,6 +225,8 @@ fn convert_shader(
     };
     let mut output = Output {
         white: birp.then_some(white),
+        groups,
+        need: arrays::Need::default(),
         source: &source,
         grabbed: &grabbed,
         programs: Vec::new(),
@@ -229,6 +253,7 @@ fn convert_shader(
         programs,
         notes,
         point_only,
+        need,
         ..
     } = output;
     let points = point_only && !programs.is_empty();
@@ -241,7 +266,15 @@ fn convert_shader(
     };
     let paired = birp && instancing::eligible(form, &blob.programs);
     blob.write_only(shader, GLES3)?;
-    Ok((fidelity, note, Draws { paired, points }))
+    Ok((
+        fidelity,
+        note,
+        Draws {
+            paired,
+            points,
+            need,
+        },
+    ))
 }
 
 /// The legacy parsed form interleaves records from all APIs, each indexing its
@@ -281,6 +314,8 @@ pub struct Variant {
 
 struct Output<'a> {
     white: Option<&'a BTreeSet<String>>,
+    groups: &'a BTreeMap<String, Vec<String>>,
+    need: arrays::Need,
     source: &'a PlayerBlob,
     grabbed: &'a BTreeSet<String>,
     programs: Vec<ShaderEntry>,
@@ -538,7 +573,7 @@ impl Output<'_> {
     }
 
     fn translate(
-        &self,
+        &mut self,
         vertex: &Variant,
         fragment: &Variant,
         patch: Option<(&Variant, &Variant)>,
@@ -586,6 +621,14 @@ impl Output<'_> {
         if let (None, Some(white)) = (patch, self.white) {
             let [vertex, fragment] = &mut modules;
             samplers::lower(vertex, fragment, white, &mut notes);
+            if notes.contains(samplers::EXCESS) {
+                if layers::lower(vertex, fragment, self.groups) {
+                    notes.remove(samplers::EXCESS);
+                    notes.insert("packed static material textures into RGBA8 array layers to fit the fragment sampler budget");
+                } else {
+                    self.need.record(fragment);
+                }
+            }
         }
         let [vertex_module, fragment_module] = &modules;
         let kind = patch.is_some()

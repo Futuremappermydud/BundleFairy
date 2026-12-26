@@ -12,6 +12,8 @@ use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
 
+pub(crate) mod layers;
+
 const TEXTURE_2D: i32 = 28;
 const CUBEMAP: i32 = 89;
 const TEXTURE_3D: i32 = 117;

@@ -139,6 +139,72 @@ pub fn to_rgba8(data: &[u8], source: Source, layout: Layout, limits: &Limits) ->
     transcode(data, source, layout, [Target::Rgba8; 2], limits)
 }
 
+/// Unpack a single-level Unity Crunch DXT1 or DXT5 image in storage order.
+/// The underlying decoder only exposes level zero. Reject extra levels so a
+/// caller cannot accidentally replace a complete chain with just its top mip.
+pub fn unity_crunch_to_rgba8(data: &[u8], limits: &Limits) -> Result<Vec<u8>> {
+    let invalid = || Error::Malformed("inconsistent single-level Unity Crunch image".into());
+    let header = data.first_chunk::<74>().ok_or_else(invalid)?;
+    let [w, h] = [
+        u16::from_be_bytes([header[12], header[13]]) as usize,
+        u16::from_be_bytes([header[14], header[15]]) as usize,
+    ];
+    let len = u32::from_be_bytes([header[6], header[7], header[8], header[9]]) as usize;
+    let level = u32::from_be_bytes([header[70], header[71], header[72], header[73]]) as usize;
+    if !header.starts_with(b"Hx\x00\x4a")
+        || data.len() != len
+        || w == 0
+        || h == 0
+        || header[16] != 1
+        || header[17] != 1
+        || !matches!(header[18], 0 | 2)
+        || level >= len
+    {
+        return Err(invalid());
+    }
+    limits.check_unpacked(w as u64 * h as u64 * TEXEL as u64)?;
+    // The decoder slices at the declared palette and Huffman table offsets.
+    // Each active range must fit between the header and the first level.
+    let inside =
+        |offset: usize, size: usize| offset >= header.len() && size != 0 && offset + size <= level;
+    let u24 = |a, b, c| u32::from_be_bytes([0, a, b, c]) as usize;
+    let palettes = header.get(33..65).ok_or_else(invalid)?;
+    for (i, &[a, b, c, d, e, f, hi, lo]) in palettes.as_chunks::<8>().0.iter().enumerate() {
+        let count = u16::from_be_bytes([hi, lo]);
+        if i < 2 || header[18] == 2 {
+            if count == 0 || !inside(u24(a, b, c), u24(d, e, f)) {
+                return Err(invalid());
+            }
+        } else if count != 0 {
+            return Err(invalid());
+        }
+    }
+    let tables = u24(header[67], header[68], header[69]);
+    if !inside(
+        tables,
+        u16::from_be_bytes([header[65], header[66]]) as usize,
+    ) {
+        return Err(invalid());
+    }
+
+    // Bad entropy data can still trigger an internal bounds check. Let the
+    // caller decline this conversion without losing the rest of the bundle.
+    let pixels = std::panic::catch_unwind(|| {
+        let mut pixels = vec![0u32; w * h];
+        texture2ddecoder::decode_unity_crunch(data, w, h, &mut pixels)?;
+        Ok::<_, &'static str>(pixels)
+    })
+    .map_err(|_| invalid())?
+    .map_err(|_| invalid())?;
+    Ok(pixels
+        .into_iter()
+        .flat_map(|pixel| {
+            let [b, g, r, a] = pixel.to_le_bytes();
+            [r, g, b, a]
+        })
+        .collect())
+}
+
 /// Unlike an array, the depth of a volume shrinks at every mip.
 pub fn volume_texels(dimensions: [u32; 3], mips: u32) -> Result<u64> {
     let invalid = || Error::Malformed("inconsistent packed volume layout".into());
