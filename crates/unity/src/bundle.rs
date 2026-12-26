@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn dense_lz4_finds_short_repeats_in_otherwise_unrelated_records() {
         let mut bytes = noise(LZ4_BLOCK);
-        for (index, record) in bytes.chunks_exact_mut(16).enumerate() {
+        for (index, record) in bytes.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             record[..8].copy_from_slice(&(index as u64 % 137).to_le_bytes());
         }
         let bundle = sample(8, PADDED, &[&bytes]);

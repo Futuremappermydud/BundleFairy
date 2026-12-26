@@ -223,7 +223,13 @@ impl<'a> Level<'a> {
         for (data, x, y) in self.blocks() {
             let block = self.source.decode(data);
             let count = (self.width - x).min(4);
-            for (dy, row) in block.chunks_exact(4).take(self.height - y).enumerate() {
+            for (dy, row) in block
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(self.height - y)
+                .enumerate()
+            {
                 let start = (y + dy) * self.width + x;
                 if let (Some(dest), Some(src)) =
                     (output.get_mut(start..start + count), row.get(..count))
@@ -477,7 +483,7 @@ mod tests {
         let first = to_rgba(&data, Source::Bc1, 9, 4, &limits).unwrap();
         let raw = to_rgba8(&data, Source::Bc1, layout(9, 4, 1, 1), &limits).unwrap();
         assert_eq!(raw.data, first.as_flattened());
-        for row in first.chunks_exact(9) {
+        for row in first.as_chunks::<9>().0 {
             assert_eq!(row[..4], row[4..8]);
             assert_eq!(row[0], row[8]);
         }
