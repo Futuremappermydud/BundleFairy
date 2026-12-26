@@ -288,8 +288,8 @@ return `Unsupported`.
 falls back to `STEREO_INSTANCING_ON` variants if they do not read stereo or instance
 inputs, and notes that in the report.
 
-These are `Unsupported`: ray tracing shaders, non-triangular or
-side-effecting tessellation, keywords that a tessellation or geometry stage has and the vertex and
+These are `Unsupported`: ray tracing shaders, more than 16 textures in one stage (OpenGL ES 3
+guarantees no more, Direct3D 11 allows 128), non-triangular or side-effecting tessellation, keywords that a tessellation or geometry stage has and the vertex and
 pixel stages lack, the opcode `bfi`, and shaders whose version precedes 201708220. So are geometry
 shaders with several output streams, instances of their own (`dcl_gsinstances`), structured buffers, or
 more output than OpenGL ES 3.2 guarantees (256 vertices and 1,024 components), and, together with one,

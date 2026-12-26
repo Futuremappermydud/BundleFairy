@@ -208,6 +208,10 @@ fn link(outputs: &[Varying], wanted: &[Varying]) -> Result<(Vec<Varying>, Vec<Li
     Ok((outputs, inputs))
 }
 
+/// Textures in one stage. OpenGL ES 3 guarantees no more, and a program with more
+/// may not link.
+const MAX_TEXTURES: usize = 16;
+
 /// What a host has to bind, as in [`Linked`].
 struct Resources {
     textures: Vec<Texture>,
@@ -224,6 +228,11 @@ fn resources(modules: &[&Module], stereo: bool) -> Result<Resources> {
         blocks.push(None);
     }
     for module in modules {
+        if module.textures.len() > MAX_TEXTURES {
+            return Err(Error::Unsupported(format!(
+                "more than {MAX_TEXTURES} textures in one stage"
+            )));
+        }
         for texture in &module.textures {
             match textures.iter_mut().find(|known| known.name == texture.name) {
                 Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,

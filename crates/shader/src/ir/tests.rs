@@ -455,6 +455,31 @@ fn sampling(name: &str, shape: TextureShape, mode: SampleMode) -> Module {
 }
 
 #[test]
+fn a_stage_has_no_more_textures_than_every_device_allows() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let options = Options {
+        es31: false,
+        multiview: false,
+    };
+    for (count, fits) in [(16, true), (17, false)] {
+        let mut pixel = sampling("_Tex0", TextureShape::D2, SampleMode::Implicit);
+        let first = pixel.textures[0].clone();
+        pixel.textures.extend((1..count).map(|number| Texture {
+            name: format!("_Tex{number}"),
+            ..first.clone()
+        }));
+        let result = glsl::write(&vertex, &pixel, options);
+        assert_eq!(result.is_ok(), fits, "{count} textures");
+        if let Err(error) = result {
+            assert!(
+                error.to_string().contains("more than 16 textures"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_point_light_shadows_are_reversed_in_the_shader() {
     let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
     let depth = || SampleMode::Compare(Expr::float(0.25));
