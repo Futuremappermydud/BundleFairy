@@ -340,8 +340,8 @@ fn combinations(
 type Variants<T = ShaderProgram> = BTreeMap<BTreeSet<String>, T>;
 
 /// The variants of each of [`STAGES`].
-pub(super) fn all_stages(pass: &Value, programs: &PlayerBlob) -> Result<[Variants; 4]> {
-    let mut found: [Variants; 4] = Default::default();
+pub(super) fn all_stages(pass: &Value, programs: &PlayerBlob) -> Result<[Variants; 5]> {
+    let mut found: [Variants; 5] = Default::default();
     for (found, stage) in found.iter_mut().zip(STAGES) {
         *found = by_keywords(pass, stage, programs)?;
     }
@@ -350,14 +350,14 @@ pub(super) fn all_stages(pass: &Value, programs: &PlayerBlob) -> Result<[Variant
 
 /// The programs that Direct3D uses for some keywords.
 pub(super) fn programs_for<T: Clone>(
-    variants: &[Variants<T>; 4],
+    variants: &[Variants<T>; 5],
     keywords: &BTreeSet<String>,
-) -> Result<[Option<T>; 4]> {
+) -> Result<[Option<T>; 5]> {
     let found = variants
         .each_ref()
         .map(|stage| closest(stage, keywords).cloned());
     for (stage, name) in STAGES.iter().enumerate() {
-        let is_needed = matches!(stage, 0 | 3) || !variants[stage].is_empty();
+        let is_needed = matches!(stage, 0 | PIXEL) || !variants[stage].is_empty();
         ensure!(
             found[stage].is_some() || !is_needed,
             "no {name} variant on PC for {keywords:?}"
@@ -1195,13 +1195,25 @@ mod tests {
         let none = || stage(&[]);
         let vertices = stage(&["", "A", "A UNITY_SINGLE_PASS_STEREO"]);
         let fragments = stage(&["", "A", "A F", "G"]);
-        let found = programs_for(&[vertices, none(), none(), fragments], &words("A F V"));
-        assert_eq!(found.unwrap(), [Some("A"), None, None, Some("A F")]);
+        let found = programs_for(
+            &[vertices, none(), none(), none(), fragments],
+            &words("A F V"),
+        );
+        assert_eq!(found.unwrap(), [Some("A"), None, None, None, Some("A F")]);
         // Every stage that a pass has is needed.
-        let missing = [stage(&[""]), stage(&["T"]), stage(&["T"]), stage(&[""])];
+        let missing = [
+            stage(&[""]),
+            stage(&["T"]),
+            stage(&["T"]),
+            none(),
+            stage(&[""]),
+        ];
         let error = programs_for(&missing, &words("A")).unwrap_err();
         assert!(error.to_string().contains("progHull"), "{error}");
-        let error = programs_for(&[none(), none(), none(), stage(&[""])], &words("A"));
+        let missing = [stage(&[""]), none(), none(), stage(&["G"]), stage(&[""])];
+        let error = programs_for(&missing, &words("A")).unwrap_err();
+        assert!(error.to_string().contains("progGeometry"), "{error}");
+        let error = programs_for(&[none(), none(), none(), none(), stage(&[""])], &words("A"));
         assert!(error.is_err(), "no vertex stage");
     }
 

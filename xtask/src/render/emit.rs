@@ -29,15 +29,16 @@ const MODES: [Stereo; 3] = [Stereo::Mono, Stereo::Instanced, Stereo::SinglePass]
 
 struct Variant {
     name: String,
-    before: [Option<ShaderProgram>; 4],
+    before: Stages,
     screens: BTreeSet<String>,
     stereo_source: bool,
-    tessellated: bool,
+    /// The first stage of the pass that cannot be written.
+    other_stage: Option<&'static str>,
 }
 
 struct DrawCase<'a> {
     source: &'a Variant,
-    after: [Option<ShaderProgram>; 4],
+    after: Stages,
 }
 
 /// Draws the variants whose name contains `only`.
@@ -136,8 +137,12 @@ fn collect(
         for (index, pass) in passes.into_iter().enumerate() {
             let vertex = by_keywords(pass, "progVertex", &programs)?;
             let pixel = by_keywords(pass, "progFragment", &programs)?;
-            let tessellated = !by_keywords(pass, "progHull", &programs)?.is_empty()
-                || !by_keywords(pass, "progDomain", &programs)?.is_empty();
+            let mut other_stage = None;
+            for stage in ["progHull", "progDomain", "progGeometry"] {
+                if other_stage.is_none() && !by_keywords(pass, stage, &programs)?.is_empty() {
+                    other_stage = Some(stage);
+                }
+            }
             let combinations: BTreeSet<_> = vertex.keys().chain(pixel.keys()).collect();
             for words in combinations {
                 let (Some(vs), Some(ps)) = (matching(&vertex, words), matching(&pixel, words))
@@ -159,10 +164,10 @@ fn collect(
                 let words = words.iter().cloned().collect::<Vec<_>>().join(" ");
                 variants.push(Variant {
                     name: format!("{id} {name} pass {index} [{words}]"),
-                    before: [Some(vs.clone()), None, None, Some(ps.clone())],
+                    before: [Some(vs.clone()), None, None, None, Some(ps.clone())],
                     screens,
                     stereo_source,
-                    tessellated,
+                    other_stage,
                 });
             }
         }
@@ -271,14 +276,13 @@ fn lower(program: &ShaderProgram) -> Result<Module> {
     })?)
 }
 
-fn translate(variant: &Variant, mode: Stereo) -> Result<[Option<ShaderProgram>; 4]> {
+fn translate(variant: &Variant, mode: Stereo) -> Result<Stages> {
     let vertex = variant.before[0].as_ref().context("no vertex stage")?;
-    let pixel = variant.before[3].as_ref().context("no pixel stage")?;
+    let pixel = variant.before[PIXEL].as_ref().context("no pixel stage")?;
     let (mut vs, mut ps) = (lower(vertex)?, lower(pixel)?);
-    ensure!(
-        !variant.tessellated,
-        "tessellation requires hull and domain stages"
-    );
+    if let Some(stage) = variant.other_stage {
+        bail!("{stage} cannot be written");
+    }
     if mode != Stereo::Mono {
         let screen = |name: &str| variant.screens.contains(name);
         ir::multiview(&mut vs, &CAMERAS, screen)?;
@@ -339,6 +343,7 @@ fn translate(variant: &Variant, mode: Stereo) -> Result<[Option<ShaderProgram>; 
     )?;
     Ok([
         Some(metadata(vertex, emitted.vertex)?),
+        None,
         None,
         None,
         Some(metadata(pixel, emitted.pixel)?),

@@ -25,8 +25,9 @@ use bundle_fairy::{Limits, d3d11_variants};
 use bundle_fairy_shader::{
     dxbc::{self, Chunk, Signature, SignatureSemantic},
     sm5::{
-        Component, ComponentMask, Components, Declaration, Dimension, Index, Instruction,
-        MinPrecision, Opcode, Operand, OperandKind, Operation, Program, RegisterFile, SamplerMode,
+        Component, ComponentMask, Components, Declaration, Dimension, Index, InputPrimitive,
+        Instruction, MinPrecision, Opcode, Operand, OperandKind, Operation, Program, RegisterFile,
+        SamplerMode,
     },
 };
 use bundle_fairy_unity::{
@@ -51,12 +52,21 @@ const WORKERS: usize = 4;
 const SEEDS: u64 = 12;
 /// Width and height of test textures.
 const TEXELS: u32 = 8;
-pub(crate) const STAGES: [&str; 4] = ["progVertex", "progHull", "progDomain", "progFragment"];
+pub(crate) const STAGES: [&str; 5] = [
+    "progVertex",
+    "progHull",
+    "progDomain",
+    "progGeometry",
+    "progFragment",
+];
+/// The places of two of [`STAGES`].
+const GEOMETRY: usize = 3;
+const PIXEL: usize = 4;
 const SP: &str = "UNITY_SINGLE_PASS_STEREO";
 const SPI: &str = "STEREO_INSTANCING_ON";
 
 /// The program of each of [`STAGES`], where a pass has one.
-type Stages = [Option<ShaderProgram>; 4];
+type Stages = [Option<ShaderProgram>; 5];
 
 /// One variant of one pass, before and after.
 struct Case {
@@ -109,9 +119,8 @@ impl Twin {
     /// Unity's version of `stages`, a variant of one pass. `None` unless all of
     /// it is there.
     fn find(&self, shader: &str, pass: usize, stages: &Stages) -> Option<Stages> {
-        let [vertex, hull, domain, _, pixel] = self.shaders.get(shader)?.get(pass)?;
         let mut found = Stages::default();
-        for (slot, programs) in [vertex, hull, domain, pixel].into_iter().enumerate() {
+        for (slot, programs) in self.shaders.get(shader)?.get(pass)?.iter().enumerate() {
             if let Some(stage) = &stages[slot] {
                 let words = all_keywords(stage);
                 let mut programs = programs.iter();
@@ -625,7 +634,11 @@ fn collect(
                         case.after[slot] = Some(new.clone());
                     }
                 }
-                ensure!(case.before[3].is_some(), "{}: no pixel program", case.name);
+                ensure!(
+                    case.before[PIXEL].is_some(),
+                    "{}: no pixel program",
+                    case.name
+                );
                 case.unity = twin.and_then(|twin| twin.find(name, index, &case.before));
                 let mut hash = Vec::new();
                 for program in case.before.iter().chain(&case.after) {
@@ -979,7 +992,7 @@ fn nudge_program(container: &[u8]) -> Result<Vec<u8>> {
 const SHIFT: f32 = 2.0 / 128.0 / 256.0;
 
 fn draw_json(
-    stages: &[Option<ShaderProgram>; 4],
+    stages: &Stages,
     view: View,
     case: &Case,
     seed: u64,
@@ -1012,7 +1025,7 @@ fn vertex_attribute(name: &str, index: u32) -> u32 {
 /// Everything a draw needs. `is_screen` tells which textures differ by eye,
 /// from the stage, slot and name.
 fn describe(
-    stages: &[Option<ShaderProgram>; 4],
+    stages: &Stages,
     scene: Scene,
     mono: bool,
     is_screen: &dyn Fn(usize, u32, &str) -> bool,
@@ -1020,6 +1033,7 @@ fn describe(
     let Scene { view, seed, .. } = scene;
     let mut inputs = Vec::new();
     let mut described = Vec::new();
+    let mut points = 3;
     for (index, program) in stages.iter().enumerate() {
         let Some(program) = program else {
             described.push(serde_json::Value::Null);
@@ -1048,6 +1062,9 @@ fn describe(
             }
         }
         let code = code.context("no program")?;
+        if index == GEOMETRY {
+            points = input_points(&code)?;
+        }
         let (mut buffers, mut textures, mut samplers) = (Vec::new(), Vec::new(), Vec::new());
         for instruction in &code.instructions {
             let Instruction::Declaration(declaration) = instruction else {
@@ -1113,7 +1130,23 @@ fn describe(
     }
     // Two instances of everything, so instanced variants are tested properly.
     let instances = if view == View::Both { 4 } else { 2 };
-    Ok(json!({ "instances": instances, "stages": described, "inputs": inputs }))
+    Ok(json!({
+        "instances": instances, "points": points, "stages": described, "inputs": inputs,
+    }))
+}
+
+/// How many vertices of the mesh a geometry shader takes in at a time.
+fn input_points(program: &Program) -> Result<u32> {
+    let mut declarations = program.instructions.iter();
+    let primitive = declarations.find_map(|item| match item {
+        Instruction::Declaration(Declaration::GsInputPrimitive(primitive)) => Some(*primitive),
+        _ => None,
+    });
+    match primitive.context("no input primitive")? {
+        InputPrimitive::Point => Ok(1),
+        InputPrimitive::Triangle => Ok(3),
+        other => bail!("cannot draw for a geometry shader that takes in {other:?}"),
+    }
 }
 
 /// The textures that became arrays.
@@ -1554,6 +1587,21 @@ mod tests {
             error.contains("corpus quest` on the whole corpus"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn draws_the_primitive_that_a_geometry_shader_takes_in() {
+        let takes = |primitive| Program {
+            stage: Stage::Geometry,
+            major: 4,
+            minor: 0,
+            instructions: vec![Instruction::Declaration(Declaration::GsInputPrimitive(
+                primitive,
+            ))],
+        };
+        assert_eq!(input_points(&takes(InputPrimitive::Point)).unwrap(), 1);
+        assert_eq!(input_points(&takes(InputPrimitive::Triangle)).unwrap(), 3);
+        assert!(input_points(&takes(InputPrimitive::Line)).is_err());
     }
 
     #[test]

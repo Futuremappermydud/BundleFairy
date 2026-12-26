@@ -64,7 +64,7 @@ fn gles_programs(shader: &Value) -> Result<Vec<ShaderProgram>> {
     // variants count from the start of the programs for Vulkan.
     let mut entries = BTreeMap::new();
     for pass in render::passes(shader)? {
-        for stage in render::STAGES.into_iter().chain(["progGeometry"]) {
+        for stage in render::STAGES {
             for variant in stage_variants(pass, stage)? {
                 let number = |field| anyhow::Ok(variant.record.field(field)?.as_i64());
                 let kind = number("m_GpuProgramType")?.context("no program type")?;

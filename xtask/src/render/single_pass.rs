@@ -110,31 +110,8 @@ fn collect(
         } else {
             continue;
         };
-        let [
-            vertex_before,
-            hull_before,
-            domain_before,
-            geometry_before,
-            pixel_before,
-        ] = before;
-        let [
-            vertex_after,
-            hull_after,
-            domain_after,
-            geometry_after,
-            pixel_after,
-        ] = after;
-        ensure!(
-            geometry_before.is_empty() && geometry_after.is_empty(),
-            "{file} {shader}: geometry stage"
-        );
-        let mut stages: [StageCases; 4] = Default::default();
-        for (stage, (before, after)) in stages.iter_mut().zip([
-            (vertex_before, vertex_after),
-            (hull_before, hull_after),
-            (domain_before, domain_after),
-            (pixel_before, pixel_after),
-        ]) {
+        let mut stages: [StageCases; 5] = Default::default();
+        for (stage, (before, after)) in stages.iter_mut().zip(before.into_iter().zip(after)) {
             let target: BTreeMap<_, _> = after
                 .into_iter()
                 .filter(|program| program.has_keyword(SP))
@@ -168,11 +145,12 @@ fn collect(
                 }
             }
             ensure!(
-                case.before[0].is_some() && case.before[3].is_some(),
+                case.before[0].is_some() && case.before[PIXEL].is_some(),
                 "{}: missing vertex or pixel program",
                 case.name
             );
-            let last = case.before[2].as_ref().or(case.before[0].as_ref());
+            // The last stage before the rasteriser.
+            let last = case.before[..PIXEL].iter().flatten().next_back();
             if source == SPI && !says_which_eye(&last.context("no vertex program")?.code)? {
                 blind.insert(case.name);
                 continue;
