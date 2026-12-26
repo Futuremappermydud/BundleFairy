@@ -60,10 +60,11 @@ Two targets exist so far:
 
 - `pc-birp-spi` changes only shaders. In a `.whacker` it replaces the Windows bundle and
   copies everything else.
-- `quest-birp-multiview` converts shaders and textures. BC1, BC3 and BC7 become ETC2, with
-  alpha only where a pixel needs it; RGB24 and RGBA32 stay. A `.saber` becomes a `.whacker`
-  with bundles for both platforms, a `.whacker` without a Quest bundle gains one, and any
-  other bundle becomes an Android bundle. Both halves keep the Unity version they came with.
+- `quest-birp-multiview` converts shaders and textures. BC1 to BC3, BC6H, BC7 and crunched DXT
+  become ETC2, with alpha only where a pixel needs it. BC4 and BC5 become EAC. RGB24 and RGBA32
+  stay. A `.saber` becomes a `.whacker` with bundles for both platforms, a `.whacker` without a
+  Quest bundle gains one, and any other bundle becomes an Android bundle. Both halves keep the
+  Unity version they came with.
 
 The bundles inside a Vivify map's archive are not changed, because the map's `Info.dat` lists a CRC
 of each and Vivify refuses any other. Convert them one by one.

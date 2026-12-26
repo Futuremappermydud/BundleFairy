@@ -1453,9 +1453,20 @@ impl Lower<'_> {
         };
         let level = Box::new(self.argument(operation, 0, &[0], Scalar::Int)?);
         let size = Expr::new(Scalar::Int, width, ExprKind::TextureSize { texture, level });
+        // Compilers ask for everything, even if only the width is read.
+        let target = destination(operation, 0)?.register();
+        let is_dead = |lane: u8| match target {
+            Some((RegisterFile::Temp, Some(register))) => {
+                self.storage.is_dead(self.index, register, lane)
+            }
+            _ => false,
+        };
         let picked: Vec<u8> = lanes
             .iter()
-            .map(|lane| flow::lane(resource, *lane))
+            .map(|lane| match is_dead(*lane) {
+                true => 0,
+                false => flow::lane(resource, *lane),
+            })
             .collect();
         // OpenGL ES cannot ask for the number of mip levels.
         if picked.iter().any(|lane| usize::from(*lane) >= width) {

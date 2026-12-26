@@ -107,14 +107,14 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 
 ## What converts
 
-178 of the 202 assets convert to every target.
+181 of the 202 assets convert to every target.
 
 | Kind | SPI | Quest | PC URP | Quest URP |
 | --- | --- | --- | --- | --- |
-| `.saber` | 105 of 107 | 105 | 104 | 104 |
+| `.saber` | 105 of 107 | 105 | 105 | 105 |
 | `.whacker` | 14 of 14 | 14 | 14 | 14 |
-| Notes | 21 of 21 | 19 | 21 | 19 |
-| Platforms | 24 of 25 | 23 | 21 | 21 |
+| Notes | 21 of 21 | 21 | 21 | 21 |
+| Platforms | 24 of 25 | 24 | 21 | 21 |
 | Avatars | 17 of 18 | 16 | 17 | 16 |
 | Vivify, PC | 10 of 12 | 6 | 7 | 4 |
 | Vivify, Quest | 0 of 5 | 5, unchanged | 0 | 0 |
@@ -122,7 +122,7 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 What converts to SPI also converts from there to SP, except two map bundles with geometry shaders
 (1446668609, 2608972127). An asset that is already made for a target comes back unchanged.
 
-The other 24 are refused for at least one target. The manifest lists each refusal with the first
+The other 21 are refused for at least one target. The manifest lists each refusal with the first
 reason found, and `cargo xtask corpus` fails if one changes. The 3D textures and the texture array
 below come after another reason, and were found by looking for them.
 
@@ -133,11 +133,9 @@ below come after another reason, and were found by looking for them.
 | Quest shaders from Unity 2021 or later | the five Quest map bundles | PC |
 | Several graphics APIs, and program format 201609010 | 5016, 5033 | all but SP, which they are |
 | Several graphics APIs | the five Quest map bundles | Quest URP |
-| Crunched DXT5 textures (format 29) | 5443, 6316 | Quest |
-| BC4 textures (format 26) | 5610 | Quest |
 | The `bfi` instruction, and a texture array | both PC bundles of map 51304 | Quest |
 | More than the default 1 GiB once unpacked | 5985 | Quest |
-| More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151, 5577 and three map bundles | URP |
+| More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151 and three map bundles | URP |
 
 **Notes, platforms and avatars become a bare Android bundle.** Their shaders, textures and meshes
 are converted, but their scripts stay those of the PC mods, so no Quest mod is known to load them.
@@ -173,11 +171,11 @@ Every distinct variant is drawn with made-up inputs before and after the convers
 | SP or one eye to SPI | the original | 4,252 | 4,202 | 20 | 30 as Unity's |
 | SP to SPI and back | the original | 3,886 | 3,886 | | |
 | Unity's own SPI to SP | the original | 1,825 | 1,777 | 19 | 29 as Unity's |
-| PC to Quest | the PC original | 1,600 | 1,577 | 21 | 2 listed |
-| Quest to SPI | the Quest version | 1,476 | 1,452 | 21 | 3 listed |
-| Quest to SP | the Quest version | 1,476 | 1,452 | 21 | 3 listed |
-| Quest to PC, one eye | the Quest version | 1,474 | 1,451 | 21 | 2 listed |
-| PC to Quest and back to SPI | the PC original | 1,426 | 1,398 | 28 | |
+| PC to Quest | the PC original | 1,613 | 1,590 | 21 | 2 listed |
+| Quest to SPI | the Quest version | 1,489 | 1,465 | 21 | 3 listed |
+| Quest to SP | the Quest version | 1,489 | 1,465 | 21 | 3 listed |
+| Quest to PC, one eye | the Quest version | 1,487 | 1,464 | 21 | 2 listed |
+| PC to Quest and back to SPI | the PC original | 1,439 | 1,411 | 28 | |
 
 - **Unstable** variants differ, but so does the original from itself when its settings change by
   about as much as GPUs may round. In the first and third row that is at most 5 of some 9,000
@@ -186,7 +184,7 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   variants of its Poiyomi shaders those two differ in 1 to 3 pixels, by up to 0.01. There ours looks
   exactly like the one Unity made for the same mode.
 - **There and back** is the strictest test of the Quest translations, because one renderer draws
-  both versions. In 1,366 variants no pixel differs by more than 0.001, and in 32 fewer than 2% do.
+  both versions. In 1,379 variants no pixel differs by more than 0.001, and in 32 fewer than 2% do.
   The other 28 are the `StarNest` fractals (3976, 5656), by up to 0.05, and `NoteSimple` (7910),
   which hides pixels by noise.
 - **Listed** in the code are two fractals and one variant of `FresnelAdvanced` (7949), whose Quest
@@ -194,10 +192,10 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   renderers. There and back, no pixel of `Custom/Fractal` (3976) differs by more than 0.001, and
   none of this pass of `StarNest` (5656) by more than 0.01.
 - **Left out:** 23 of Unity's own SPI variants (in 7919, 7928, 7976, 8122 and two map bundles) never
-  say which eye they draw, so they draw both into the left one's image. For Quest, 1,370 variants
+  say which eye they draw, so they draw both into the left one's image. For Quest, 1,382 variants
   with screen-space shadows are not drawn (counting duplicates), because Quest has none and we drop
   them on purpose.
-- **Unity's Quest shaders** exist for 126 of the 1,577 variants that match the PC original. Unity's
+- **Unity's Quest shaders** exist for 126 of the 1,590 variants that match the PC original. Unity's
   match it in 107 and differ in 19. In no variant does Unity's match and ours not.
 - **Double-wide originals:** above, each eye of an SP original has its own screen and grab textures.
   In the game they are halves of one. Drawn like that, 245 variants of 49 shaders look different,
@@ -277,6 +275,29 @@ On 2026-12-23, 254 PC sabers that were not in the corpus then were converted, wi
 | `pc-birp-spi` | 252 | 5033 (several graphics APIs), 5940 (geometry shader) |
 | `pc-birp-sp` | 253 | 8155 (unrecognised use of the instance id) |
 | `quest-birp-multiview` | 251 | 4829 (crunched texture), 5033 (old shader format), 5940 (geometry shader) |
+
+On 2026-12-26, a local collection of 3,628 files of all kinds was used to find what still fails. These
+counts are of files that are refused, before and after the fixes that followed. Files that converted
+before were not all converted again, only a random 215 of them, which still do.
+
+| Target | Before | After |
+| --- | --- | --- |
+| `pc-birp-spi` | 19 | 13 |
+| `pc-birp-sp` | 7 | 1 |
+| `quest-birp-multiview` | 82 | 26 |
+| `pc-urp-spi` | 37 | 21 |
+| `quest-urp-multiview` | 106 | 35 |
+
+- **Whackers:** with their PC half taken away, 412 of 416 get a new one for SPI. Before, 58 did,
+  because many Quest halves also hold `STEREO_INSTANCING_ON` or GLES2 programs. The other four have
+  crunched ETC textures (formats 64 and 65), or a shader with only GLES2 programs.
+- **Still refused for Quest:** geometry shaders (9), more than 1 GiB once unpacked (7), too many
+  shader variants (3), texture arrays (2), program format 201609010 (2), and one each for a 3D
+  texture, hull patch data and a missing fragment variant.
+- **Drawn:** 143 distinct variants from six of the files that failed for some target, converted
+  from PC to Quest. All match D3D11 in both eyes. The other files were converted without drawing
+  them. One shader (`DawnXofXFear/Crazy_Fresnel`) only has stereo variants, and is compared with
+  its single-pass one.
 
 ## Gaps
 

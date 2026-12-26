@@ -73,7 +73,16 @@ const CAMERA: CameraNames = CameraNames {
 };
 /// Matrices whose depth Unity adapts to the graphics API. The
 /// `unity_CameraProjection` pair always follows OpenGL.
-const PROJECTIONS: [&str; 2] = ["glstate_matrix_projection", "unity_MatrixVP"];
+const PROJECTIONS: [&str; 4] = [
+    "glstate_matrix_projection",
+    "unity_MatrixVP",
+    "unity_StereoMatrixP",
+    "unity_StereoMatrixVP",
+];
+/// The camera position of each eye, and what moves screen positions into the
+/// half of an eye. Programs for single-pass stereo use these.
+const SINGLE_PASS_VALUES: (&str, &str) =
+    ("unity_StereoWorldSpaceCameraPos", "unity_StereoScaleOffset");
 
 /// Converts every D3D11 shader in `file`.
 pub fn convert_shaders(
@@ -169,7 +178,7 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
     for sub_shader in array_mut(form.field_mut("m_SubShaders")?)? {
         for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
             if multiple {
-                keep_d3d11(pass)?;
+                keep_programs(pass, D3D11_PROGRAMS)?;
             }
             output.pass(pass, keyword_form.as_ref())?;
         }
@@ -187,32 +196,6 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
     Ok(notes)
 }
 
-/// The legacy parsed form interleaves records from all APIs, each indexing its
-/// own segment. The GPU program type identifies Direct3D 11 records.
-fn keep_d3d11(pass: &mut Value) -> Result<()> {
-    for stage in STAGES {
-        let Some(stage) = pass.get_mut(stage) else {
-            continue;
-        };
-        let records = array_mut(stage.field_mut("m_SubPrograms")?)?;
-        if records.is_empty() {
-            continue;
-        }
-        records.retain(|record| {
-            matches!(
-                record.get("m_GpuProgramType").and_then(Value::as_i64),
-                Some(15..=22)
-            )
-        });
-        if records.is_empty() {
-            return Err(Error::Unsupported(
-                "a stage without Direct3D 11 variants".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// One variant of a stage in the parsed form.
 pub struct Variant {
     /// Sorted, with local ones included.
@@ -223,8 +206,28 @@ pub struct Variant {
 }
 
 impl Variant {
-    fn words(&self) -> &[String] {
+    pub fn words(&self) -> &[String] {
         &self.keywords
+    }
+}
+
+/// Which variants of a pass become the Quest ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    SingleEye,
+    /// For shaders that were built without single-eye variants.
+    SinglePass,
+    /// The same, for programs that do not depend on the eye.
+    Instanced,
+}
+
+impl Origin {
+    fn keyword(self) -> Option<&'static str> {
+        match self {
+            Self::SingleEye => None,
+            Self::SinglePass => Some(SINGLE_PASS),
+            Self::Instanced => Some(INSTANCED),
+        }
     }
 }
 
@@ -255,11 +258,11 @@ impl Output<'_> {
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
         let form = player.map_or(&empty, |(form, _)| form);
-        let vertices = self.variants(form, pass, "progVertex", false)?;
-        let fragments = self.variants(form, pass, "progFragment", false)?;
+        let vertices = self.variants(form, pass, "progVertex", Origin::SingleEye)?;
+        let fragments = self.variants(form, pass, "progFragment", Origin::SingleEye)?;
         let (hulls, domains) = if tessellated {
-            let hulls = self.variants(form, pass, "progHull", false)?;
-            let domains = self.variants(form, pass, "progDomain", false)?;
+            let hulls = self.variants(form, pass, "progHull", Origin::SingleEye)?;
+            let domains = self.variants(form, pass, "progDomain", Origin::SingleEye)?;
             if hulls.is_empty() || domains.is_empty() {
                 return Err(Error::Unsupported("incomplete tessellation pass".into()));
             }
@@ -275,18 +278,29 @@ impl Output<'_> {
         {
             return Ok(());
         }
-        let from_instanced =
-            player.is_some() && !tessellated && vertices.is_empty() && fragments.is_empty();
-        let (vertices, fragments) = if from_instanced {
-            self.notes
-                .insert("from stereo-keyword variants with no stereo or instance inputs");
-            (
-                self.variants(form, pass, "progVertex", true)?,
-                self.variants(form, pass, "progFragment", true)?,
-            )
-        } else {
-            (vertices, fragments)
-        };
+        let (mut vertices, mut fragments) = (vertices, fragments);
+        let mut origin = Origin::SingleEye;
+        if player.is_some() && !tessellated {
+            for (other, note) in [
+                (
+                    Origin::SinglePass,
+                    "from its single-pass stereo variants, as it has no single-eye ones",
+                ),
+                (
+                    Origin::Instanced,
+                    "from stereo-keyword variants with no stereo or instance inputs",
+                ),
+            ] {
+                if vertices.is_empty() && fragments.is_empty() {
+                    vertices = self.variants(form, pass, "progVertex", other)?;
+                    fragments = self.variants(form, pass, "progFragment", other)?;
+                    if !vertices.is_empty() || !fragments.is_empty() {
+                        origin = other;
+                        self.notes.insert(note);
+                    }
+                }
+            }
+        }
         if vertices.is_empty() || fragments.is_empty() {
             return Err(Error::Unsupported(
                 "a pass without single-eye variants of both stages".into(),
@@ -334,7 +348,7 @@ impl Output<'_> {
             };
             for multiview in [false, true] {
                 let (mut program, notes) =
-                    self.translate(source, fragment, patch, from_instanced, multiview)?;
+                    self.translate(source, fragment, patch, origin, multiview)?;
                 program.keywords.clone_from(&vertex.program.keywords);
                 if !extra.is_empty() {
                     add_words(&mut program.keywords, &donor.program.keywords, &extra);
@@ -412,28 +426,25 @@ impl Output<'_> {
         form: &Value,
         pass: &Value,
         stage: &str,
-        instanced: bool,
+        origin: Origin,
     ) -> Result<Vec<Variant>> {
         let mut found = Vec::new();
         for variant in stage_variants(pass, stage)? {
             let mut parsed = variant.record.clone();
             let mut words = variant_keywords(form, pass, &parsed)?;
-            let has_instancing = words.iter().any(|word| word == INSTANCED);
-            if has_instancing != instanced
-                || words
-                    .iter()
-                    .any(|word| [SINGLE_PASS, MULTIVIEW].contains(&word.as_str()))
-            {
+            let is_stereo = |word: &str| [SINGLE_PASS, INSTANCED, MULTIVIEW].contains(&word);
+            let stereo = words.iter().map(String::as_str);
+            if !stereo.filter(|word| is_stereo(word)).eq(origin.keyword()) {
                 continue;
             }
             let mut program = self.source.resolve(pass, stage, &variant)?;
-            if instanced {
+            if origin != Origin::SingleEye {
                 let indices = array_mut(parsed.field_mut("m_KeywordIndices")?)?;
                 let mut words = words.iter();
-                indices.retain(|_| words.next().is_some_and(|word| word != INSTANCED));
-                program.keywords.retain(|word| word != INSTANCED);
+                indices.retain(|_| words.next().is_some_and(|word| !is_stereo(word)));
+                program.keywords.retain(|word| !is_stereo(word));
             }
-            words.retain(|word| word != INSTANCED);
+            words.retain(|word| !is_stereo(word));
             words.sort_unstable();
             found.push(Variant {
                 keywords: words,
@@ -493,7 +504,7 @@ impl Output<'_> {
         vertex: &Variant,
         fragment: &Variant,
         patch: Option<(&Variant, &Variant)>,
-        from_instanced: bool,
+        origin: Origin,
         multiview: bool,
     ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
         let mut notes = BTreeSet::new();
@@ -512,8 +523,12 @@ impl Output<'_> {
         let is_screen = |name: &str| is_screen_texture(name, self.grabbed, false);
         let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
         for module in &mut modules {
-            if from_instanced {
-                check_eye_independent(module)?;
+            match origin {
+                Origin::SingleEye => {}
+                Origin::SinglePass => {
+                    ir::from_single_pass(module, &CAMERA, SINGLE_PASS_VALUES, multiview)?;
+                }
+                Origin::Instanced => check_eye_independent(module)?,
             }
             ir::direct3d_clip_space(module, &PROJECTIONS, PROJECTION_PARAMETERS);
         }
@@ -851,7 +866,7 @@ fn is_used<T>(
 }
 
 /// The keywords that `variants` have and none of `others` do.
-fn only_in<'a, T>(
+pub fn only_in<'a, T>(
     variants: &'a [T],
     others: &[T],
     words: fn(&T) -> &[String],

@@ -588,10 +588,6 @@ license = "custom"
 md5 = "140eae53ae586ac62eb48927f861e88b"
 url = "https://beatmods.com/files/5443/Bliss.bloq"
 
-[asset.refused]
-quest-birp-multiview = "texture format 29"
-quest-urp-multiview = "texture format 29"
-
 [[asset]]
 id = 5452
 name = "Mr. DragonFlame"
@@ -642,10 +638,6 @@ license = "custom"
 md5 = "004c3cfb2977c994c838089d3c633272"
 url = "https://beatmods.com/files/5577/Rick's Portal Gun.saber"
 
-[asset.refused]
-pc-urp-spi = "LightMode SCENESELECTIONPASS"
-quest-urp-multiview = "LightMode SCENESELECTIONPASS"
-
 [[asset]]
 id = 5610
 name = "MC 01 - Black Hole"
@@ -658,7 +650,6 @@ url = "https://beatmods.com/files/5610/MC 01 - Black Hole.plat"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "texture format 26"
 quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
@@ -1084,10 +1075,6 @@ rendering = "birp_sp"
 license = "custom"
 md5 = "6ce41699888fe0548f237aadb3b5d555"
 url = "https://beatmods.com/files/6316/Bliss Redux (Light).bloq"
-
-[asset.refused]
-quest-birp-multiview = "texture format 29"
-quest-urp-multiview = "texture format 29"
 
 [[asset]]
 id = 6319

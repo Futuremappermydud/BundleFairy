@@ -247,8 +247,15 @@ displacement between vertices and patch culling are lost. All other tessellation
 return `Unsupported`.
 
 **Stereo-only 2021+ passes.** When a 2021+ pass has no single-eye variants, `multiview.rs`
-falls back to `STEREO_INSTANCING_ON` variants if they do not read stereo or instance
-inputs, and notes that in the report.
+uses its `UNITY_SINGLE_PASS_STEREO` ones. Those pick matrices and the camera position from arrays
+by `unity_StereoEyeIndex`, which becomes the eye being drawn. `unity_StereoScaleOffset` becomes
+`(1, 1, 0, 0)`, because each eye has its own image on Quest. A program that reads window
+coordinates, `_ScreenParams`, any other stereo value or that of a fixed eye is `Unsupported`.
+Without such variants either, it falls back to `STEREO_INSTANCING_ON` ones if they do not read
+stereo or instance inputs. The report notes both.
+
+**Texture sizes.** Compilers ask `resinfo` for all four values even if only the width is used. GLSL
+ES cannot count mip levels, so a program is only `Unsupported` if it reads that value.
 
 These are `Unsupported`: geometry shaders, ray tracing shaders, non-triangular or
 side-effecting tessellation, keywords that a tessellation stage has and the vertex stage lacks, the
@@ -301,6 +308,11 @@ the report says so for each shader. The result has the shape of the PC half of e
 
 - `platforms` is 4, the only hardware tier is 3, and the two stages have entries of their own.
 - `STEREO_MULTIVIEW_ON` becomes `STEREO_INSTANCING_ON` or `UNITY_SINGLE_PASS_STEREO`.
+- Records for GLES2 and `STEREO_INSTANCING_ON` are left out. Some Quest bundles have these besides
+  the GLES3 multiview ones, and GLES2 records count in a blob of their own. A pass that has nothing
+  else is `Unsupported`, as it would become invisible.
+- Fragment variants with a keyword that no vertex variant has are left out, with a note. Quest links
+  both stages under the vertex variant's keywords, so there they are never used either.
 - Unity's own constant buffers have the layouts measured in PC bundles from 2017.3 to 2019.3.
 - A pixel program is made with one vertex program but may run with several. If they do not
   pass values in the same registers, the shader is `Unsupported`.
@@ -331,6 +343,9 @@ for both D3D11 and GLES3:
 - Maps `FORWARDBASE` / `ALWAYS` / untagged forward passes to `UniversalForward` (and a second
   forward pass in the same SubShader to `SRPDefaultUnlit`), keeps `ShadowCaster`, and drops
   BiRP-only passes (`FORWARDADD`, `DEFERRED`, `META`, `PREPASSBASE`, `PREPASSFINAL`, `VERTEX*`).
+  It also drops passes that BiRP never draws in a game: `SceneSelectionPass` and `Picking`, which
+  are for the editor, and `DepthOnly`, which URP would start to draw.
+- Leaves out GLES2 programs that a Quest bundle has besides its GLES3 ones.
 - Compacts Unity 2021+ player blobs when passes are dropped so no orphaned `Parameters`
   entries remain.
 - Drops `GrabPass` (`m_Type == 2`) and renames the grabbed texture (default `_GrabTexture` or

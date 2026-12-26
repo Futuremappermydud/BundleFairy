@@ -31,6 +31,15 @@ fn expressions(module: &Module) -> Vec<Expr> {
 }
 
 #[test]
+fn outputs_can_be_named_in_any_case() {
+    let shader = parse_pair(
+        "void main() { gl_Position = vec4(1.); }",
+        &fragment().replace("SV_Target0", "SV_TARGET0"),
+    );
+    assert_eq!(shader.fragment.outputs[0].name, "SV_TARGET");
+}
+
+#[test]
 fn preprocessor_scopes_macros_per_stage() {
     let vertex = r#"
         #define ID(t) t

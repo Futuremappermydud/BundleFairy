@@ -12,7 +12,7 @@ mod opengl;
 mod tests;
 
 pub use lower::{BufferLayout, MemberLayout, StageInput, lower, lower_tessellation};
-pub use multiview::{CameraNames, direct3d_clip_space, multiview};
+pub use multiview::{CameraNames, direct3d_clip_space, from_single_pass, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};
 
 use crate::sm5::Stage;

@@ -13,7 +13,7 @@ Each milestone ends with something people can use. Sabers come first.
       screen positions can become twice as wide. Left: check both in the game.
 - [ ] **3. PC to Quest, and back.** Shader IR, GLSL ES reader and writer, DXBC from IR, ETC2 and
       DXT textures, `.whacker` output. *Done when* the PC half of each pair, once converted,
-      matches its Quest half. *So far:* 183 of the 197 PC assets in the corpus convert to Quest.
+      matches its Quest half. *So far:* 186 of the 197 PC assets in the corpus convert to Quest.
       In all 14 pairs, the render state is equal, and so is every object but shaders and
       textures. No shader variant that Unity gets right in image tests differs in ours, though
       main light shadows are left out. All 14 Quest halves convert to PC. Left: check it on a
@@ -22,15 +22,15 @@ Each milestone ends with something people can use. Sabers come first.
       differently from Unity's. See [corpus findings](corpus.md).
 - [ ] **4. BeatMods.** Generated translations stored, refreshed and toggleable.
 - [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity 6000.4.7f1
-      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` converts 184
-      corpus assets and `quest-urp-multiview` 178, and both convert the demo bundles. All of them
+      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` converts 185
+      corpus assets and `quest-urp-multiview` 181, and both convert the demo bundles. All of them
       load in Unity 6000.4.7f1. Left: draw them, and check against a real Beat Saber URP build
       and on a headset.
 - [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the
-      corpus has all of these but walls, and 178 of its 202 assets convert to every target.
+      corpus has all of these but walls, and 181 of its 202 assets convert to every target.
       Left: Quest packages for notes (`.cyoob`) and walls (`.box`), which need examples in the
-      corpus first; what some maps need on Quest: `bfi`, texture arrays, 3D textures and
-      geometry shaders; and crunched DXT5 and BC4 textures, which two notes and a platform have.
+      corpus first; and what some maps need on Quest: `bfi`, texture arrays, 3D textures and
+      geometry shaders.
       Out of scope: the CRCs in a Vivify map's `Info.dat`.
 
 **Test harness, alongside 1 to 3.** Start with a small Unity scene that renders a

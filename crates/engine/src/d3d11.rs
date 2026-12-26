@@ -176,8 +176,9 @@ impl Output<'_> {
         }
         let old_names = names_by_index(pass)?;
         let vertices = self.variants(pass, "progVertex")?;
-        let fragments = self.variants(pass, "progFragment")?;
+        let mut fragments = self.variants(pass, "progFragment")?;
         if vertices.is_empty() {
+            check_has_no_programs(pass)?;
             // Nothing can draw with it. For such a pass Unity's Windows
             // version has neither stage.
             for stage in ["progVertex", "progFragment"] {
@@ -185,6 +186,10 @@ impl Output<'_> {
             }
             self.notes.insert("a pass without vertex programs is empty");
             return Names::empty().write(pass);
+        }
+        if drop_ignored(&mut fragments, &vertices, Variant::words) {
+            self.notes
+                .insert("settings that do nothing on Quest do nothing here either");
         }
         if fragments.is_empty() {
             return Err(Error::Unsupported("a pass without pixel programs".into()));
@@ -256,8 +261,9 @@ impl Output<'_> {
         let mut order = Vec::new();
         let form = Value::Array(Vec::new());
         for variant in stage_variants(pass, stage)? {
-            let mut keywords = variant_keywords(&form, pass, variant.record)?;
-            keywords.sort_unstable();
+            let Some(keywords) = quest_keywords(&form, pass, variant.record)? else {
+                continue;
+            };
             let tier = integer(variant.record, "m_ShaderHardwareTier")?;
             match found.get(&keywords) {
                 Some((known, _)) if *known >= tier => continue,
@@ -749,6 +755,43 @@ fn layouts(stereo: bool) -> Vec<SharedBuffer> {
         .collect()
 }
 
+/// The sorted keywords of a variant, or none if a Quest never uses it.
+fn quest_keywords(form: &Value, pass: &Value, record: &Value) -> Result<Option<Vec<String>>> {
+    // Those for other APIs, such as OpenGL ES 2, count in a blob of their own.
+    if !GLES3_PROGRAMS.contains(&integer(record, "m_GpuProgramType")?) {
+        return Ok(None);
+    }
+    let mut keywords = variant_keywords(form, pass, record)?;
+    // Quest draws with multiview. Some projects also compile this other way to
+    // draw both eyes, which nothing there ever uses.
+    if keywords.iter().any(|word| word == INSTANCED) {
+        return Ok(None);
+    }
+    keywords.sort_unstable();
+    Ok(Some(keywords))
+}
+
+/// Fails if a pass has vertex programs. Used when none of them are for Quest's
+/// graphics API, as leaving them all out would hide what the pass draws.
+fn check_has_no_programs(pass: &Value) -> Result<()> {
+    if stage_variants(pass, "progVertex")?.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Unsupported(
+        "a pass without GLES3 variants for one eye or multiview".into(),
+    ))
+}
+
+/// Quest links both stages under the keywords of the vertex variant, so one that
+/// only fragment variants have does nothing there. This drops those variants,
+/// and returns whether there were any.
+fn drop_ignored<T>(fragments: &mut Vec<T>, vertices: &[T], words: fn(&T) -> &[String]) -> bool {
+    let ignored = only_in(fragments, vertices, words);
+    let ignored: BTreeSet<String> = ignored.into_iter().map(str::to_owned).collect();
+    fragments.retain(|variant| !words(variant).iter().any(|word| ignored.contains(word)));
+    !ignored.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +808,63 @@ mod tests {
             }
             assert!(end <= layout.size, "{}", layout.layout.name);
         }
+    }
+
+    #[test]
+    fn uses_only_the_variants_that_quest_does() {
+        let fields = |fields: Vec<(&str, Value)>| {
+            let fields = fields.into_iter();
+            Value::Struct(fields.map(|(name, value)| (name.into(), value)).collect())
+        };
+        let names = ["ZZ", INSTANCED, MULTIVIEW].into_iter().zip(0..);
+        let names = names.map(|(name, index)| (Value::String(name.into()), Value::I32(index)));
+        let pass = fields(vec![("m_NameIndices", Value::Map(names.collect()))]);
+        let form = Value::Array(Vec::new());
+        let keywords = |kind, indices: &[u16]| {
+            let indices = indices.iter().copied().map(Value::U16).collect();
+            let record = fields(vec![
+                ("m_GpuProgramType", Value::I8(kind)),
+                ("m_KeywordIndices", Value::Array(indices)),
+            ]);
+            quest_keywords(&form, &pass, &record).unwrap()
+        };
+        assert_eq!(keywords(4, &[0, 2]).unwrap(), [MULTIVIEW, "ZZ"]);
+        assert_eq!(keywords(4, &[0, 1]), None);
+        // OpenGL ES 2 and Direct3D 11.
+        assert_eq!(keywords(5, &[0]), None);
+        assert_eq!(keywords(15, &[0]), None);
+    }
+
+    #[test]
+    fn refuses_a_pass_with_only_other_programs() {
+        let pass = |records| {
+            let fields = |name: &str, value| Value::Struct(vec![(name.into(), value)]);
+            fields("progVertex", fields("m_SubPrograms", Value::Array(records)))
+        };
+        // Unity's own Quest bundles have some without any.
+        assert!(check_has_no_programs(&pass(Vec::new())).is_ok());
+        let gles2 = Value::Struct(vec![("m_GpuProgramType".into(), Value::I8(5))]);
+        assert!(check_has_no_programs(&pass(vec![gles2])).is_err());
+    }
+
+    #[test]
+    fn drops_what_only_fragment_variants_have() {
+        let variants = |list: &[&str]| -> Vec<Vec<String>> {
+            let words = |text: &&str| text.split_whitespace().map(str::to_owned).collect();
+            list.iter().map(words).collect()
+        };
+        let mut fragments = variants(&["", "A", "F", "A F"]);
+        assert!(drop_ignored(
+            &mut fragments,
+            &variants(&["", "A"]),
+            Vec::as_slice
+        ));
+        assert_eq!(fragments, variants(&["", "A"]));
+        assert!(!drop_ignored(
+            &mut fragments,
+            &variants(&["", "A"]),
+            Vec::as_slice
+        ));
     }
 
     #[test]

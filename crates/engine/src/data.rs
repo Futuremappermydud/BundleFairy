@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
-use bundle_fairy_texture::{Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8};
+use bundle_fairy_texture::{Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, uncrunch};
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
@@ -23,10 +23,17 @@ const RGB24: i64 = 3;
 const RGBA32: i64 = 4;
 const ARGB32: i64 = 5;
 const DXT1: i64 = 10;
+const DXT3: i64 = 11;
 const DXT5: i64 = 12;
 const BC6H: i64 = 24;
 const BC7: i64 = 25;
+const BC4: i64 = 26;
+const BC5: i64 = 27;
+const DXT1_CRUNCHED: i64 = 28;
+const DXT5_CRUNCHED: i64 = 29;
 const ETC1: i64 = 34;
+const EAC_R: i64 = 41;
+const EAC_RG: i64 = 43;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
 const ETC2_RGBA8: i64 = 47;
@@ -44,8 +51,8 @@ pub fn check(
     limits: &Limits,
 ) -> Result<()> {
     let compressed: &[i64] = match target {
-        Platform::Android => &[ETC2_RGB, ETC2_RGBA8],
-        Platform::Windows => &[DXT1, DXT5, BC6H, BC7],
+        Platform::Android => &[EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA8],
+        Platform::Windows => &[DXT1, DXT5, BC4, BC5, BC6H, BC7],
     };
     for object in &file.objects {
         let class = file.object_type(object)?.class_id;
@@ -272,6 +279,16 @@ pub fn pixels(value: &Value, bundle: &Bundle, limits: &Limits) -> Result<(Vec<[u
             let pixels = data.as_chunks::<4>().0.iter().take(count as usize);
             pixels.map(|&[a, r, g, b]| [r, g, b, a]).collect()
         }
+        DXT1_CRUNCHED | DXT5_CRUNCHED => {
+            let layout = Layout {
+                width,
+                height,
+                mips: size(value, "m_MipCount")?,
+                images: size(value, "m_ImageCount")?,
+            };
+            let (source, blocks) = uncrunch(data, layout, limits)?;
+            to_rgba(&blocks, source, width, height, limits)?
+        }
         format => match compressed(format) {
             Some(source) => to_rgba(data, source, width, height, limits)?,
             None => return Err(Error::Unsupported(format!("texture format {format}"))),
@@ -295,13 +312,18 @@ fn size(value: &Value, name: &str) -> Result<u32> {
 fn compressed(format: i64) -> Option<Source> {
     Some(match format {
         DXT1 => Source::Bc1,
+        DXT3 => Source::Bc2,
         DXT5 => Source::Bc3,
+        BC4 => Source::Bc4,
+        BC5 => Source::Bc5,
         BC6H => Source::Bc6h,
         BC7 => Source::Bc7,
         ETC1 => Source::Etc1,
         ETC2_RGB => Source::Etc2Rgb,
         ETC2_RGBA1 => Source::Etc2Rgba1,
         ETC2_RGBA8 => Source::Etc2Rgba8,
+        EAC_R => Source::EacR,
+        EAC_RG => Source::EacRg,
         _ => return None,
     })
 }
@@ -325,8 +347,10 @@ fn convert_texture(
 ) -> Result<Option<Texture>> {
     let format = integer(value, "m_TextureFormat")?;
     let is_native = match platform {
-        Platform::Windows => [DXT1, DXT5, BC6H, BC7, ARGB32].contains(&format),
-        Platform::Android => [ETC1, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format),
+        Platform::Windows => [DXT1, DXT3, DXT5, BC4, BC5, BC6H, BC7, ARGB32].contains(&format),
+        Platform::Android => {
+            [ETC1, EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format)
+        }
     };
     if PORTABLE.contains(&format) || is_native || data.is_empty() {
         return Ok(None);
@@ -350,13 +374,21 @@ fn convert_texture(
         }
         return one_image(data, RGBA32, "from ARGB32 to RGBA32");
     }
-    let source = compressed(format);
-    let source = source.ok_or_else(|| Error::Unsupported(format!("texture format {format}")))?;
     let layout = Layout {
         width: size(value, "m_Width")?,
         height: size(value, "m_Height")?,
         mips: size(value, "m_MipCount")?,
         images,
+    };
+    let unpacked;
+    let (source, data) = if [DXT1_CRUNCHED, DXT5_CRUNCHED].contains(&format) {
+        let (source, blocks) = uncrunch(data, layout, limits)?;
+        unpacked = blocks;
+        (source, unpacked.as_slice())
+    } else {
+        let source = compressed(format);
+        let unknown = || Error::Unsupported(format!("texture format {format}"));
+        (source.ok_or_else(unknown)?, data)
     };
     // Direct3D only takes block formats in whole blocks at the largest level.
     let is_whole = layout.width.is_multiple_of(4) && layout.height.is_multiple_of(4);
@@ -369,8 +401,12 @@ fn convert_texture(
         (Target::Etc2Rgb, BC6H) => (ETC2_RGB, "from BC6H to ETC2; values above 1 are cut off"),
         (Target::Etc2Rgb, _) => (ETC2_RGB, "from DXT or BC7 to ETC2"),
         (Target::Etc2Rgba, _) => (ETC2_RGBA8, "from DXT or BC7 to ETC2 with alpha"),
+        (Target::EacR, _) => (EAC_R, "from BC4 to EAC"),
+        (Target::EacRg, _) => (EAC_RG, "from BC5 to EAC"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
+        (Target::Bc4, _) => (BC4, "from EAC to BC4"),
+        (Target::Bc5, _) => (BC5, "from EAC to BC5"),
         (Target::Rgba8, _) => (RGBA32, "from ETC to RGBA32, because of its size"),
     };
     let texture = one_image(output.data, new, note)?;
