@@ -767,6 +767,16 @@ fn attribute(item: &Varying) -> String {
 }
 
 fn passed(item: &Varying) -> String {
+    // GLSL reserves consecutive underscores. These links are private to the
+    // stage pair, so escape the complete semantic in our own namespace and
+    // keep the index separate. Unity still receives its usual attributes.
+    if item.name.starts_with('_') || item.name.contains("__") {
+        let mut name = format!("bf_varying_{}_", item.index);
+        for byte in item.name.bytes() {
+            let _ = write!(name, "{byte:02x}");
+        }
+        return name;
+    }
     format!("vs_{}{}", item.name, item.index)
 }
 
@@ -839,5 +849,46 @@ fn int_text(bits: u32) -> String {
         i32::MIN => "int(2147483648u)".into(),
         value if value < 0 => format!("({value})"),
         value => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varying(name: &str, index: u32) -> Varying {
+        Varying {
+            name: name.into(),
+            index,
+            ty: Type::new(Scalar::Float, 4),
+            flat: false,
+            centroid: false,
+        }
+    }
+
+    #[test]
+    fn ordinary_links_and_unity_attributes_keep_their_names() {
+        assert_eq!(passed(&varying("TEXCOORD", 3)), "vs_TEXCOORD3");
+        assert_eq!(passed(&varying("LIGHT_COLOR", 2)), "vs_LIGHT_COLOR2");
+        assert_eq!(attribute(&varying("_COLOR", 0)), "in__COLOR0");
+    }
+
+    #[test]
+    fn escaped_links_avoid_reserved_names_and_collisions() {
+        let cases = [
+            ("_COLOR", 0),
+            ("__COLOR", 0),
+            ("COLOR", 0),
+            ("A__B", 0),
+            ("A_B", 0),
+            ("_A1", 2),
+            ("_A", 12),
+        ];
+        let names = cases.map(|(name, index)| passed(&varying(name, index)));
+        assert!(names.iter().all(|s| !s.contains("__")));
+        assert_eq!(
+            names.into_iter().collect::<BTreeSet<_>>().len(),
+            cases.len()
+        );
     }
 }
