@@ -83,8 +83,10 @@ pub(super) fn convert_shader(
             let from_mono = source == Source::Mono;
             let mut selected = Vec::new();
             let mut eye_register = 0;
-            let tessellated = !stage_variants(pass, "progDomain")?.is_empty()
-                || !stage_variants(pass, "progHull")?.is_empty();
+            let has_stage =
+                |stage: &str| -> Result<bool> { Ok(!stage_variants(pass, stage)?.is_empty()) };
+            let tessellated = has_stage("progDomain")? || has_stage("progHull")?;
+            let geometry = has_stage("progGeometry")?;
             for stage in STAGES {
                 for variant in stage_variants(pass, stage)? {
                     let words = variant_keywords(&form_for_keywords, pass, variant.record)?;
@@ -111,10 +113,15 @@ pub(super) fn convert_shader(
                     "no compatible stereo variants for pass".into(),
                 ));
             }
+            let stages = Interstage {
+                eye_register,
+                tessellated,
+                geometry,
+            };
             for (stage, group, mut record, parameter_index, before) in selected {
                 let (edited, forward) = if from_mono || to_instanced {
                     let (program, metadata) =
-                        convert_program(&before, eye_register, tessellated, from_mono, &grabbed)?;
+                        convert_program(&before, stages, from_mono, &grabbed)?;
                     (program, Some(metadata))
                 } else {
                     (before.clone(), None)

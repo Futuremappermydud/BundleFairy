@@ -74,8 +74,12 @@ fn convert_pass(
             }
         }
     }
-    let tessellated = !stage_programs(pass, "progDomain")?.is_empty()
-        || !stage_programs(pass, "progHull")?.is_empty();
+    let has_stage = |stage: &str| -> Result<bool> { Ok(!stage_programs(pass, stage)?.is_empty()) };
+    let stages = Interstage {
+        eye_register,
+        tessellated: has_stage("progDomain")? || has_stage("progHull")?,
+        geometry: has_stage("progGeometry")?,
+    };
     let mut names = Names::new(pass)?;
     let keyword = names.index(SINGLE_PASS)?;
     let mut done = HashMap::new();
@@ -95,8 +99,7 @@ fn convert_pass(
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let program = program_at(source, old)?;
                     let (program, forward) = if from_mono {
-                        let (program, metadata) =
-                            convert_program(program, eye_register, tessellated, true, grabbed)?;
+                        let (program, metadata) = convert_program(program, stages, true, grabbed)?;
                         (program, Some(metadata))
                     } else {
                         (program.clone(), None)

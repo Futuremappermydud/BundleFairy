@@ -22,8 +22,6 @@ md5 = "16495d3eebedab5dbf483bf6642a58a9"
 url = "https://beatmods.com/files/3940/Indianapolis.avatar"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -1275,8 +1273,6 @@ md5 = "245db78772b8a6f11954f736af10e2d9"
 url = "https://beatmods.com/files/6781/Kwangya Portal.plat"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -1954,8 +1950,7 @@ url = "https://cdn.repo.totalbs.dev/2592651210.vivify"
 map = "43999"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
+pc-urp-spi = "more than two forward passes"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -1971,7 +1966,6 @@ url = "https://cdn.repo.totalbs.dev/1446668609.vivify"
 map = "43999"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 pc-urp-spi = "more than two forward passes"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
@@ -2091,8 +2085,6 @@ url = "https://cdn.repo.totalbs.dev/3360852256.vivify"
 map = "43a4b"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2108,7 +2100,6 @@ url = "https://cdn.repo.totalbs.dev/2608972127.vivify"
 map = "43a4b"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2211,8 +2202,6 @@ inside = "bundleWindows2019.vivify"
 map = "538b8"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2229,7 +2218,6 @@ inside = "bundleWindows2021.vivify"
 map = "538b8"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2264,8 +2252,7 @@ inside = "bundleWindows2019.vivify"
 map = "512ea"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
+pc-urp-spi = "more than two forward passes"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2282,7 +2269,6 @@ inside = "bundleWindows2021.vivify"
 map = "512ea"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 pc-urp-spi = "more than two forward passes"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
@@ -2318,8 +2304,6 @@ inside = "bundleWindows2019.vivify"
 map = "50158"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2336,7 +2320,6 @@ inside = "bundleWindows2021.vivify"
 map = "50158"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 quest-birp-multiview = "geometry shaders on Quest"
 quest-urp-multiview = "geometry shaders on Quest"
 
@@ -2353,8 +2336,7 @@ inside = "bundleWindows2019.vivify"
 map = "44384"
 
 [asset.refused]
-pc-birp-spi = "stereo with a geometry shader"
-pc-urp-spi = "stereo with a geometry shader"
+pc-urp-spi = "UsePass in URP conversion"
 quest-birp-multiview = "counting mip levels"
 quest-urp-multiview = "counting mip levels"
 
@@ -2371,7 +2353,6 @@ inside = "bundleWindows2021.vivify"
 map = "44384"
 
 [asset.refused]
-pc-birp-sp = "single-pass stereo for gs"
 pc-urp-spi = "UsePass in URP conversion"
 quest-birp-multiview = "counting mip levels"
 quest-urp-multiview = "counting mip levels"

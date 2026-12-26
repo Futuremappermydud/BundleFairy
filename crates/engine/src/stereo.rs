@@ -302,10 +302,11 @@ fn convert_pass(
     }
     let eye_register = highest.map_or(0, |register: u32| register.saturating_add(1));
     let has_stage = |stage: &str| -> Result<bool> { Ok(!stage_programs(pass, stage)?.is_empty()) };
-    if has_stage("progGeometry")? {
-        return Err(Error::Unsupported("stereo with a geometry shader".into()));
-    }
-    let tessellated = has_stage("progDomain")? || has_stage("progHull")?;
+    let stages = Interstage {
+        eye_register,
+        tessellated: has_stage("progDomain")? || has_stage("progHull")?,
+        geometry: has_stage("progGeometry")?,
+    };
 
     let mut names = Names::new(pass)?;
     let keyword = names.index(INSTANCED)?;
@@ -325,8 +326,7 @@ fn convert_pass(
             let (new, edit) = match done.get(&old) {
                 Some(known) => known,
                 None => {
-                    let (program, edit) =
-                        convert_program(program, eye_register, tessellated, from_mono, grabbed)?;
+                    let (program, edit) = convert_program(program, stages, from_mono, grabbed)?;
                     let new = blob.store(program, None)?;
                     done.entry(old).or_insert((new, edit))
                 }
@@ -377,10 +377,18 @@ struct MetadataEdit {
     scales_screen: bool,
 }
 
-fn convert_program(
-    program: &ShaderProgram,
+/// How the stages of a pass hand on the eye.
+#[derive(Clone, Copy)]
+struct Interstage {
+    /// Free in every stage.
     eye_register: u32,
     tessellated: bool,
+    geometry: bool,
+}
+
+fn convert_program(
+    program: &ShaderProgram,
+    stages: Interstage,
     from_mono: bool,
     grabbed: &BTreeSet<String>,
 ) -> Result<(ShaderProgram, MetadataEdit)> {
@@ -450,9 +458,9 @@ fn convert_program(
     let output = stereo::instance(
         container,
         &StereoInput {
-            eye_register,
-            tessellated,
-            geometry: false,
+            eye_register: stages.eye_register,
+            tessellated: stages.tessellated,
+            geometry: stages.geometry,
             eye_buffer: eye_buffer.map(unsigned).transpose()?,
             globals: globals.map(unsigned).transpose()?,
             camera,
