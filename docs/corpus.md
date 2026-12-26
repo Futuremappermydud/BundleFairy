@@ -116,7 +116,7 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 
 ## What converts
 
-178 of the 212 assets convert to every target.
+185 of the 212 assets convert to every target.
 
 | Kind | SPI | Quest | PC URP | Quest URP |
 | --- | --- | --- | --- | --- |
@@ -124,28 +124,30 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 | `.whacker` | 14 of 14 | 14 | 14 | 14 |
 | Notes | 21 of 21 | 19 | 21 | 19 |
 | Platforms | 25 of 25 | 23 | 22 | 21 |
-| Avatars | 18 of 18 | 16 | 18 | 16 |
-| Vivify, PC | 20 of 20 | 6 | 12 | 4 |
+| Avatars | 18 of 18 | 17 | 18 | 17 |
+| Vivify, PC | 20 of 20 | 12 | 12 | 10 |
 | Vivify, Quest | 0 of 7 | 7, unchanged | 0 | 0 |
 
 What converts to SPI also converts from there to SP. An asset that is already made for a target comes
 back unchanged.
 
-The other 34 are refused for at least one target. The manifest lists each refusal with the first
-reason found, and `cargo xtask corpus` fails if one changes. The 3D textures and the texture array
-below come after another reason, and were found by looking for them.
+The other 27 are refused for at least one target. The manifest lists each refusal with the first
+reason found, and `cargo xtask corpus` fails if one changes. The texture array below comes after
+another reason, and was found by looking for it. Seven more assets convert to Quest but not from there
+back to PC: 3940 and the PC bundles of maps 43a4b, 538b8 and 50158, for their geometry shaders.
 
 | Reason | Assets | Targets |
 | --- | --- | --- |
-| Geometry shaders | 3940, 6781 and the PC bundles of maps 43999, 43a4b, 538b8, 512ea and 50158 | Quest |
 | 3D textures | the PC bundles of map 43999 | Quest |
 | Quest shaders from Unity 2021 or later | the seven Quest map bundles | PC |
 | Several graphics APIs, and program format 201609010 | 5016, 5033 | all but SP, which they are |
 | Several graphics APIs | the seven Quest map bundles | Quest URP |
 | Crunched DXT5 textures (format 29) | 5443, 6316 | Quest |
+| Crunched DXT1 textures (format 28) | 6781 | Quest |
 | BC4 textures (format 26) | 5610 | Quest |
+| BC5 textures (format 27) | the PC bundles of map 512ea | Quest |
 | The `bfi` instruction, and a texture array | both PC bundles of map 51304 | Quest |
-| A shader that counts mip levels | both PC bundles of map 44384, which also have geometry shaders | Quest |
+| A shader that counts mip levels | both PC bundles of map 44384 | Quest |
 | More than the default 1 GiB once unpacked | 5985 | Quest |
 | More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151, 5577 and eight PC map bundles | URP |
 
@@ -170,7 +172,7 @@ Measured with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor
   instantiated: 191 for SPI, 189 for SP, 302 for Quest, 354 from Quest back to PC, 198 for PC URP and
   296 for Quest URP.
 - **With geometry shaders:** the 14 assets load too, converted to SPI and SP, and the 8 of them that
-  convert to PC URP.
+  convert to PC URP. So do the seven that convert to Quest, for Quest and for Quest URP.
 - **Logged errors:** seven originals log errors: a platform (6781) and six map bundles. No converted
   bundle logs one that its original does not.
 
@@ -187,7 +189,7 @@ Every distinct variant is drawn with made-up inputs before and after the convers
 | SP or one eye to SPI | the original | 5,515 | 5,388 | 28 | 28 as Unity's, 8 listed, 63 empty |
 | SP to SPI and back | the original | 5,117 | 5,054 | | 63 empty |
 | Unity's own SPI to SP | the original | 2,972 | 2,844 | 26 | 28 as Unity's, 10 listed, 2 at the edge, 62 empty |
-| PC to Quest | the PC original | 1,600 | 1,576 | 21 | 3 listed |
+| PC to Quest | the PC original | 1,743 | 1,718 | 22 | 3 listed |
 | Quest to SPI | the Quest version | 1,476 | 1,451 | 21 | 4 listed |
 | Quest to SP | the Quest version | 1,476 | 1,451 | 21 | 4 listed |
 | Quest to PC, one eye | the Quest version | 1,474 | 1,450 | 21 | 3 listed |
@@ -198,6 +200,18 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   two variants change between this column and "as Unity's" from run to run.
 - **Geometry shaders** are in 50 of the variants from SP to SPI, and in 38 of those from Unity's SPI to
   SP. In both, 18 of them are empty, all of `lilToonFurTwoPass` (map 44384). The other 32 and 20 match.
+- **Geometry shaders on Quest** are in 10 of the variants: `Snail/Marker` (3940), and the grass of maps
+  43a4b, 538b8 and 50158. All match the PC original in both eyes, drawn with Apple's OpenGL without
+  splitting triangles and with calmer random numbers (see the [harness](../harness/README.md)). With
+  split triangles, both eyes look like our version for one eye.
+- **Blades of grass** stand at other points once triangles are split, because the two renderers start
+  the pieces at different vertices. That explains all of it: with tiny blades and edges split into two to
+  five, no blade in Direct3D's image was more than a pixel from where ours can plant one.
+- **Unity's own geometry shaders for Quest** are in maps 43999, 512ea and 538b8, 16 variants of six
+  shaders. Drawn for one eye, ours look exactly the same in 14 of them. The other two are the grass of
+  538b8, whose author's build turns the ambient light to gamma space and the PC bundle does not.
+  Without those lines they are the same too. For this, the first two maps were converted without the
+  textures that we refuse.
 - **Empty** variants draw nothing with any of the made-up inputs, so the test says nothing about them.
   Nearly all are of two lilToon shaders (map 44384). The rest are of a Poiyomi shader (512ea),
   `Sun/Eclipse` (43999) and lilToon itself.
@@ -221,16 +235,18 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   in at most 19 pixels, is not known.
 - **Left out:** 36 of Unity's own SPI variants (in 7919, 7928, 7976, 8122 and five map bundles) never
   say which eye they draw, or always say the left one, so they draw both into the left one's image. Eight
-  are the grass of map 50158, whose geometry shader takes in points. For Quest, 1,370 variants
+  are the grass of map 50158, whose geometry shader takes in points. For Quest, 1,578 variants
   with screen-space shadows are not drawn (counting duplicates), because Quest has none and we drop
   them on purpose.
-- **Unity's Quest shaders** exist for 126 of the 1,576 variants that match the PC original. Unity's
+- **Unity's Quest shaders** exist for 126 of the 1,718 variants that match the PC original. Unity's
   match it in 107 and differ in 19. In no variant does Unity's match and ours not.
 - **Double-wide originals:** above, each eye of an SP original has its own screen and grab textures.
   In the game they are halves of one. Drawn like that, 306 variants of 78 shaders look different,
   because their patterns or distortion depend on screen positions. The conversion report warns about
   each of the 78.
 - **URP** output has not been drawn.
+- **No headset** has run any of it. For geometry shaders, start with a PC bundle of map 43a4b (3360852256
+  or 2608972127): its grass uses every stage there is.
 
 ## PC/Quest pairs
 
@@ -277,10 +293,10 @@ it. The other six are sabers from Unity 2021 or later.
 
 ## Reading and writing shader code
 
-- **GLSL ES:** 3,767 of the 3,831 distinct GLES programs are read, of which 1,854 are multiview. The
-  other 64 are refused, all from map bundles: 32 with an array of an unusual type, 16 with a geometry
-  stage, 12 for the name of a fragment output and 4 that insert bits. After being written
-  again, 3,760 of the 3,767 match in the GLES renderer. The other seven never draw anything.
+- **GLSL ES:** 3,755 of the 3,831 distinct GLES programs are read, of which 1,854 are multiview. The
+  other 76 are refused, all from map bundles: 30 with a geometry stage, 30 with an array of an unusual
+  type, 12 for the name of a fragment output and 4 that insert bits. After being written
+  again, 3,748 of the 3,755 match in the GLES renderer. The other seven never draw anything.
 - **DXBC:** `render emit` reads all 8,284 distinct pairs of a vertex and a pixel program, writes
   them again and draws both. 5,713 can be written. Most others use `bfi` (2,074) or already pick the
   output slice (356). It does not write geometry or tessellation programs (73), nor count mip levels
