@@ -134,14 +134,8 @@ pub fn to_rgba8(data: &[u8], source: Source, layout: Layout, limits: &Limits) ->
     transcode(data, source, layout, [Target::Rgba8; 2], limits)
 }
 
-/// Unpack a Unity B5G6R5_UNormPack16 volume. Unlike an array, its depth
-/// shrinks at every mip. The low five bits of each little-endian word are red.
-pub fn unpack_bgr565_volume(
-    data: &[u8],
-    dimensions: [u32; 3],
-    mips: u32,
-    limits: &Limits,
-) -> Result<Vec<u8>> {
+/// Unlike an array, the depth of a volume shrinks at every mip.
+pub fn volume_texels(dimensions: [u32; 3], mips: u32) -> Result<u64> {
     let invalid = || Error::Malformed("inconsistent packed volume layout".into());
     let largest = dimensions.into_iter().max().unwrap_or_default();
     if dimensions.contains(&0) || mips == 0 || mips > largest.ilog2() + 1 {
@@ -156,6 +150,18 @@ pub fn unpack_bgr565_volume(
             .ok_or_else(invalid)?;
         texels = texels.checked_add(count).ok_or_else(invalid)?;
     }
+    Ok(texels)
+}
+
+/// Unpack a Unity B5G6R5_UNormPack16 volume. The low five bits are red.
+pub fn unpack_bgr565_volume(
+    data: &[u8],
+    dimensions: [u32; 3],
+    mips: u32,
+    limits: &Limits,
+) -> Result<Vec<u8>> {
+    let invalid = || Error::Malformed("inconsistent packed volume layout".into());
+    let texels = volume_texels(dimensions, mips)?;
     if texels.checked_mul(2) != Some(data.len() as u64) {
         return Err(invalid());
     }

@@ -17,6 +17,7 @@ const TEXTURE_3D: i32 = 117;
 const TEXTURE_ARRAY: i32 = 187;
 const CUBEMAP_ARRAY: i32 = 188;
 const B5G6R5_UNORM_PACK16: i64 = 69;
+const RGBA32_SFLOAT: i64 = 52;
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;
 
@@ -74,6 +75,8 @@ pub fn check(
             } else if !PORTABLE.contains(&format) && !compressed.contains(&format) {
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
+        } else if class == TEXTURE_3D && integer(&value, "m_Format")? == RGBA32_SFLOAT {
+            check_float_volume(&value, streamed, limits)?;
         } else if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY)
             && !matches!(integer(&value, "m_Format")?, 1..=8)
         {
@@ -311,6 +314,23 @@ fn texture_bytes<'a>(value: &'a Value, streamed: Option<&'a [u8]>) -> Result<&'a
     }
 }
 
+/// Keep signed values and precision for data sampled by geometry programs.
+fn check_float_volume(value: &Value, streamed: Option<&[u8]>, limits: &Limits) -> Result<()> {
+    let dimensions = [
+        size(value, "m_Width")?,
+        size(value, "m_Height")?,
+        size(value, "m_Depth")?,
+    ];
+    let count = bundle_fairy_texture::volume_texels(dimensions, size(value, "m_MipCount")?)?;
+    let bytes = texture_bytes(value, streamed)?.len();
+    if count.checked_mul(16) != Some(bytes as u64) || size(value, "m_DataSize")? as usize != bytes {
+        return Err(Error::Malformed(
+            "inconsistent RGBA float volume size".into(),
+        ));
+    }
+    limits.check_unpacked(bytes as u64)
+}
+
 /// Texture2DArray stores a full mip chain per layer. Its GraphicsFormat
 /// encodes the transfer function, and m_DataSize covers all layers combined.
 fn convert_array(
@@ -323,6 +343,10 @@ fn convert_array(
     let format = integer(value, "m_Format")?;
     let source = match (class, target, format) {
         (_, _, 1..=8) => return Ok(None),
+        (TEXTURE_3D, _, RGBA32_SFLOAT) => {
+            check_float_volume(value, streamed, limits)?;
+            return Ok(None);
+        }
         (TEXTURE_3D, Platform::Android, B5G6R5_UNORM_PACK16) => None,
         (TEXTURE_ARRAY, Platform::Android, 96 | 97) => Some(Source::Bc1),
         (TEXTURE_ARRAY, Platform::Android, 100 | 101) => Some(Source::Bc3),
@@ -708,6 +732,36 @@ mod tests {
         assert!(decode(&mut array(98), TEXTURE_ARRAY, &data).is_err());
         assert!(decode(&mut array(96), TEXTURE_ARRAY, &data[1..]).is_err());
         assert!(decode(&mut array(109), TEXTURE_ARRAY, &data).is_err());
+    }
+
+    #[test]
+    fn float_volume_preserves_exact_values_and_checks_shrinking_mips() {
+        // Two slices, then one. Include negative and out-of-UNorm-range data.
+        let bytes = [-1.0f32, 2.5, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .repeat(3);
+        let mut value = fields(vec![
+            ("m_Format", Value::I32(52)),
+            ("m_Width", Value::I32(1)),
+            ("m_Height", Value::I32(1)),
+            ("m_Depth", Value::I32(2)),
+            ("m_MipCount", Value::I32(2)),
+            ("m_DataSize", Value::U32(48)),
+            ("image data", Value::Bytes(bytes)),
+        ]);
+        let original = value.clone();
+        let convert = |v: &mut Value| {
+            convert_array(v, TEXTURE_3D, None, Platform::Android, &Limits::default())
+        };
+        assert!(convert(&mut value).unwrap().is_none());
+        assert_eq!(value, original);
+        *value.field_mut("m_Depth").unwrap() = Value::I32(3);
+        assert!(convert(&mut value).is_err());
+        *value.field_mut("m_Depth").unwrap() = Value::I32(2);
+        *value.field_mut("m_DataSize").unwrap() = Value::U32(32);
+        assert!(convert(&mut value).is_err());
     }
 
     #[test]
