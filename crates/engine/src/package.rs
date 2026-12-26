@@ -22,21 +22,6 @@ const MANIFEST: &str = "package.json";
 const THUMBNAIL: &str = "thumbnail.png";
 const ASSET_BUNDLE: i32 = 142;
 
-/// True if the bundle holds a saber for PC mods, which needs its prefab mapped
-/// before a Quest mod can use it.
-pub fn is_saber(input: &[u8], limits: &Limits) -> Result<bool> {
-    let bundle = Bundle::parse(input, limits)?;
-    for entry in &bundle.files {
-        if entry.flags & IS_SERIALIZED != 0 {
-            let file = SerializedFile::parse(bundle.contents(entry), limits)?;
-            if holds_saber(&file, limits)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
     for object in &file.objects {
         if file.object_type(object)?.class_id == ASSET_BUNDLE {
@@ -49,14 +34,13 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
     Ok(false)
 }
 
-/// Maps a saber to a whacker with bundles for both platforms.
-pub fn from_saber(
-    input: &[u8],
+/// Maps a saber to a whacker. Other assets stay bare bundles.
+pub fn to_quest(
+    mut bundle: Bundle,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
-    let mut bundle = Bundle::parse(input, limits)?;
     let mut mapped = None;
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
@@ -96,26 +80,34 @@ pub fn from_saber(
         ));
         break;
     }
-    let (path, bytes, descriptor, thumbnail, [pc_name, android_name]) =
-        mapped.ok_or_else(|| Error::Unsupported("no saber in the bundle".into()))?;
+    let Some((path, bytes, descriptor, thumbnail, [pc_name, android_name])) = mapped else {
+        return android::convert_bundle(bundle, None, pipeline, limits, report);
+    };
     bundle.replace(&path, bytes)?;
-    let pc = bundle.write(Compression::Lz4)?;
-    let android = android::convert_bundle(&pc, Some(&android_name), pipeline, limits, report)?;
+    let pc = bundle.into_bytes(Compression::Lz4)?;
+    let android = android::convert_bundle(
+        Bundle::parse(&pc, limits)?,
+        Some(&android_name),
+        pipeline,
+        limits,
+        report,
+    )?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
-    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut files = vec![
-        (pc_name.as_str(), pc.as_slice()),
-        (&android_name, &android),
-        (MANIFEST, manifest.as_bytes()),
-    ];
-    if let Some(png) = &thumbnail {
-        files.push((THUMBNAIL, png));
+    let capacity =
+        pc.len() + android.len() + manifest.len() + thumbnail.as_ref().map_or(0, Vec::len);
+    let mut output = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
+    add(&mut output, &pc_name, &pc)?;
+    drop(pc);
+    add(&mut output, &android_name, &android)?;
+    drop(android);
+    add(&mut output, MANIFEST, manifest.as_bytes())?;
+    if let Some(png) = thumbnail {
+        add(&mut output, THUMBNAIL, &png)?;
     }
-    for (name, bytes) in files {
-        add(&mut output, name, bytes)?;
-    }
-    Ok(output.finish().map_err(malformed)?.into_inner())
+    let mut bytes = output.finish().map_err(malformed)?.into_inner();
+    bytes.shrink_to_fit();
+    Ok(bytes)
 }
 
 /// Adds a Quest bundle to an archive that only has the PC one at `pc_path`.
@@ -132,7 +124,15 @@ pub fn add_android(
         ["_pc", "_android"],
         "androidFileName",
         limits,
-        |pc, name| android::convert_bundle(pc, Some(name), pipeline, limits, report),
+        |pc, name| {
+            android::convert_bundle(
+                Bundle::parse(pc, limits)?,
+                Some(name),
+                pipeline,
+                limits,
+                report,
+            )
+        },
     )
 }
 
@@ -152,7 +152,16 @@ pub fn add_windows(
         suffixes,
         "pcFileName",
         limits,
-        |quest, name| windows::convert_bundle(quest, Some(name), stereo, pipeline, limits, report),
+        |quest, name| {
+            windows::convert_bundle(
+                Bundle::parse(quest, limits)?,
+                Some(name),
+                stereo,
+                pipeline,
+                limits,
+                report,
+            )
+        },
     )
 }
 

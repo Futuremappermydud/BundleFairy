@@ -6,7 +6,7 @@ use crate::{
     BuildTarget,
     reader::Reader,
     type_tree::TypeTree,
-    value::{Value, read_value, write_value},
+    value::{Value, read_fields, read_value, write_value},
     wire::{Endian, EndianReader, EndianWriter},
 };
 
@@ -368,6 +368,23 @@ impl<'a> SerializedFile<'a> {
         read_value(self.object_tree(object)?, &object.data, self.endian, limits)
     }
 
+    /// Reads selected top-level fields, still validating the rest of the
+    /// object. A non-struct root is returned in full.
+    pub fn read_fields(
+        &self,
+        object: &Object,
+        limits: &Limits,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<Value> {
+        read_fields(
+            self.object_tree(object)?,
+            &object.data,
+            self.endian,
+            limits,
+            keep,
+        )
+    }
+
     /// Replaces an object's bytes. Offsets and sizes are worked out on write.
     pub fn replace_bytes(&mut self, path_id: i64, data: Vec<u8>) -> Result<()> {
         let object = self
@@ -394,17 +411,38 @@ impl<'a> SerializedFile<'a> {
     }
 
     pub fn write(&self) -> Result<Vec<u8>> {
-        let (starts, data) = self.write_data();
+        // The table precedes the payload. Compute offsets without building a
+        // second copy of every mesh, texture and shader.
+        let mut order: Vec<_> = self.objects.iter().enumerate().collect();
+        order.sort_by_key(|(_, object)| object.rank);
+        let mut starts = vec![0; order.len()];
+        let mut size = 0usize;
+        for &(index, object) in &order {
+            size += object.gap.unwrap_or_default().len();
+            size = size.next_multiple_of(self.align);
+            if let Some(start) = starts.get_mut(index) {
+                *start = size as u64;
+            }
+            size += object.data.len();
+        }
         let mut out = EndianWriter::new(self.endian);
         let header_size = if self.format >= 22 { 48 } else { 20 };
-        out.bytes(&vec![0; header_size]);
+        out.out.resize(header_size, 0);
         self.write_metadata(&mut out, &starts)?;
 
         let metadata_size = out.out.len() - header_size;
         out.bytes(self.data_gap.unwrap_or_default());
         out.align(self.data_align);
         let data_offset = out.out.len();
-        out.bytes(&data);
+        out.out.reserve_exact(size + self.tail.len());
+        for (index, object) in order {
+            out.bytes(object.gap.unwrap_or_default());
+            if let Some(&start) = starts.get(index) {
+                out.out.resize(data_offset + start as usize, 0);
+            }
+            out.bytes(&object.data);
+        }
+        out.bytes(self.tail);
 
         let mut out = out.out;
         let header = self.write_header(metadata_size, out.len(), data_offset)?;
@@ -412,23 +450,6 @@ impl<'a> SerializedFile<'a> {
             *to = from;
         }
         Ok(out)
-    }
-
-    /// Lays out the data section. Returns each object's start, in table order.
-    fn write_data(&self) -> (Vec<u64>, Vec<u8>) {
-        let mut order: Vec<_> = self.objects.iter().enumerate().collect();
-        order.sort_by_key(|(_, object)| object.rank);
-        let mut placed = Vec::with_capacity(order.len());
-        let mut data = Vec::new();
-        for (index, object) in order {
-            data.extend_from_slice(object.gap.unwrap_or_default());
-            data.resize(data.len().next_multiple_of(self.align), 0);
-            placed.push((index, data.len() as u64));
-            data.extend_from_slice(&object.data);
-        }
-        data.extend_from_slice(self.tail);
-        placed.sort_unstable();
-        (placed.into_iter().map(|(_, start)| start).collect(), data)
     }
 
     fn write_metadata(&self, out: &mut EndianWriter, starts: &[u64]) -> Result<()> {

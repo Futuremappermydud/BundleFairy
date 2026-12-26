@@ -1,8 +1,10 @@
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, io::Read, ops::Range};
 
 use bundle_fairy_core::{Error, Limits, Result};
 
 use crate::reader::Reader;
+
+mod dense;
 
 // The LZ4 encoder picks different matches on 32-bit targets, which would break
 // the promise that output is the same everywhere.
@@ -30,6 +32,8 @@ const STREAMED_BLOCK: usize = u32::MAX as usize;
 pub enum Compression {
     None,
     Lz4,
+    /// The same UnityFS block format, with an extra search for shorter encodings.
+    Lz4Dense,
 }
 
 /// A decompressed `UnityFS` bundle.
@@ -138,6 +142,8 @@ impl Bundle {
         }
 
         let mut data = Vec::new();
+        data.try_reserve_exact(total as usize)
+            .map_err(|_| Error::LimitExceeded("bundle data".into()))?;
         for block in blocks {
             let packed = reader.take(block.packed as usize)?;
             unpack(packed, block.unpacked, block.flags, &mut data)?;
@@ -199,6 +205,19 @@ impl Bundle {
         Ok(())
     }
 
+    /// Like [`Bundle::write`], releasing the source data before compression
+    /// if all the files have been replaced.
+    pub fn into_bytes(mut self, compression: Compression) -> Result<Vec<u8>> {
+        if self
+            .files
+            .iter()
+            .all(|file| matches!(file.data, FileData::Replaced(_)))
+        {
+            self.data = Vec::new();
+        }
+        self.write(compression)
+    }
+
     /// Serializes the bundle. Everything but the compression is kept.
     pub fn write(&self, compression: Compression) -> Result<Vec<u8>> {
         check_format(self.format)?;
@@ -214,9 +233,9 @@ impl Bundle {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (blocks, data) = match compression {
+        let (blocks, mut data) = match compression {
             Compression::None => store(&contents)?,
-            Compression::Lz4 => compress(&contents)?,
+            Compression::Lz4 | Compression::Lz4Dense => compress(&contents, compression)?,
         };
 
         let mut info = vec![0; 16]; // Data hash, zero as in Unity's own output.
@@ -239,10 +258,10 @@ impl Bundle {
         let unpacked_info = size_u32("block info", info.len())?;
         let (info, info_compression) = match compression {
             Compression::None => (info, 0),
-            Compression::Lz4 => pack_lz4(info),
+            Compression::Lz4 | Compression::Lz4Dense => pack_lz4(info),
         };
 
-        let mut out = Vec::with_capacity(data.len() + info.len() + 256);
+        let mut out = Vec::new();
         out.extend(Self::MAGIC);
         out.extend(self.format.to_be_bytes());
         push_text(&mut out, &self.player_version)?;
@@ -262,15 +281,19 @@ impl Bundle {
         if self.flags & PADDED_BLOCKS != 0 {
             pad(&mut out);
         }
-        out.extend(data);
+        // Insert the small header into the payload buffer. Allocating a
+        // second bundle here would double the memory used by the writer.
+        data.reserve_exact(out.len() + if info_at_end { info.len() } else { 0 });
+        data.splice(..0, out);
         if info_at_end {
-            out.extend(&info);
+            data.extend_from_slice(&info);
         }
-        let size = (out.len() as u64).to_be_bytes();
-        if let Some(field) = out.get_mut(size_at..size_at + size.len()) {
+        let size = (data.len() as u64).to_be_bytes();
+        if let Some(field) = data.get_mut(size_at..size_at + size.len()) {
             field.copy_from_slice(&size);
         }
-        Ok(out)
+        data.shrink_to_fit();
+        Ok(data)
     }
 }
 
@@ -347,33 +370,58 @@ fn store(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
 }
 
 /// Compresses fixed-size chunks of the joined files, which chunks may span.
-fn compress(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
+fn compress(contents: &[&[u8]], compression: Compression) -> Result<(Vec<Block>, Vec<u8>)> {
     let mut blocks = Vec::new();
-    let mut data = Vec::new();
-    let mut flush = |chunk: Vec<u8>| -> Result<()> {
-        let unpacked = size_u32("block", chunk.len())?;
-        let (packed, flags) = pack_lz4(chunk);
+    // No block can grow. Reserve the maximum once to avoid reallocating
+    // (and briefly holding two copies of) a large compressed payload.
+    let total: usize = contents.iter().map(|file| file.len()).sum();
+    let mut data = Vec::with_capacity(total);
+    let mut scratch = vec![0; lz4_flex::block::get_maximum_output_size(total.min(LZ4_BLOCK))];
+    let mut search = (compression == Compression::Lz4Dense).then(dense::Search::new);
+    let mut flush = |chunk: &[u8]| -> Result<()> {
+        let len = lz4_flex::block::compress_into(chunk, &mut scratch)
+            .map_err(|error| Error::Malformed(format!("LZ4 block: {error}")))?;
+        let mut packed = scratch.get(..len).filter(|bytes| bytes.len() < chunk.len());
+        // Skip tiny, incompressible and already highly compressed chunks.
+        if let Some(search) = &mut search
+            && chunk.len() >= 4096
+            && len < chunk.len()
+            && len > chunk.len() / 16
+            && let Some(smaller) = search.smaller(chunk, len)
+        {
+            packed = Some(smaller);
+        }
+        let flags = if packed.is_some() { LZ4 } else { 0 };
+        let packed = packed.unwrap_or(chunk);
         blocks.push(Block {
-            unpacked,
+            unpacked: size_u32("block", chunk.len())?,
             packed: size_u32("block", packed.len())?,
             flags,
         });
-        data.extend(packed);
+        data.extend_from_slice(packed);
         Ok(())
     };
-    let mut chunk = Vec::with_capacity(LZ4_BLOCK);
+    let mut chunk = Vec::new();
     for mut rest in contents.iter().copied() {
         while !rest.is_empty() {
+            if chunk.is_empty()
+                && let Some((whole, tail)) = rest.split_at_checked(LZ4_BLOCK)
+            {
+                flush(whole)?;
+                rest = tail;
+                continue;
+            }
             let (head, tail) = rest.split_at(rest.len().min(LZ4_BLOCK - chunk.len()));
-            chunk.extend(head);
+            chunk.extend_from_slice(head);
             rest = tail;
             if chunk.len() == LZ4_BLOCK {
-                flush(std::mem::replace(&mut chunk, Vec::with_capacity(LZ4_BLOCK)))?;
+                flush(&chunk)?;
+                chunk.clear();
             }
         }
     }
     if !chunk.is_empty() {
-        flush(chunk)?;
+        flush(&chunk)?;
     }
     Ok((blocks, data))
 }
@@ -391,31 +439,48 @@ fn pack_lz4(bytes: Vec<u8>) -> (Vec<u8>, u32) {
 /// Appends exactly `unpacked` bytes to `out`, or fails.
 fn unpack(packed: &[u8], unpacked: u32, flags: u32, out: &mut Vec<u8>) -> Result<()> {
     let expected = unpacked as usize;
-    let bytes = match flags & COMPRESSION_MASK {
-        0 => packed.to_vec(),
-        1 => {
-            let mut bytes = Vec::new();
-            let options = lzma_rs::decompress::Options {
-                unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(u64::from(
-                    unpacked,
-                ))),
-                ..Default::default()
-            };
-            lzma_rs::lzma_decompress_with_options(&mut &*packed, &mut bytes, &options)
-                .map_err(|error| Error::Malformed(format!("LZMA block: {error:?}")))?;
-            bytes
+    let start = out.len();
+    let actual = match flags & COMPRESSION_MASK {
+        0 => {
+            if packed.len() == expected {
+                out.extend_from_slice(packed);
+            }
+            packed.len()
         }
-        2 | 3 => lz4_flex::block::decompress(packed, expected)
-            .map_err(|error| Error::Malformed(format!("LZ4 block: {error}")))?,
+        1 => {
+            // Unity supplies the size in the block table. Only the properties
+            // and dictionary size precede the raw stream.
+            let [props, a, b, c, d, stream @ ..] = packed else {
+                return Err(Error::Malformed("missing LZMA properties".into()));
+            };
+            let dictionary = u32::from_le_bytes([*a, *b, *c, *d]);
+            let malformed = |error| Error::Malformed(format!("LZMA block: {error}"));
+            let mut decoder = lzma_rust2::LzmaReader::new_with_props(
+                stream,
+                u64::from(unpacked),
+                *props,
+                dictionary.min(unpacked),
+                None,
+            )
+            .map_err(malformed)?;
+            decoder.set_relaxed_end_condition(false);
+            decoder.read_to_end(out).map_err(malformed)?
+        }
+        2 | 3 => {
+            out.resize(start + expected, 0);
+            let dest = out
+                .get_mut(start..)
+                .ok_or_else(|| Error::Malformed("LZ4 block".into()))?;
+            lz4_flex::block::decompress_into(packed, dest)
+                .map_err(|error| Error::Malformed(format!("LZ4 block: {error}")))?
+        }
         other => return Err(Error::Unsupported(format!("block compression {other}"))),
     };
-    if bytes.len() != expected {
+    if actual != expected {
         return Err(Error::Malformed(format!(
-            "block unpacked to {} bytes, expected {expected}",
-            bytes.len()
+            "block unpacked to {actual} bytes, expected {expected}",
         )));
     }
-    out.extend_from_slice(&bytes);
     Ok(())
 }
 
@@ -584,7 +649,7 @@ mod tests {
     }
 
     fn assert_round_trip(bundle: &Bundle) {
-        for compression in [Compression::None, Compression::Lz4] {
+        for compression in [Compression::None, Compression::Lz4, Compression::Lz4Dense] {
             let written = bundle.write(compression).unwrap();
             assert_eq!(written, bundle.write(compression).unwrap());
             let parsed = parse(&written).unwrap();
@@ -623,6 +688,48 @@ mod tests {
             parsed.contents(&parsed.files[0]),
             b"hello world world world!!!"
         );
+    }
+
+    #[test]
+    fn refuses_short_and_overlong_blocks() {
+        let lzma = [
+            0x5d, 0x0, 0x0, 0x80, 0x0, 0x0, 0x10, 0xe8, 0x3d, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x0,
+            0x0, 0x0,
+        ];
+        let lz4 = lz4_flex::block::compress(b"!!!");
+        for (kind, data) in [(0, b"!!!".as_slice()), (1, &lzma), (2, &lz4), (3, &lz4)] {
+            for wrong in [2, 4] {
+                assert!(unpack(data, wrong, kind, &mut vec![42; 7]).is_err());
+            }
+            assert!(unpack(&data[..2], 3, kind, &mut Vec::new()).is_err());
+        }
+    }
+
+    #[test]
+    fn dense_blocks_survive_long_distances_and_file_boundaries() {
+        let mut bytes = noise(65536);
+        bytes.extend_from_within(1..32769);
+        bytes.extend_from_within(0..32768);
+        bytes.extend_from_within(..);
+        let bundle = sample(7, PADDED, &[&bytes[..99], &bytes[99..]]);
+        let fast = bundle.write(Compression::Lz4).unwrap();
+        let dense = bundle.write(Compression::Lz4Dense).unwrap();
+        assert!(dense.len() <= fast.len());
+        assert_round_trip(&bundle);
+        assert_eq!(bundle.into_bytes(Compression::Lz4Dense).unwrap(), dense);
+    }
+
+    #[test]
+    fn dense_lz4_finds_short_repeats_in_otherwise_unrelated_records() {
+        let mut bytes = noise(LZ4_BLOCK);
+        for (index, record) in bytes.chunks_exact_mut(16).enumerate() {
+            record[..8].copy_from_slice(&(index as u64 % 137).to_le_bytes());
+        }
+        let bundle = sample(8, PADDED, &[&bytes]);
+        let fast = bundle.write(Compression::Lz4).unwrap();
+        let dense = bundle.write(Compression::Lz4Dense).unwrap();
+        assert!(dense.len() < fast.len());
+        assert_round_trip(&bundle);
     }
 
     #[test]

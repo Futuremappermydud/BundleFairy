@@ -56,7 +56,18 @@ load everywhere, it becomes a profile field.
 5. **Map the format,** such as saber descriptors and trails to `.whacker` metadata.
 6. **Write** the bundle, read it back, and check it before returning.
 
-Two targets exist so far:
+When the input is a bare bundle the engine keeps it unpacked from identification through
+conversion. To check resource references it reads just the relevant fields. It still walks
+the rest of each object, skipping fixed-size arrays in one checked read when the type tree
+proves their size and alignment. Texture conversion checks all faces and mips for alpha
+before encoding a block at a time. It keeps at most 4,096 source block references and their
+output offsets to reuse repeated encodings.
+
+The writer tries a second LZ4 encoding for moderately compressible chunks of bare bundles
+and keeps the smaller block. Bundles inside a ZIP use the fast encoder alone because
+smaller LZ4 blocks can make the final deflated archive larger.
+
+For example, these two profiles handle PC sources as follows.
 
 - `pc-birp-spi` changes only shaders. In a `.whacker` it replaces the Windows bundle and
   copies everything else.

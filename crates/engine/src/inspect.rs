@@ -36,7 +36,7 @@ pub fn inspect(input: &[u8], limits: &Limits) -> Result<Inspection> {
     if input.starts_with(Bundle::MAGIC) {
         return Ok(Inspection {
             container: Container::Bundle,
-            bundles: vec![inspect_bundle(None, input, limits)?],
+            bundles: vec![bundle_info(None, &Bundle::parse(input, limits)?)?],
         });
     }
     if input.starts_with(b"PK\x03\x04") {
@@ -56,7 +56,7 @@ fn inspect_archive(input: &[u8], limits: &Limits) -> Result<Inspection> {
         let bytes = read_entry(&mut entry, remaining)?;
         remaining -= bytes.len() as u64;
         if bytes.starts_with(Bundle::MAGIC) {
-            bundles.push(inspect_bundle(Some(path), &bytes, limits)?);
+            bundles.push(bundle_info(Some(path), &Bundle::parse(&bytes, limits)?)?);
         }
     }
     if bundles.is_empty() {
@@ -84,8 +84,7 @@ pub(crate) fn read_entry(entry: &mut impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn inspect_bundle(path: Option<String>, input: &[u8], limits: &Limits) -> Result<BundleInfo> {
-    let bundle = Bundle::parse(input, limits)?;
+pub(crate) fn bundle_info(path: Option<String>, bundle: &Bundle) -> Result<BundleInfo> {
     let file = bundle
         .files
         .iter()

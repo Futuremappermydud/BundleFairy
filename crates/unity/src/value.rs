@@ -160,11 +160,23 @@ fn missing(name: &str) -> Error {
 ///
 /// Memory use is bounded by `limits.max_unpacked_bytes`.
 pub fn read_value(tree: &TypeTree, bytes: &[u8], endian: Endian, limits: &Limits) -> Result<Value> {
+    read_fields(tree, bytes, endian, limits, |_| true)
+}
+
+/// Validate the entire object, but materialize only selected top-level fields.
+pub(crate) fn read_fields(
+    tree: &TypeTree,
+    bytes: &[u8],
+    endian: Endian,
+    limits: &Limits,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Value> {
     let mut reader = ValueReader {
         tree,
         input: EndianReader::new(bytes, endian),
         limits,
         used: 0,
+        keep: &keep,
     };
     let value = reader.value(0)?;
     match reader.input.inner.rest().len() {
@@ -181,6 +193,7 @@ struct ValueReader<'a> {
     input: EndianReader<'a>,
     limits: &'a Limits,
     used: u64,
+    keep: &'a dyn Fn(&str) -> bool,
 }
 
 // Recursion is bounded because type trees have a maximum depth.
@@ -190,6 +203,44 @@ impl ValueReader<'_> {
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.used = self.used.saturating_add(bytes as u64);
         self.limits.check_unpacked(self.used)
+    }
+
+    fn skip(&mut self, index: usize) -> Result<()> {
+        // Bound work even when elements take no bytes. A fixed-stride array
+        // (e.g. mesh vertices) only needs a single checked read.
+        self.charge(size_of::<(Arc<str>, Value)>())?;
+        let tree = self.tree;
+        let node = tree.node(index)?;
+        match node.kind {
+            Kind::Primitive(_) => {
+                self.input.take(node.byte_size as usize)?;
+            }
+            Kind::Bytes => {
+                let len = self.input.count()?;
+                self.input.take(len)?;
+            }
+            Kind::Array { element } => {
+                let count = self.input.count()?;
+                if let Some(stride) = tree.node(element)?.stride {
+                    let bytes = count
+                        .checked_mul(stride as usize)
+                        .ok_or_else(|| Error::Malformed("array size overflows".into()))?;
+                    self.input.take(bytes)?;
+                } else {
+                    for _ in 0..count {
+                        self.skip(element)?;
+                    }
+                }
+            }
+            Kind::Container | Kind::String | Kind::Map { .. } => self.skip(index + 1)?,
+            Kind::Struct | Kind::Pair => {
+                for child in tree.children(index) {
+                    self.skip(child)?;
+                }
+            }
+            Kind::Unsupported => return Err(unsupported(node)),
+        }
+        self.align(node)
     }
 
     fn value(&mut self, index: usize) -> Result<Value> {
@@ -229,7 +280,12 @@ impl ValueReader<'_> {
             Kind::Struct => {
                 let mut fields = Vec::new();
                 for child in tree.children(index) {
-                    fields.push((tree.node(child)?.name.clone(), self.value(child)?));
+                    let name = &tree.node(child)?.name;
+                    if index == 0 && !(self.keep)(name) {
+                        self.skip(child)?;
+                    } else {
+                        fields.push((name.clone(), self.value(child)?));
+                    }
                 }
                 Value::Struct(fields)
             }
@@ -493,6 +549,82 @@ mod tests {
         assert!(big.starts_with(b"\0\0\0\x05hello"));
         let again = read_value(&tree, &big, Endian::Big, &Limits::default()).unwrap();
         assert_eq!(again, value);
+    }
+
+    #[test]
+    fn reads_selected_fields_and_still_validates_skipped_data() {
+        let (tree, mut bytes) = (sample_tree(), sample_bytes());
+        let selected = |bytes: &[u8]| {
+            read_fields(&tree, bytes, Endian::Little, &Limits::default(), |name| {
+                name == "ids"
+            })
+        };
+        let value = selected(&bytes).unwrap();
+        assert!(value.get("props").is_none());
+        assert_eq!(value.get("ids"), read(&tree, &bytes).unwrap().get("ids"));
+        for end in 0..bytes.len() {
+            assert!(selected(&bytes[..end]).is_err());
+        }
+        bytes[9] = 1; // Non-zero padding in a skipped string.
+        assert!(matches!(selected(&bytes), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn skips_only_verified_fixed_size_arrays() {
+        let tree = tree(&[
+            (0, "Mesh", "Base", -1, 0),
+            (1, "Array", "points", -1, 0),
+            (2, "int", "size", 4, 0),
+            // The stride claimed by the file is wrong.
+            (2, "Point", "data", 1, 0),
+            (3, "int", "x", 4, 0),
+            (3, "int", "y", 4, 0),
+            (1, "int", "offset", 4, 0),
+        ]);
+        let limits = Limits {
+            max_unpacked_bytes: 1024,
+            ..Limits::default()
+        };
+        let mut bytes = 100i32.to_be_bytes().to_vec();
+        bytes.extend([0; 800]);
+        bytes.extend(42i32.to_be_bytes());
+        let selected =
+            |bytes: &[u8]| read_fields(&tree, bytes, Endian::Big, &limits, |name| name == "offset");
+        assert!(matches!(
+            read_value(&tree, &bytes, Endian::Big, &limits),
+            Err(Error::LimitExceeded(_))
+        ));
+        assert_eq!(
+            selected(&bytes).unwrap().get("offset"),
+            Some(&Value::I32(42))
+        );
+        assert!(selected(&bytes[..104]).is_err());
+        assert!(selected(&i32::MAX.to_be_bytes()).is_err());
+        assert!(selected(&(-1i32).to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn skipping_an_array_still_checks_padding_inside_each_element() {
+        let tree = tree(&[
+            (0, "Mesh", "Base", -1, 0),
+            (1, "Array", "points", -1, 0),
+            (2, "int", "size", 4, 0),
+            (2, "Point", "data", 4, 0),
+            (3, "bool", "visible", 1, ALIGN),
+            (1, "int", "offset", 4, 0),
+        ]);
+        let selected = |bytes: &[u8]| {
+            read_fields(&tree, bytes, Endian::Little, &Limits::default(), |name| {
+                name == "offset"
+            })
+        };
+        let mut bytes = [2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 0];
+        assert_eq!(
+            selected(&bytes).unwrap().get("offset"),
+            Some(&Value::I32(42))
+        );
+        bytes[10] = 42;
+        assert!(matches!(selected(&bytes), Err(Error::Unsupported(_))));
     }
 
     #[test]

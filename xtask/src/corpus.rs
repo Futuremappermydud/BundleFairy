@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -137,6 +138,7 @@ fn print_summary() {
 /// all of them.
 pub fn run(command: &str, only: &[&str]) -> Result<()> {
     let work: fn(&Asset, &[u8]) -> Result<()> = match command {
+        "bench" => return bench(only),
         "fetch" => return for_each(only, DOWNLOADS, fetch),
         "check" => check,
         "rewrite" => rewrite::save,
@@ -160,6 +162,44 @@ pub fn run(command: &str, only: &[&str]) -> Result<()> {
         serialized::print_summary();
     }
     result
+}
+
+/// Measure the engine alone, one conversion at a time so other workers
+/// cannot affect the timings or the process's peak resident size.
+fn bench(args: &[&str]) -> Result<()> {
+    let [target, only @ ..] = args else {
+        bail!("usage: cargo xtask corpus bench TARGET [ID or KIND...]");
+    };
+    let target = TargetProfile::by_id(target)?;
+    let assets = choose(assets()?, only)?;
+    let limits = Limits::default();
+    let (mut count, mut elapsed, mut bytes) = (0, Duration::ZERO, 0u64);
+    println!("id\tms\tinput_bytes\toutput_bytes\tresult");
+    for asset in assets {
+        let input = asset.read()?;
+        let start = Instant::now();
+        let result = bundle_fairy::convert(&input, target, &limits);
+        let took = start.elapsed();
+        let refusal = asset.refused.get(target.id).map(String::as_str);
+        let (size, status) = match expect(result, refusal).with_context(|| asset.id.to_string())? {
+            Some(output) => {
+                count += 1;
+                elapsed += took;
+                bytes += output.bytes.len() as u64;
+                let status = if input == output.bytes {
+                    "unchanged"
+                } else {
+                    "converted"
+                };
+                (output.bytes.len(), status)
+            }
+            None => (0, "refused"),
+        };
+        let ms = took.as_secs_f64() * 1000.0;
+        println!("{}\t{ms:.3}\t{}\t{size}\t{status}", asset.id, input.len());
+    }
+    eprintln!("{count} successful, including unchanged, in {elapsed:.3?}, {bytes} bytes");
+    Ok(())
 }
 
 pub fn assets() -> Result<Vec<Asset>> {

@@ -107,7 +107,7 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 
 ## What converts
 
-181 of the 202 assets convert to every target.
+On 2026-12-26, 182 of the 202 assets converted to every target.
 
 | Kind | SPI | Quest | PC URP | Quest URP |
 | --- | --- | --- | --- | --- |
@@ -115,14 +115,14 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 | `.whacker` | 14 of 14 | 14 | 14 | 14 |
 | Notes | 21 of 21 | 21 | 21 | 21 |
 | Platforms | 24 of 25 | 24 | 21 | 21 |
-| Avatars | 17 of 18 | 16 | 17 | 16 |
+| Avatars | 17 of 18 | 17 | 17 | 17 |
 | Vivify, PC | 10 of 12 | 6 | 7 | 4 |
 | Vivify, Quest | 0 of 5 | 5, unchanged | 0 | 0 |
 
 What converts to SPI also converts from there to SP, except two map bundles with geometry shaders
 (1446668609, 2608972127). An asset that is already made for a target comes back unchanged.
 
-The other 21 are refused for at least one target. The manifest lists each refusal with the first
+The other 20 are refused for at least one target. The manifest lists each refusal with the first
 reason found, and `cargo xtask corpus` fails if one changes. The 3D textures and the texture array
 below come after another reason, and were found by looking for them.
 
@@ -134,7 +134,6 @@ below come after another reason, and were found by looking for them.
 | Several graphics APIs, and program format 201609010 | 5016, 5033 | all but SP, which they are |
 | Several graphics APIs | the five Quest map bundles | Quest URP |
 | The `bfi` instruction, and a texture array | both PC bundles of map 51304 | Quest |
-| More than the default 1 GiB once unpacked | 5985 | Quest |
 | More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151 and three map bundles | URP |
 
 **Notes, platforms and avatars become a bare Android bundle.** Their shaders, textures and meshes
@@ -147,35 +146,90 @@ Vivify refuses one that does not match. Convert a bundle by itself and update `I
 the map another hash, because [SongCore](https://github.com/Kylemc1413/SongCore) computes it from
 `Info.dat` and the difficulty files.
 
+## Translation cost
+
+On 2026-12-26 we ran revisions 6 and 7 of the release CLI on all 202 pinned inputs for
+the two profiles below, alternating which ran first. Each conversion ran in a fresh
+process on an Apple M4 Pro with macOS and Rust 1.95.0. Time includes startup and file I/O.
+Peak RSS is the largest per-process resident set reported by `/usr/bin/time -l`. Other
+checks ran on the same machine, so timings and memory are approximate.
+
+| Profile | Common successes | Total time | Peak RSS | Total output |
+| --- | ---: | ---: | ---: | ---: |
+| `pc-birp-spi` | 191 | 92.7 → 43.3 s | 870 → 482 MiB | 1,089.3 → 1,032.8 MB |
+| `quest-birp-multiview` | 191 | 284.8 → 135.9 s | 1,455 → 658 MiB | 1,199.9 → 1,181.5 MB |
+
+These totals include 15 PC and 19 Quest inputs already suitable for their targets. Counting
+only inputs that needed translation, PC time fell from 85.8 to 41.0 seconds and Quest time
+from 276.7 to 130.6 seconds. Median peak RSS per input fell from 30.6 to 19.9 MiB for PC
+and from 53.4 to 31.3 MiB for Quest. Peak RSS rose for 17 individual inputs, each by less
+than 1 MiB. In a second run on the asset with the highest peak (5690), PC peak RSS went
+from 926 to 483 MiB and Quest from 1,758 to 659 MiB.
+
+Across all five profiles, 943 input and profile combinations succeeded in both revisions.
+Of these, 482 outputs were byte-identical and 461 shrank. None grew. Together they saved
+155.5 MB (3.0%). The smaller files matched their previous SHA-256 digests after unpacking
+and rewriting with the previous LZ4 encoder. All 943 reports matched apart from the
+translator revision. The same 65 combinations were refused in both revisions.
+
+Avatar 5985 now converts to both Quest profiles under the default 1 GiB limit. Expanding one
+mesh into a tree of values used to exceed that limit. Reading just the resource fields and
+checking the other data in place avoids the expansion. Its two new Quest results are excluded
+from the comparison. The selected fields matched a full decode across all 118,649 objects.
+
+Measured separately on the 216 original bundles, rewriting with denser LZ4 reduced the total
+from 1,244 MB to 1,167 MB (6.2%). Of those rewrites, 212 shrank and four were the same size.
+The originals together were only 653 MB. Changing a bundle from LZMA to independently
+readable LZ4 chunks can still make it larger. ZIP packages keep the fast LZ4 encoder because
+better compression inside the archive sometimes increased its final size.
+
+To time the engine on the pinned inputs, run the benchmark in release mode.
+
+```sh
+cargo run --quiet --release -p xtask -- corpus bench pc-birp-spi
+cargo run --quiet --release -p xtask -- corpus bench quest-birp-multiview 5985 7041
+```
+
+The benchmark checks each input hash, runs one conversion at a time and prints milliseconds,
+input bytes, output bytes and status per asset. It excludes file I/O from the timer, checks
+expected refusals and counts unchanged assets as successes. Omit the ids for the whole corpus
+or supply a kind such as `saber_saber`.
+
+For peak memory on macOS, build once with `cargo build --release -p xtask`, then run
+`/usr/bin/time -l target/release/xtask corpus bench quest-birp-multiview 5690`. Use one id
+per process to measure assets separately.
+
 ## Loading in Unity
 
-Measured with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor on macOS (Metal).
+Measured on 2026-12-26 with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor
+on macOS (Metal).
 
-- **Originals:** all 216 bundles load, and every prefab in them can be instantiated.
-- **Rewritten copies:** all 216 match their originals, both with LZ4 and without compression.
-- **Converted bundles:** all 1,530 load, and every prefab in them can be instantiated: 191 for SPI,
-  189 for SP, 302 for Quest, 354 from Quest back to PC, 198 for PC URP and 296 for Quest URP.
-- **Logged errors:** seven originals log errors: a platform (6781) and six map bundles. No converted
-  bundle logs one that its original does not.
+- All 216 original bundles loaded, and every prefab in them instantiated.
+- All 216 rewritten copies matched their originals, both with LZ4 and without compression.
+- All 1,548 bundles in the conversion outputs loaded and all 2,198 prefabs instantiated. The
+  harness loaded 191 for SPI, 189 for SP, 306 for Quest, 362 from Quest back to PC, 199 for
+  PC URP and 301 for Quest URP. It counted both halves of each output archive.
+- Seven originals logged errors, a platform (6781) and six map bundles. Seven loads from the
+  conversion outputs logged errors, all also seen in the corresponding originals.
 
 This does not show that they render. No shader runs its own code there, and scripts are missing,
 as expected without game code.
 
 ## Images
 
-Every distinct variant is drawn with made-up inputs before and after the conversion. See the
-[harness](../harness/README.md) for the rules and for what this leaves out.
+On 2026-12-26 the [standalone harness](../harness/README.md) drew distinct variants with
+made-up inputs before and after conversion. Its README explains the rules and omissions.
 
 | Conversion | Compared with | Variants | Match | Unstable | Other |
 | --- | --- | --- | --- | --- | --- |
 | SP or one eye to SPI | the original | 4,252 | 4,202 | 20 | 30 as Unity's |
 | SP to SPI and back | the original | 3,886 | 3,886 | | |
 | Unity's own SPI to SP | the original | 1,825 | 1,777 | 19 | 29 as Unity's |
-| PC to Quest | the PC original | 1,613 | 1,590 | 21 | 2 listed |
-| Quest to SPI | the Quest version | 1,489 | 1,465 | 21 | 3 listed |
-| Quest to SP | the Quest version | 1,489 | 1,465 | 21 | 3 listed |
-| Quest to PC, one eye | the Quest version | 1,487 | 1,464 | 21 | 2 listed |
-| PC to Quest and back to SPI | the PC original | 1,439 | 1,411 | 28 | |
+| PC to Quest | the PC original | 1,644 | 1,621 | 21 | 2 listed |
+| Quest to SPI | the Quest version | 1,520 | 1,496 | 21 | 3 listed |
+| Quest to SP | the Quest version | 1,520 | 1,496 | 21 | 3 listed |
+| Quest to PC, one eye | the Quest version | 1,518 | 1,495 | 21 | 2 listed |
+| PC to Quest and back to SPI | the PC original | 1,470 | 1,442 | 28 | |
 
 - **Unstable** variants differ, but so does the original from itself when its settings change by
   about as much as GPUs may round. In the first and third row that is at most 5 of some 9,000
@@ -184,7 +238,7 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   variants of its Poiyomi shaders those two differ in 1 to 3 pixels, by up to 0.01. There ours looks
   exactly like the one Unity made for the same mode.
 - **There and back** is the strictest test of the Quest translations, because one renderer draws
-  both versions. In 1,379 variants no pixel differs by more than 0.001, and in 32 fewer than 2% do.
+  both versions. In 1,410 variants no pixel differs by more than 0.001, and in 32 fewer than 2% do.
   The other 28 are the `StarNest` fractals (3976, 5656), by up to 0.05, and `NoteSimple` (7910),
   which hides pixels by noise.
 - **Listed** in the code are two fractals and one variant of `FresnelAdvanced` (7949), whose Quest
@@ -192,10 +246,10 @@ Every distinct variant is drawn with made-up inputs before and after the convers
   renderers. There and back, no pixel of `Custom/Fractal` (3976) differs by more than 0.001, and
   none of this pass of `StarNest` (5656) by more than 0.01.
 - **Left out:** 23 of Unity's own SPI variants (in 7919, 7928, 7976, 8122 and two map bundles) never
-  say which eye they draw, so they draw both into the left one's image. For Quest, 1,382 variants
+  say which eye they draw, so they draw both into the left one's image. For Quest, 1,406 variants
   with screen-space shadows are not drawn (counting duplicates), because Quest has none and we drop
   them on purpose.
-- **Unity's Quest shaders** exist for 126 of the 1,590 variants that match the PC original. Unity's
+- **Unity's Quest shaders** exist for 126 of the 1,621 variants that match the PC original. Unity's
   match it in 107 and differ in 19. In no variant does Unity's match and ours not.
 - **Double-wide originals:** above, each eye of an SP original has its own screen and grab textures.
   In the game they are halves of one. Drawn like that, 245 variants of 49 shaders look different,
@@ -235,8 +289,8 @@ half:
 - **Unity's own PC shaders:** 103 of 126 variants draw the same. The other 23 are in shaders whose
   Quest version by Unity differs too, so an asset's own PC bundle is always kept.
 
-Of the 183 assets without a Quest half, the 169 that convert to Quest go there and back. 163 make
-it. The other six are sabers from Unity 2021 or later.
+Of the 183 assets without a Quest half, 173 converted to Quest on 2026-12-26. Of those, 167
+converted back to both PC stereo modes. The other six are sabers from Unity 2021 or later.
 
 ## Sabers to whackers
 

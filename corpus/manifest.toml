@@ -882,10 +882,6 @@ license = "custom"
 md5 = "18e453b5ae8bb8980c56a44e164a74ea"
 url = "https://beatmods.com/files/5985/Nekomata Rin.avatar"
 
-[asset.refused]
-quest-birp-multiview = "unpacked size"
-quest-urp-multiview = "unpacked size"
-
 [[asset]]
 id = 6003
 name = "Round Ones"

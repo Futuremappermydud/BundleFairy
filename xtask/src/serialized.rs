@@ -123,9 +123,23 @@ fn check_file(input: &[u8]) -> Result<()> {
         let kind = file.object_type(object)?;
         let check = || -> Result<()> {
             let tree = kind.tree.as_ref().context("no type tree")?;
-            let value = file.read_object(object, &LIMITS)?;
+            let mut value = file.read_object(object, &LIMITS)?;
             let written = write_value(tree, &value, file.endian())?;
             ensure!(written == *object.data, "object changed in a round trip");
+            // A cross-platform conversion only needs these fields to check
+            // resource references. That read must fit the normal host limit
+            // even when expanding every vertex of a mesh would exceed it.
+            if let Value::Struct(fields) = &mut value {
+                let keep = |name: &str| {
+                    matches!(
+                        name,
+                        "m_StreamData" | "m_Resource" | "m_ExternalResources" | "m_TextureFormat"
+                    )
+                };
+                fields.retain(|(name, _)| keep(name));
+                let selected = file.read_fields(object, &Limits::default(), keep)?;
+                ensure!(value == selected, "selected fields differ from a full read");
+            }
             Ok(())
         };
         check().with_context(|| format!("object {} class {}", object.path_id, kind.class_id))?;

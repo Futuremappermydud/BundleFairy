@@ -11,7 +11,7 @@ use zip::ZipArchive;
 
 use crate::{corpus::Asset, serialized};
 
-/// Writes every bundle in an asset both ways, checks that reading it back
+/// Writes every bundle in an asset with all compression modes, checks that reading it back
 /// changes nothing, and returns the number of bundles.
 pub fn check(asset: &[u8]) -> Result<usize> {
     let bundles = bundles(asset)?;
@@ -63,7 +63,7 @@ pub fn save(asset: &Asset, bytes: &[u8]) -> Result<()> {
         let file = format!("{}-{index}.bundle", asset.id);
         fs::write(dir("original").join(&file), original)?;
         fs::write(dir("none").join(&file), bundle.write(Compression::None)?)?;
-        fs::write(dir("lz4").join(&file), bundle.write(Compression::Lz4)?)?;
+        fs::write(dir("lz4").join(&file), bundle.write(Compression::Lz4Dense)?)?;
     }
     Ok(())
 }
@@ -89,7 +89,7 @@ pub fn bundles(asset: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 fn check_bundle(input: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let old = Bundle::parse(input, &limits)?;
-    for compression in [Compression::None, Compression::Lz4] {
+    for compression in [Compression::None, Compression::Lz4, Compression::Lz4Dense] {
         let new = Bundle::parse(&old.write(compression)?, &limits)
             .with_context(|| format!("reading back {compression:?}"))?;
         let header = |bundle: &Bundle| {

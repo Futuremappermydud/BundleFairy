@@ -57,6 +57,8 @@ pub struct TypeTreeNode {
     /// Index of the first node after this one's descendants.
     end: usize,
     pub(crate) kind: Kind,
+    /// Verified size if the subtree is fixed-width and contains no padding.
+    pub(crate) stride: Option<u32>,
 }
 
 /// How a node's data is read, decided once from its name and children.
@@ -198,6 +200,7 @@ impl TypeTree {
                 name_offset,
                 end: count,
                 kind: Kind::Unsupported,
+                stride: None,
             });
         }
 
@@ -208,8 +211,20 @@ impl TypeTree {
         // Children come after their parent, so this sees them classified first.
         for index in (0..count).rev() {
             let kind = tree.classify(index);
+            // Only primitive sizes have been checked against their types.
+            // Derive all other strides from those, never from a claimed size.
+            let stride = match kind {
+                Kind::Primitive(_) => tree.nodes.get(index).map(|node| node.byte_size as u32),
+                Kind::Struct | Kind::Pair => tree.children(index).try_fold(0u32, |sum, child| {
+                    sum.checked_add(tree.nodes.get(child)?.stride?)
+                }),
+                _ => None,
+            };
             if let Some(node) = tree.nodes.get_mut(index) {
                 node.kind = kind;
+                if !node.is_aligned() {
+                    node.stride = stride;
+                }
             }
         }
         Ok(tree)

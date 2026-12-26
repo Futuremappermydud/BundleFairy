@@ -10,7 +10,7 @@ for a command line, a server, C# PC mods and C++ Quest mods.
 instanced (`pc-birp-spi`) and Quest (`quest-birp-multiview`, as `.whacker` files), in any
 direction. It also converts the bundles of notes, platforms, avatars and
 [Vivify](https://github.com/Aeroluna/Vivify) maps, but not yet into files that a Quest mod reads.
-Of the 202 real assets it is tested with, 178 convert to every target, and the rest are refused with
+Of the 202 real assets it is tested with, 182 convert to every target, and the rest are refused with
 a reason. Image tests draw their shaders before and after, but nothing has been checked in the game
 or on a headset yet. Experimental BiRP-to-URP conversion (`pc-urp-spi` and `quest-urp-multiview`)
 has only been loaded in Unity, not drawn. See [corpus findings](docs/corpus.md) for the details and

@@ -1,10 +1,10 @@
 //! Turns a Windows bundle into an Android one for Quest.
 
 use bundle_fairy_core::{Error, Limits, Pipeline, Platform, Report, Result};
-use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
+use bundle_fairy_unity::{BuildTarget, Bundle, SerializedFile};
 
 use crate::{
-    convert::IS_SERIALIZED,
+    convert::{IS_SERIALIZED, compression},
     data::{self, Resources},
     multiview, urp,
 };
@@ -14,13 +14,12 @@ const GLES3: u64 = 9;
 /// Converts a whole bundle. `name` replaces the name that the bundle gives
 /// itself.
 pub fn convert_bundle(
-    input: &[u8],
+    mut bundle: Bundle,
     name: Option<&str>,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
-    let mut bundle = Bundle::parse(input, limits)?;
     let mut rebuilt = Vec::new();
     let mut resources = Resources::default();
     for entry in &bundle.files {
@@ -51,7 +50,7 @@ pub fn convert_bundle(
     for (path, bytes) in rebuilt {
         bundle.replace(&path, bytes)?;
     }
-    let output = bundle.write(Compression::Lz4)?;
+    let output = bundle.into_bytes(compression(name))?;
     check(&output, pipeline, limits)?;
     Ok(output)
 }

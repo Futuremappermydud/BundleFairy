@@ -6,7 +6,7 @@ mod bc;
 mod crunch;
 mod etc2;
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap};
 
 use bundle_fairy_core::{Error, Limits, Result};
 
@@ -88,107 +88,167 @@ impl Source {
         }
     }
 
-    /// Decodes to RGBA.
-    fn decode(self, data: &[u8], width: usize, height: usize) -> Result<Vec<[u8; TEXEL]>> {
-        let two_channels = |channel: Self| {
-            let blocks = data.as_chunks::<16>().0.iter();
-            let (red, green): (Vec<_>, Vec<_>) = blocks
-                .map(|block| {
-                    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *block;
-                    ([a, b, c, d, e, f, g, h], [i, j, k, l, m, n, o, p])
-                })
-                .unzip();
-            let red = channel.decode(red.as_flattened(), width, height)?;
-            let green = channel.decode(green.as_flattened(), width, height)?;
-            let pixels = red.into_iter().zip(green);
-            Ok(pixels.map(|([r, ..], [g, ..])| [r, g, 0, 255]).collect())
-        };
-        let mut pixels = vec![0u32; width * height];
-        let result = match self {
-            Self::Bc5 => return two_channels(Self::Bc4),
-            Self::EacRg => return two_channels(Self::EacR),
-            Self::Bc1 => texture2ddecoder::decode_bc1a(data, width, height, &mut pixels),
-            Self::Bc2 => {
-                let data = four_colors(data);
-                texture2ddecoder::decode_bc2(&data, width, height, &mut pixels)
-            }
-            Self::Bc3 => {
-                let data = four_colors(data);
-                texture2ddecoder::decode_bc3(&data, width, height, &mut pixels)
-            }
-            Self::Bc4 => texture2ddecoder::decode_bc4(data, width, height, &mut pixels),
-            Self::Bc6h => texture2ddecoder::decode_bc6(data, width, height, &mut pixels, false),
-            Self::Bc7 => texture2ddecoder::decode_bc7(data, width, height, &mut pixels),
-            Self::Etc1 => texture2ddecoder::decode_etc1(data, width, height, &mut pixels),
-            Self::Etc2Rgb => texture2ddecoder::decode_etc2_rgb(data, width, height, &mut pixels),
-            Self::Etc2Rgba1 => {
-                texture2ddecoder::decode_etc2_rgba1(data, width, height, &mut pixels)
-            }
-            Self::Etc2Rgba8 => {
-                texture2ddecoder::decode_etc2_rgba8(data, width, height, &mut pixels)
-            }
-            Self::EacR => {
-                // The decoder's own function for this reads the indices in the
-                // wrong byte order, so take the block for alpha.
-                let blocks = data.as_chunks::<8>().0.iter();
-                let blocks: Vec<u8> = blocks.flat_map(|red| [*red, [0; 8]]).flatten().collect();
-                let result =
-                    texture2ddecoder::decode_etc2_rgba8(&blocks, width, height, &mut pixels);
-                for pixel in &mut pixels {
-                    let [.., red] = pixel.to_le_bytes();
-                    *pixel = u32::from_le_bytes([0, 0, red, 255]);
+    /// Decodes one whole block, including any pixels outside the image.
+    /// Only called on exact chunks of `block_bytes()`.
+    fn decode(self, data: &[u8]) -> Block {
+        use texture2ddecoder as decoder;
+        let mut pixels = [0xff00_0000; 16];
+        match self {
+            Self::Bc1 => decoder::decode_bc1a_block(data, &mut pixels),
+            Self::Bc2 => decoder::decode_bc2_block(&four_colors(data), &mut pixels),
+            Self::Bc3 => decoder::decode_bc3_block(&four_colors(data), &mut pixels),
+            Self::Bc4 => decoder::decode_bc4_block(data, &mut pixels),
+            Self::Bc5 => decoder::decode_bc5_block(data, &mut pixels),
+            Self::Bc6h => decoder::decode_bc6_block_unsigned(data, &mut pixels),
+            Self::Bc7 => decoder::decode_bc7_block(data, &mut pixels),
+            Self::Etc1 => decoder::decode_etc1_block(data, &mut pixels),
+            Self::Etc2Rgb => decoder::decode_etc2_rgb_block(data, &mut pixels),
+            Self::Etc2Rgba1 => decoder::decode_etc2_rgba1_block(data, &mut pixels),
+            Self::Etc2Rgba8 => decoder::decode_etc2_rgba8_block(data, &mut pixels),
+            Self::EacR | Self::EacRg => {
+                // The EAC decoder reads the indices in the wrong byte order.
+                // The ETC2 alpha decoder uses the same blocks and gets it right.
+                let mut green = [0; 16];
+                decoder::decode_etc2_a8_block(data, &mut pixels);
+                if self == Self::EacRg
+                    && let Some(second) = data.get(8..)
+                {
+                    decoder::decode_etc2_a8_block(second, &mut green);
                 }
-                result
+                for (pixel, g) in pixels.iter_mut().zip(green) {
+                    *pixel = 0xff00_0000 | (*pixel >> 24) << 16 | (g >> 24) << 8;
+                }
             }
-        };
-        result.map_err(|error| Error::Malformed(format!("texture: {error}")))?;
-        let pixels = pixels.into_iter().map(|pixel| {
+        }
+        pixels.map(|pixel| {
             let [b, g, r, a] = pixel.to_le_bytes();
             [r, g, b, a]
-        });
-        Ok(pixels.collect())
+        })
     }
 }
 
-/// Reorders the colour ends of DXT3 and DXT5 blocks.
-///
-/// In DXT1 their order selects a mode with only three colours. DXT3 and DXT5 do
-/// not have that mode, but the decoder uses it for them too.
-fn four_colors(data: &[u8]) -> Vec<u8> {
-    let mut data = data.to_vec();
-    for block in data.as_chunks_mut::<16>().0 {
-        let [.., a, b, c, d, i, j, k, l] = block;
-        let (first, second) = ([*a, *b], [*c, *d]);
-        match u16::from_le_bytes(first).cmp(&u16::from_le_bytes(second)) {
-            Ordering::Greater => {}
-            // All colours are the same.
-            Ordering::Equal => [*i, *j, *k, *l] = [0; 4],
-            Ordering::Less => {
-                ([*a, *b], [*c, *d]) = (second, first);
-                for indices in [i, j, k, l] {
-                    *indices ^= 0b0101_0101;
+type Block = [[u8; TEXEL]; 16];
+
+/// DXT3 and DXT5 always have four colours. The decoder also selects
+/// DXT1's three-colour mode for these, so reorder the ends first.
+fn four_colors(data: &[u8]) -> [u8; 16] {
+    let mut block = [0; 16];
+    block.copy_from_slice(data);
+    let [.., a, b, c, d, i, j, k, l] = &mut block;
+    let (first, second) = ([*a, *b], [*c, *d]);
+    match u16::from_le_bytes(first).cmp(&u16::from_le_bytes(second)) {
+        Ordering::Greater => {}
+        Ordering::Equal => [*i, *j, *k, *l] = [0; 4],
+        Ordering::Less => {
+            ([*a, *b], [*c, *d]) = (second, first);
+            for indices in [i, j, k, l] {
+                *indices ^= 0b0101_0101;
+            }
+        }
+    }
+    block
+}
+
+struct Level<'a> {
+    data: &'a [u8],
+    source: Source,
+    width: usize,
+    height: usize,
+}
+
+impl<'a> Level<'a> {
+    fn take(rest: &mut &'a [u8], source: Source, width: usize, height: usize) -> Result<Self> {
+        let blocks = width.div_ceil(4).checked_mul(height.div_ceil(4));
+        let (data, tail) = blocks
+            .and_then(|count| count.checked_mul(source.block_bytes()))
+            .and_then(|bytes| rest.split_at_checked(bytes))
+            .ok_or_else(|| Error::Malformed("truncated texture".into()))?;
+        *rest = tail;
+        Ok(Self {
+            data,
+            source,
+            width,
+            height,
+        })
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = (&'a [u8], usize, usize)> {
+        let across = self.width.div_ceil(4);
+        self.data
+            .chunks_exact(self.source.block_bytes())
+            .enumerate()
+            .map(move |(i, block)| (block, 4 * (i % across), 4 * (i / across)))
+    }
+
+    /// The encoder repeats the last row and column past an edge. Never
+    /// let padding pixels determine the format for the whole texture.
+    fn padded(&self, data: &[u8], x: usize, y: usize) -> Block {
+        let block = self.source.decode(data);
+        let (w, h) = (self.width - x, self.height - y);
+        if w >= 4 && h >= 4 {
+            return block;
+        }
+        std::array::from_fn(|i| {
+            let index = (i / 4).min(h - 1) * 4 + (i % 4).min(w - 1);
+            block.get(index).copied().unwrap_or_default()
+        })
+    }
+
+    fn has_alpha(&self) -> bool {
+        match self.source {
+            Source::Bc4
+            | Source::Bc5
+            | Source::EacR
+            | Source::EacRg
+            | Source::Etc1
+            | Source::Etc2Rgb => return false,
+            _ => {}
+        }
+        self.blocks().any(|(data, x, y)| {
+            if self.source == Source::Bc1
+                && let &[a, b, c, d, i, j, k, l] = data
+            {
+                let indices = u32::from_le_bytes([i, j, k, l]);
+                if u16::from_le_bytes([a, b]) > u16::from_le_bytes([c, d])
+                    || (indices & (indices >> 1) & 0x5555_5555) == 0
+                {
+                    return false;
+                }
+            }
+            self.padded(data, x, y).iter().any(|pixel| pixel[3] != 255)
+        })
+    }
+
+    fn decode_into(&self, output: &mut [[u8; TEXEL]]) {
+        for (data, x, y) in self.blocks() {
+            let block = self.source.decode(data);
+            let count = (self.width - x).min(4);
+            for (dy, row) in block.chunks_exact(4).take(self.height - y).enumerate() {
+                let start = (y + dy) * self.width + x;
+                if let (Some(dest), Some(src)) =
+                    (output.get_mut(start..start + count), row.get(..count))
+                {
+                    dest.copy_from_slice(src);
                 }
             }
         }
     }
-    data
 }
 
 /// Decodes one image to RGBA, in the order it is stored.
 pub fn to_rgba(
-    data: &[u8],
+    mut data: &[u8],
     source: Source,
     width: u32,
     height: u32,
     limits: &Limits,
 ) -> Result<Vec<[u8; TEXEL]>> {
-    limits.check_unpacked(u64::from(width) * u64::from(height) * TEXEL as u64)?;
-    let (width, height) = (width as usize, height as usize);
-    let bytes = width.div_ceil(4) * height.div_ceil(4) * source.block_bytes();
-    let data = data
-        .get(..bytes)
-        .ok_or_else(|| Error::Malformed("truncated texture".into()))?;
-    source.decode(data, width, height)
+    let count = u64::from(width) * u64::from(height);
+    limits.check_unpacked(count.saturating_mul(TEXEL as u64))?;
+    let level = Level::take(&mut data, source, width as usize, height as usize)?;
+    let mut pixels = vec![[0; TEXEL]; count as usize];
+    level.decode_into(&mut pixels);
+    Ok(pixels)
 }
 
 /// The result of [`to_etc2`] and [`to_bc`].
@@ -233,38 +293,77 @@ fn transcode(
     [opaque, transparent]: [Target; 2],
     limits: &Limits,
 ) -> Result<Converted> {
-    let mut levels = Vec::new();
-    let mut rest = data;
-    let mut has_alpha = false;
+    if layout.mips == 0 || layout.images == 0 {
+        return Err(Error::Malformed("texture has no levels".into()));
+    }
+    // Decide the format across all faces and mips before encoding any.
+    // A second walk over the compressed input avoids holding decoded levels.
+    let levels = || {
+        let mut rest = data;
+        (0..layout.images)
+            .flat_map(|_| 0..layout.mips)
+            .map(move |mip| {
+                let size = |full: u32| full.checked_shr(mip).unwrap_or(0).max(1) as usize;
+                Level::take(&mut rest, source, size(layout.width), size(layout.height))
+            })
+    };
+    let mut target = opaque;
     let mut unpacked = 0u64;
-    for _ in 0..layout.images {
-        for mip in 0..layout.mips {
-            let size = |full: u32| full.checked_shr(mip).unwrap_or(0).max(1) as usize;
-            let (width, height) = (size(layout.width), size(layout.height));
-            let blocks = width.div_ceil(4).checked_mul(height.div_ceil(4));
-            let bytes = blocks.and_then(|blocks| blocks.checked_mul(source.block_bytes()));
-            let (level, left) = bytes
-                .and_then(|bytes| rest.split_at_checked(bytes))
-                .ok_or_else(|| Error::Malformed("truncated texture".into()))?;
-            rest = left;
-            // The input bounds the output, but by a factor worth checking.
-            unpacked = unpacked.saturating_add((width * height * TEXEL) as u64);
-            limits.check_unpacked(unpacked)?;
-            let pixels = source.decode(level, width, height)?;
-            has_alpha |= pixels.iter().any(|pixel| pixel[3] != 255);
-            levels.push((pixels, width, height));
+    let mut used = 0;
+    for level in levels() {
+        let level = level?;
+        let pixels = (level.width as u64) * (level.height as u64);
+        unpacked = unpacked.saturating_add(pixels.saturating_mul(TEXEL as u64));
+        limits.check_unpacked(unpacked)?;
+        used += level.data.len();
+        if target != transparent && level.has_alpha() {
+            target = transparent;
         }
     }
-    if !rest.is_empty() {
+    if used != data.len() {
         return Err(Error::Malformed(format!(
             "{} bytes left after a texture",
-            rest.len()
+            data.len() - used
         )));
     }
-    let target = if has_alpha { transparent } else { opaque };
-    let mut output = Vec::new();
-    for (pixels, width, height) in levels {
-        encode(&pixels, width, height, target, &mut output);
+    let block_bytes = match target {
+        Target::Etc2Rgb | Target::EacR | Target::Bc1 | Target::Bc4 => 8,
+        Target::Etc2Rgba | Target::EacRg | Target::Bc3 | Target::Bc5 => 16,
+        Target::Rgba8 => 0,
+    };
+    let size = if target == Target::Rgba8 {
+        unpacked as usize
+    } else {
+        data.len() / source.block_bytes() * block_bytes
+    };
+    limits.check_unpacked(size as u64)?;
+    let mut output = Vec::with_capacity(size);
+    // Equal whole blocks encode identically. Keep offsets, not another
+    // copy of their pixels. Edges depend on the dimensions of their mip.
+    let mut known = HashMap::new();
+    for level in levels() {
+        let level = level?;
+        if target == Target::Rgba8 {
+            let start = output.len();
+            output.resize(start + level.width * level.height * TEXEL, 0);
+            if let Some(dest) = output.get_mut(start..) {
+                level.decode_into(dest.as_chunks_mut::<TEXEL>().0);
+            }
+            continue;
+        }
+        for (data, x, y) in level.blocks() {
+            if level.width - x >= 4 && level.height - y >= 4 {
+                if let Some(&offset) = known.get(data) {
+                    output.extend_from_within(offset..offset + block_bytes);
+                    continue;
+                }
+                if known.len() == 4096 {
+                    known.clear();
+                }
+                known.insert(data, output.len());
+            }
+            encode(&level.padded(data, x, y), target, &mut output);
+        }
     }
     Ok(Converted {
         target,
@@ -272,48 +371,28 @@ fn transcode(
     })
 }
 
-fn encode(
-    pixels: &[[u8; TEXEL]],
-    width: usize,
-    height: usize,
-    target: Target,
-    output: &mut Vec<u8>,
-) {
-    if target == Target::Rgba8 {
-        output.extend(pixels.as_flattened());
-        return;
+fn encode(block: &Block, target: Target, output: &mut Vec<u8>) {
+    let alpha = block.map(|pixel| pixel[3]);
+    let color = block.map(|[r, g, b, _]| [r, g, b]);
+    let red = block.map(|[r, ..]| r);
+    let green = block.map(|[_, g, ..]| g);
+    match target {
+        Target::Etc2Rgb | Target::EacR | Target::Bc1 | Target::Bc4 | Target::Rgba8 => {}
+        Target::Etc2Rgba => output.extend(etc2::encode_alpha(&alpha)),
+        Target::EacRg => output.extend(etc2::encode_alpha(&red)),
+        Target::Bc5 => output.extend(bc::encode_alpha(&red)),
+        Target::Bc3 => output.extend(bc::encode_alpha(&alpha)),
     }
-    for top in (0..height).step_by(4) {
-        for left in (0..width).step_by(4) {
-            // Blocks past the edge repeat the last row and column.
-            let block: [[u8; TEXEL]; 16] = std::array::from_fn(|index| {
-                let x = (left + index % 4).min(width - 1);
-                let y = (top + index / 4).min(height - 1);
-                pixels.get(y * width + x).copied().unwrap_or_default()
-            });
-            let alpha = block.map(|pixel| pixel[3]);
-            let color = block.map(|[r, g, b, _]| [r, g, b]);
-            let red = block.map(|[r, ..]| r);
-            let green = block.map(|[_, g, ..]| g);
-            match target {
-                Target::Etc2Rgb | Target::EacR | Target::Bc1 | Target::Bc4 | Target::Rgba8 => {}
-                Target::Etc2Rgba => output.extend(etc2::encode_alpha(&alpha)),
-                Target::EacRg => output.extend(etc2::encode_alpha(&red)),
-                Target::Bc5 => output.extend(bc::encode_alpha(&red)),
-                Target::Bc3 => output.extend(bc::encode_alpha(&alpha)),
-            }
-            output.extend(match target {
-                Target::Etc2Rgb | Target::Etc2Rgba => etc2::encode_color(&color),
-                // The same block as for alpha. EAC adds three bits of precision,
-                // which moves each level by less than half a step.
-                Target::EacR => etc2::encode_alpha(&red),
-                Target::Bc4 => bc::encode_alpha(&red),
-                Target::EacRg => etc2::encode_alpha(&green),
-                Target::Bc5 => bc::encode_alpha(&green),
-                Target::Bc1 | Target::Bc3 | Target::Rgba8 => bc::encode_color(&color),
-            });
-        }
-    }
+    output.extend(match target {
+        Target::Etc2Rgb | Target::Etc2Rgba => etc2::encode_color(&color),
+        // The same block as for alpha. EAC adds three bits of precision,
+        // which moves each level by less than half a step.
+        Target::EacR => etc2::encode_alpha(&red),
+        Target::Bc4 => bc::encode_alpha(&red),
+        Target::EacRg => etc2::encode_alpha(&green),
+        Target::Bc5 => bc::encode_alpha(&green),
+        Target::Bc1 | Target::Bc3 | Target::Rgba8 => bc::encode_color(&color),
+    });
 }
 
 #[cfg(test)]
@@ -367,6 +446,50 @@ mod tests {
         let alpha = pixels.map(|pixel| pixel >> 24);
         assert_eq!(alpha[..4], [0; 4]);
         assert_eq!(alpha[4..], [255; 12]);
+    }
+
+    #[test]
+    fn alpha_depends_on_all_faces_and_mips_but_never_padding() {
+        let limits = Limits::default();
+        // Two faces, 4x4 and 2x2. Pixel 15 of the last block is padding.
+        let mut data = [0u8; 32];
+        data[31] = 0xc0;
+        let convert =
+            |bytes: &[u8]| to_etc2(bytes, Source::Bc1, layout(4, 4, 2, 2), &limits).unwrap();
+        assert_eq!(convert(&data).target, Target::Etc2Rgb);
+        data[28] = 3; // Pixel 0 of the final mip is transparent.
+        let result = convert(&data);
+        assert_eq!(result.target, Target::Etc2Rgba);
+        assert_eq!(result.data.len(), 4 * 16);
+        let last = to_rgba(&result.data[48..], Source::Etc2Rgba8, 2, 2, &limits).unwrap();
+        assert_eq!(last[0][3], 0);
+    }
+
+    #[test]
+    fn identical_blocks_at_an_edge_repeat_only_visible_pixels() {
+        let limits = Limits::default();
+        let data = bc1(1).repeat(3);
+        let result = to_etc2(&data, Source::Bc1, layout(9, 4, 1, 1), &limits).unwrap();
+        assert_eq!(&result.data[..8], &result.data[8..16]);
+        let edge = to_etc2(&data[..8], Source::Bc1, layout(1, 4, 1, 1), &limits).unwrap();
+        assert_eq!(&result.data[16..], edge.data);
+        assert_ne!(&result.data[..8], edge.data);
+        let first = to_rgba(&data, Source::Bc1, 9, 4, &limits).unwrap();
+        let raw = to_rgba8(&data, Source::Bc1, layout(9, 4, 1, 1), &limits).unwrap();
+        assert_eq!(raw.data, first.as_flattened());
+        for row in first.chunks_exact(9) {
+            assert_eq!(row[..4], row[4..8]);
+            assert_eq!(row[0], row[8]);
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_or_empty_layouts_without_allocating_pixels() {
+        let limits = Limits::default();
+        assert!(to_rgba(&[], Source::Bc1, u32::MAX, u32::MAX, &limits).is_err());
+        for layout in [layout(4, 4, 0, u32::MAX), layout(u32::MAX, u32::MAX, 1, 1)] {
+            assert!(to_etc2(&[], Source::Bc3, layout, &limits).is_err());
+        }
     }
 
     #[test]

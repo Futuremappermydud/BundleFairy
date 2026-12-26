@@ -56,7 +56,9 @@ pub fn check(
     };
     for object in &file.objects {
         let class = file.object_type(object)?.class_id;
-        let value = file.read_object(object, limits)?;
+        let value = file.read_fields(object, limits, |field| {
+            stream_field(field) || field == "m_TextureFormat"
+        })?;
         if let Some(stream) = Stream::of(&value)? {
             stream.read(bundle)?;
         }
@@ -101,6 +103,10 @@ const STREAMS: [(&str, [&str; 3]); 3] = [
     ("m_Resource", ["m_Source", "m_Offset", "m_Size"]),
     ("m_ExternalResources", ["m_Source", "m_Offset", "m_Size"]),
 ];
+
+fn stream_field(name: &str) -> bool {
+    STREAMS.iter().any(|(field, _)| *field == name)
+}
 
 /// Where an object keeps data outside the serialized file.
 struct Stream {
@@ -170,12 +176,24 @@ pub fn convert(
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
 ) -> Result<()> {
-    for object in file.objects.clone() {
-        let class = file.object_type(&object)?.class_id;
+    for index in 0..file.objects.len() {
+        let object = file
+            .objects
+            .get(index)
+            .ok_or_else(|| Error::Malformed("missing object".into()))?;
+        let class = file.object_type(object)?.class_id;
         if OTHER_TEXTURES.contains(&class) {
             return Err(Error::Unsupported(format!("texture of class {class}")));
         }
-        let mut value = file.read_object(&object, limits)?;
+        // Most objects need only their stream reference. Avoid building a
+        // Value for every vertex in a mesh or every field of a shader.
+        let edit = [TEXTURE_2D, CUBEMAP, VIDEO].contains(&class)
+            || (class == ASSET_BUNDLE && name.is_some());
+        let mut value = if edit {
+            file.read_object(object, limits)?
+        } else {
+            file.read_fields(object, limits, stream_field)?
+        };
         let mut changed = false;
         if class == ASSET_BUNDLE
             && let Some(name) = name
@@ -239,6 +257,12 @@ pub fn convert(
         if let (Some(stream), Some(old)) = (&stream, streamed) {
             let data = data.as_deref().unwrap_or(old);
             let offset = resources.push(&stream.path, data, limits)?;
+            if !edit {
+                if offset == stream.offset {
+                    continue;
+                }
+                value = file.read_object(object, limits)?;
+            }
             let place = value.field_mut(stream.field)?;
             let [_, offset_name, size_name] = stream.names;
             let too_large = |_| Error::Unsupported("resource file is too large".into());
