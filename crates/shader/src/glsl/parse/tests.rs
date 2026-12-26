@@ -463,3 +463,19 @@ fn unknown_qualifiers_types_and_functions_are_unsupported() {
         ));
     }
 }
+
+#[test]
+fn programs_with_more_stages_are_unsupported() {
+    let pair = source("void main(){gl_Position=vec4(0.);}", fragment(), 310);
+    assert!(parse(&pair, &Limits::default()).is_ok());
+    for stage in ["HULL", "DOMAIN", "GEOMETRY"] {
+        let more = format!("{pair}#ifdef {stage}\n#version 310 es\nvoid main(){{}}\n#endif\n");
+        assert!(
+            matches!(
+                parse(&more, &Limits::default()),
+                Err(Error::Unsupported(reason)) if reason == "tessellation and geometry stages in GLSL"
+            ),
+            "{stage}"
+        );
+    }
+}

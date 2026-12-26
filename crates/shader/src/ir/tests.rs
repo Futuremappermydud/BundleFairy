@@ -4,6 +4,9 @@
 use bundle_fairy_core::Error;
 
 use super::*;
+
+mod stages;
+
 use crate::{
     dxbc::{
         self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout, SignatureSemantic,
@@ -314,7 +317,12 @@ fn frame(member: MemberLayout) -> BufferLayout {
 }
 
 fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
-    lower(&StageInput {
+    lower(&described(container))
+}
+
+/// Names the matrix that [`vertex`] multiplies by.
+fn described(container: &[u8]) -> StageInput<'_> {
+    StageInput {
         container,
         buffers: vec![frame(MemberLayout {
             name: "unity_MatrixVP".into(),
@@ -326,7 +334,7 @@ fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
         })],
         resources: Vec::new(),
         projections: &["unity_MatrixVP"],
-    })
+    }
 }
 
 /// Copies `r0` to the second output. `component` picks what it repeats.
@@ -342,18 +350,10 @@ fn export(component: Component) -> Instruction {
 
 fn fragment() -> Module {
     Module {
-        stage: Stage::Pixel,
         inputs: vec![varying("TEXCOORD")],
         outputs: vec![varying("SV_TARGET")],
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
         body: vec![assign(Expr::read(Place::Input(0), FLOAT4))],
-        uses_clip_space: false,
-        is_direct3d_position: false,
+        ..Module::new(Stage::Pixel)
     }
 }
 
@@ -584,6 +584,31 @@ fn sampling(name: &str, shape: TextureShape, mode: SampleMode) -> Module {
     let sample = Expr::new(Scalar::Float, result, ExprKind::Sample(Box::new(sample)));
     module.body = vec![assign(if shadow { sample.splat(4) } else { sample })];
     module
+}
+
+#[test]
+fn a_stage_has_no_more_textures_than_every_device_allows() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let options = Options {
+        es31: false,
+        multiview: false,
+    };
+    for (count, fits) in [(16, true), (17, false)] {
+        let mut pixel = sampling("_Tex0", TextureShape::D2, SampleMode::Implicit);
+        let first = pixel.textures[0].clone();
+        pixel.textures.extend((1..count).map(|number| Texture {
+            name: format!("_Tex{number}"),
+            ..first.clone()
+        }));
+        let result = glsl::write(&vertex, &pixel, options);
+        assert_eq!(result.is_ok(), fits, "{count} textures");
+        if let Err(error) = result {
+            assert!(
+                error.to_string().contains("more than 16 textures"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

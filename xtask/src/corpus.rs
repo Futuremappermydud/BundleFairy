@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     fs,
+    io::{Cursor, Read},
     path::PathBuf,
     process::Command,
     sync::{
@@ -21,6 +22,7 @@ use bundle_fairy_unity::Bundle;
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use toml::value::Datetime;
+use zip::ZipArchive;
 
 use crate::{convert, pc, quest, rewrite, serialized, urp};
 
@@ -28,6 +30,8 @@ use crate::{convert, pc, quest, rewrite, serialized, urp};
 const WORKERS: usize = 8;
 /// Fewer, so as not to burden the sites that host the assets.
 const DOWNLOADS: usize = 4;
+/// The largest bundle to take out of a map.
+const MAX_BUNDLE: u64 = 512 << 20;
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -45,6 +49,8 @@ pub struct Asset {
     rendering: String,
     md5: String,
     url: String,
+    /// The bundle's name, if `url` is the zip of a whole map.
+    inside: Option<String>,
     /// The BeatSaver key of the map that a bundle belongs to.
     map: Option<String>,
     /// Part of the reason why it cannot be converted, by target.
@@ -274,13 +280,32 @@ fn fetch(asset: &Asset) -> Result<()> {
     }
     let path = asset.path();
     fs::create_dir_all(path.with_file_name(""))?;
+    let download = match asset.inside {
+        Some(_) => path.with_extension("zip"),
+        None => path.clone(),
+    };
     let status = Command::new("curl")
         .args(["-sSfLg", "--max-time", "300", "--retry", "2", "-o"])
-        .arg(&path)
+        .arg(&download)
         .arg(escape(&asset.url))
         .status()?;
     ensure!(status.success(), "curl failed with {status}");
+    if let Some(name) = &asset.inside {
+        let bundle = unzip(&fs::read(&download)?, name, MAX_BUNDLE);
+        fs::remove_file(&download)?;
+        fs::write(&path, bundle?)?;
+    }
     asset.read().map(drop)
+}
+
+/// One file out of a zip, if it is no larger than `limit`.
+fn unzip(archive: &[u8], name: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(archive))?;
+    let file = archive.by_name(name).with_context(|| name.to_owned())?;
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "{name} is over {limit} bytes");
+    Ok(data)
 }
 
 fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
@@ -430,6 +455,20 @@ mod tests {
         assert!(count(&["note_bloq"]).unwrap() > 1);
         let error = count(&["7041", "note_blok"]).unwrap_err().to_string();
         assert!(error.contains("note_blok"), "{error}");
+    }
+
+    #[test]
+    fn takes_one_bundle_out_of_a_map() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in [("Info.dat", b"{}".as_slice()), ("a.vivify", b"bundle")] {
+            zip.start_file(name, options).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+        }
+        let archive = zip.finish().unwrap().into_inner();
+        assert_eq!(unzip(&archive, "a.vivify", 6).unwrap(), b"bundle");
+        assert!(unzip(&archive, "a.vivify", 5).is_err(), "too large");
+        assert!(unzip(&archive, "b.vivify", 6).is_err());
     }
 
     #[test]

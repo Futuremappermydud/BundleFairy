@@ -31,6 +31,9 @@ using S = const char *;
 static void *el, *gl;
 static E display;
 static bool realMv = false, es31 = false;
+// Apple's own OpenGL, which has geometry and tessellation stages but no
+// multiview, storage buffers or OpenGL ES.
+static bool desktop = false;
 #define FN(ret, n, args)                                                       \
   using n##T = ret(*) args;                                                    \
   static n##T n
@@ -112,15 +115,21 @@ FN(void, glDeleteBuffers, (I, const U *));
 FN(void, glDeleteTextures, (I, const U *));
 FN(void, glDeleteVertexArrays, (I, const U *));
 FN(void, glDeleteFramebuffers, (I, const U *));
+FN(void, glFramebufferTexture, (U, U, U, I));
+FN(void, glPatchParameteri, (U, I));
 static void *lookup(void *a, void *b, const char *n) {
   void *p = dlsym(a, n);
   return p ? p : dlsym(b, n);
 }
-static bool load(const std::string &dir, bool direct = false) {
+static bool load(const std::string &dir, const std::string &backend) {
+  bool direct = backend == "direct";
+  desktop = backend == "opengl";
   std::string ep = dir +
                    (direct ? "/libswiftshader_libEGL.dylib" : "/libEGL.dylib"),
               gp = dir + (direct ? "/libswiftshader_libGLESv2.dylib"
                                  : "/libGLESv2.dylib");
+  if (desktop)
+    ep = gp = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
   el = dlopen(ep.c_str(), RTLD_NOW | RTLD_LOCAL);
   gl = dlopen(gp.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!el || !gl) {
@@ -135,13 +144,18 @@ static bool load(const std::string &dir, bool direct = false) {
     std::cerr << "missing " #x "\n";                                           \
     return false;                                                              \
   }
-  L(eglGetDisplay);
-  L(eglGetProcAddress);
-  L(eglInitialize);
-  L(eglBindAPI);
-  L(eglChooseConfig);
-  L(eglCreateContext);
-  L(eglMakeCurrent);
+  if (desktop) {
+    L(glFramebufferTexture);
+    L(glPatchParameteri);
+  } else {
+    L(eglGetDisplay);
+    L(eglGetProcAddress);
+    L(eglInitialize);
+    L(eglBindAPI);
+    L(eglChooseConfig);
+    L(eglCreateContext);
+    L(eglMakeCurrent);
+  }
   L(glGetString);
   L(glGetIntegerv);
   L(glGetError);
@@ -279,6 +293,22 @@ static bool context(E d) {
             << " max_views=" << views << "\n";
   return true;
 }
+static bool desktopContext() {
+  auto choose =
+      (I(*)(const I *, E *, I *))lookup(gl, el, "CGLChoosePixelFormat");
+  auto create = (I(*)(E, E, E *))lookup(gl, el, "CGLCreateContext");
+  auto use = (I(*)(E))lookup(gl, el, "CGLSetCurrentContext");
+  // kCGLPFAOpenGLProfile, kCGLOGLPVersion_GL4_Core.
+  I attributes[] = {99, 0x4100, 0}, count = 0;
+  E format = nullptr, made = nullptr;
+  if (!choose || !create || !use || choose(attributes, &format, &count) ||
+      !format || create(format, nullptr, &made) || use(made))
+    return false;
+  glEnable(0x884F); // Seamless cube maps, which OpenGL ES always has.
+  std::cout << "GL_VERSION=" << glGetString(0x1F02)
+            << "\nGL_RENDERER=" << glGetString(0x1F01) << "\n";
+  return true;
+}
 static std::string read(const std::string &p) {
   std::ifstream f(p);
   std::stringstream s;
@@ -374,38 +404,142 @@ static U shader(U ty, std::string s, const std::string &label, bool &ok) {
   }
   return h;
 }
+static bool hasStage(const std::string &src, const char *stage) {
+  return !extract(src, stage).empty();
+}
+// Writes a stage for desktop OpenGL 4.1, which has all of the language that
+// Unity's programs use, but no extensions and no bindings in the text.
+static std::string forDesktop(std::string s) {
+  static const std::regex version(
+      R"(^[ \t]*#[ \t]*version[ \t]+3[0-2]0[ \t]+es\b)", std::regex::multiline);
+  static const std::regex extension(R"(^[ \t]*#[ \t]*extension\b[^\r\n]*)",
+                                    std::regex::multiline);
+  s = std::regex_replace(s, version, "#version 410 core");
+  return std::regex_replace(s, extension, "");
+}
+// Apple's driver ignores gl_Layer when a geometry stage follows tessellation.
+// So pass the layer on instead, and draw only what is for the wanted one.
+static bool filtersLayers(const std::string &src) {
+  return desktop && hasStage(src, "GEOMETRY") && hasStage(src, "HULL");
+}
+static void filterLayers(std::string &geometry, std::string &fragment) {
+  static const std::regex layer(R"(\bgl_Layer\b)"), start(R"(#version[^\n]*\n)"),
+      body(R"(\bvoid\s+main\s*\(\s*(void)?\s*\)\s*\{)");
+  // One that never picks a layer draws into the first.
+  bool picks = std::regex_search(geometry, layer);
+  std::string own = picks ? "bf_layer" : "0";
+  std::string in = picks ? "layout(location = 24) flat in int bf_layer;\n" : "";
+  if (picks) {
+    geometry = std::regex_replace(geometry, layer, "bf_layer");
+    geometry = std::regex_replace(
+        geometry, start, "$&layout(location = 24) flat out int bf_layer;\n",
+        std::regex_constants::format_first_only);
+  }
+  fragment = std::regex_replace(fragment, start,
+                                "$&uniform int bf_wanted;\n" + in,
+                                std::regex_constants::format_first_only);
+  fragment = std::regex_replace(fragment, body,
+                                "$&\nif (" + own + " != bf_wanted) discard;\n",
+                                std::regex_constants::format_first_only);
+}
+// It also runs those programs on the CPU up to the geometry stage, where its
+// sine is wrong by up to 0.001. Shaders that multiply it by thousands to get
+// random numbers then draw something else. So bring one that is as good as the
+// GPU's: reduce to a turn around 0, fold to half of one, and use the series.
+static void bringSines(std::string &s) {
+  static const std::regex call(R"(\b(sin|cos)[ \t]*\()"),
+      start(R"(#version[^\n]*\n)");
+  static const char *own = R"(float bf_series(float x) {
+  x = x > 1.5707963 ? 3.1415927 - x : x < -1.5707963 ? -3.1415927 - x : x;
+  float y = x * x;
+  return x + x * y * (-1.6666667e-1 + y * (8.3333333e-3 + y * (-1.9841270e-4 +
+      y * (2.7557319e-6 - y * 2.5052108e-8))));
+}
+float bf_turn(float x) {
+  float turns = roundEven(x * 0.15915494);
+  precise float left = x - turns * 6.28125;
+  left -= turns * 1.9353072e-3;
+  return left;
+}
+float bf_sin(float x) { return bf_series(bf_turn(x)); }
+float bf_cos(float x) { return bf_series(bf_turn(x) + 1.5707963); }
+#define BF_EACH(f) \
+  vec2 f(vec2 v) { return vec2(f(v.x), f(v.y)); } \
+  vec3 f(vec3 v) { return vec3(f(v.x), f(v.y), f(v.z)); } \
+  vec4 f(vec4 v) { return vec4(f(v.x), f(v.y), f(v.z), f(v.w)); }
+BF_EACH(bf_sin)
+BF_EACH(bf_cos)
+)";
+  if (!std::regex_search(s, call))
+    return;
+  s = std::regex_replace(s, call, "bf_$1(");
+  std::smatch version;
+  if (std::regex_search(s, version, start))
+    s.insert((size_t)(version.position() + version.length()), own);
+}
 static U program(const std::string &src, const std::string &label, bool emulate,
                  bool &ok) {
+  struct Stage {
+    U type;
+    std::string text;
+  };
+  std::vector<Stage> stages;
   std::string v = extract(src, "VERTEX"), f = extract(src, "FRAGMENT");
   if (v.empty() || f.empty()) {
     std::cerr << label << " missing stage\n";
     ok = false;
     return 0;
   }
-  if (!es31 && (v.find("#version 310 es") != v.npos ||
-                f.find("#version 310 es") != f.npos)) {
+  if (!es31 && !desktop &&
+      (v.find("#version 310 es") != v.npos ||
+       f.find("#version 310 es") != f.npos)) {
     ok = false;
     std::cerr << label << " skipped: ES 3.1 unavailable\n";
     return 0;
   }
+  stages.push_back({0x8B31, v});
+  const std::pair<U, const char *> others[] = {
+      {0x8E88, "HULL"}, {0x8E87, "DOMAIN"}, {0x8DD9, "GEOMETRY"}};
+  for (auto &[type, name] : others) {
+    std::string text = extract(src, name);
+    if (!text.empty())
+      stages.push_back({type, text});
+  }
+  stages.push_back({0x8B30, f});
+  if (stages.size() > 2 && !desktop) {
+    ok = false;
+    std::cerr << label << " " << (stages.size() - 2)
+              << " more stages: this needs --backend opengl\n";
+    return 0;
+  }
   auto fix = [](std::string &s) {
-    if (s.find("#version 300 es") == s.npos)
+    if (s.find("#version 300 es") == s.npos && !desktop)
       return;
     const std::string define = "#define UNITY_SUPPORTS_UNIFORM_LOCATION 1";
     size_t p = s.find(define);
     if (p != s.npos)
       s[p + define.size() - 1] = '0';
   };
-  fix(v);
-  fix(f);
-  if (emulate) {
-    v = emu(v);
-    f = emu(f);
+  for (auto &stage : stages) {
+    fix(stage.text);
+    if (emulate || desktop)
+      stage.text = emu(stage.text);
+    if (desktop)
+      stage.text = forDesktop(stage.text);
   }
-  U a = shader(0x8B31, v, label, ok), b = shader(0x8B30, f, label, ok),
-    p = glCreateProgram();
-  glAttachShader(p, a);
-  glAttachShader(p, b);
+  // The last two are the geometry and fragment stages.
+  if (filtersLayers(src)) {
+    filterLayers(stages.end()[-2].text, stages.back().text);
+    for (auto &stage : stages)
+      if (stage.type != 0x8B30)
+        bringSines(stage.text);
+  }
+  U p = glCreateProgram();
+  for (auto &stage : stages) {
+    U made = shader(stage.type, stage.text, label, ok);
+    glAttachShader(p, made);
+    glDeleteShader(made); // Once the program is gone.
+  }
   glLinkProgram(p);
   I linked = 0;
   glGetProgramiv(p, 0x8B82, &linked);
@@ -417,8 +551,6 @@ static U program(const std::string &src, const std::string &label, bool emulate,
     std::cerr << label << " link: " << z.substr(0, n) << "\n";
     ok = false;
   }
-  glDeleteShader(a);
-  glDeleteShader(b);
   return p;
 }
 struct Attr {
@@ -513,7 +645,7 @@ static void validateBindings(U program, const Draw &draw, bool emulation) {
                        name.data());
     std::string full = name.substr(0, used), base = full;
     if (glGetUniformLocation(program, full.c_str()) < 0 ||
-        (emulation && full == "bf_view_id"))
+        (emulation && full == "bf_view_id") || full == "bf_wanted")
       continue;
     if (base.size() >= 3 && base.substr(base.size() - 3) == "[0]")
       base.resize(base.size() - 3);
@@ -666,7 +798,7 @@ static std::vector<F> run(Draw &d, const std::string &name, bool emulation) {
     I loc = glGetUniformLocation(p, t.name.c_str());
     if (loc < 0)
       continue;
-    bool halfFloat = t.filter == "linear" &&
+    bool halfFloat = !desktop && t.filter == "linear" &&
                      (t.format == "RGBA32F" || t.format == "R32F") &&
                      !has(glGetString(0x1F03), "GL_OES_texture_float_linear");
     if (halfFloat)
@@ -724,8 +856,18 @@ static std::vector<F> run(Draw &d, const std::string &name, bool emulation) {
     unit++;
   }
   checkGl("resource upload");
+  // What the geometry stage takes in, as Direct3D's renderer does it too.
+  const bool geometry = desktop && hasStage(d.src, "GEOMETRY"),
+             patches = desktop && hasStage(d.src, "HULL");
+  I primitive = 4;
+  if (patches) {
+    glPatchParameteri(0x8E72, 3);
+    primitive = 0xE;
+  } else if (geometry)
+    glGetProgramiv(p, 0x8917, &primitive);
   const int eyes = d.mv ? 2 : 1;
-  const bool layered = d.mv && !emulation;
+  const bool filtered = filtersLayers(d.src);
+  const bool layered = d.mv && !emulation && !filtered;
   glActiveTexture(0x84C0 + unit);
   U color = objects.texture(), depth = objects.texture();
   glBindTexture(0x8C1A, color);
@@ -734,13 +876,20 @@ static std::vector<F> run(Draw &d, const std::string &name, bool emulation) {
   glTexImage3D(0x8C1A, 0, 0x8CAC, d.w, d.h, eyes, 0, 0x1902, 0x1406, nullptr);
   glGenFramebuffers(1, &objects.fb);
   glBindFramebuffer(0x8D40, objects.fb);
-  auto attach = (void (*)(U, U, U, I, I, I))eglGetProcAddress(
-      "glFramebufferTextureMultiviewOVR");
+  // The geometry stage picks the layer itself.
+  auto attach = [&](U point, U texture) {
+    if (geometry)
+      return glFramebufferTexture(0x8D40, point, texture, 0);
+    static auto views = (void (*)(U, U, U, I, I, I))eglGetProcAddress(
+        "glFramebufferTextureMultiviewOVR");
+    views(0x8D40, point, texture, 0, 0, eyes);
+  };
   auto draw = [&] {
     checkGl("attachment setup");
     checkFramebuffer();
     glClear(0x4100);
-    glDrawElementsInstanced(4, (I)d.idx.size(), 0x1405, nullptr, d.instances);
+    glDrawElementsInstanced((U)primitive, (I)d.idx.size(), 0x1405, nullptr,
+                            d.instances);
     checkGl("draw");
   };
   glViewport(0, 0, d.w, d.h);
@@ -755,8 +904,8 @@ static std::vector<F> run(Draw &d, const std::string &name, bool emulation) {
   glClearDepthf(d.depth);
   glClearColor(d.clear[0], d.clear[1], d.clear[2], d.clear[3]);
   if (layered) {
-    attach(0x8D40, 0x8CE0, color, 0, 0, eyes);
-    attach(0x8D40, 0x8D00, depth, 0, 0, eyes);
+    attach(0x8CE0, color);
+    attach(0x8D00, depth);
     draw();
     glFramebufferTextureLayer(0x8D40, 0x8D00, 0, 0, 0);
   }
@@ -771,6 +920,8 @@ static std::vector<F> run(Draw &d, const std::string &name, bool emulation) {
         if (loc >= 0)
           glUniform1ui(loc, (U)eye);
       }
+      if (filtered)
+        glUniform1i(glGetUniformLocation(p, "bf_wanted"), eye);
       draw();
     }
     checkFramebuffer();
@@ -916,11 +1067,14 @@ static int jobs(const std::string &path, bool compileOnly,
   std::string line, error;
   auto finish = [&] {
     std::string label = "draw " + std::to_string(++number);
-    bool em = d.mv && (forceEmulation || !realMv);
+    bool layered = desktop && hasStage(d.src, "GEOMETRY");
+    bool em = d.mv && !layered && (forceEmulation || !realMv);
     std::cout << label << " mode="
-              << (em     ? "emulated"
-                  : d.mv ? "real_multiview"
-                         : "single_eye")
+              << (em        ? "emulated"
+                  : !d.mv   ? "single_eye"
+                  : !layered ? "real_multiview"
+                  : filtersLayers(d.src) ? "filtered_layers"
+                                         : "layered_geometry")
               << "\n";
     try {
       if (!error.empty())
@@ -1013,7 +1167,7 @@ static int compileDir(const std::string &dir, bool emuMode) {
     std::string src = read(dir + "/" + n);
     bool is31 = src.find("#version 310 es") != src.npos;
     bool mv = src.find("GL_OVR_multiview2") != src.npos;
-    if (is31 && !es31) {
+    if (is31 && !es31 && !desktop) {
       std::cout << n << " SKIPPED_ES31\n";
       skipped++;
       continue;
@@ -1049,7 +1203,8 @@ static int compileDir(const std::string &dir, bool emuMode) {
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::cerr
-        << "usage: Runner LIBDIR [--backend vulkan|metal|direct|default] "
+        << "usage: Runner LIBDIR "
+           "[--backend vulkan|metal|direct|default|opengl] "
            "[--emulate] (--probe|--compile-dir DIR|--compile-only JOB|JOB)\n";
     return 2;
   }
@@ -1069,10 +1224,11 @@ int main(int argc, char **argv) {
   }
   if (index >= argc)
     return 2;
-  if (!load(dir, backend == "direct"))
+  if (!load(dir, backend))
     return 2;
-  auto getPlatform =
-      (E (*)(U, E, const I *))eglGetProcAddress("eglGetPlatformDisplayEXT");
+  auto getPlatform = desktop ? nullptr
+                             : (E(*)(U, E, const I *))eglGetProcAddress(
+                                   "eglGetPlatformDisplayEXT");
   auto init = [&](const std::string &candidate) {
     // EGL_ANGLE_platform_angle, _vulkan, _metal and _device_type_swiftshader.
     constexpr I vulkan[] = {0x3203, 0x3450, 0x3209, 0x3487, 0x3038};
@@ -1091,7 +1247,12 @@ int main(int argc, char **argv) {
     return false;
   };
   bool initialized = false;
-  if (backend == "auto")
+  if (desktop) {
+    std::cout << "backend=opengl" << std::endl;
+    initialized = desktopContext();
+    if (!initialized)
+      std::cerr << "backend opengl could not create an OpenGL 4.1 context\n";
+  } else if (backend == "auto")
     initialized = init("vulkan") || init("metal") || init("default");
   else if (backend == "vulkan" || backend == "metal" || backend == "default" ||
            backend == "direct")

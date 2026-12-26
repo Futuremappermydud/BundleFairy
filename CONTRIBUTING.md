@@ -7,7 +7,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask ffi            # C++ smoke test
-cargo xtask corpus fetch   # after any manifest change; downloads real assets (670 MB)
+cargo xtask corpus fetch   # after any manifest change; downloads real assets (830 MB)
 cargo xtask corpus check   # after any parser or converter change
 
 # After any change to how bundles are written; needs Unity, see harness/README.md

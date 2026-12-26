@@ -3,9 +3,9 @@
 use bundle_fairy_core::{Error, Result};
 
 use super::{
-    Binary, Expr, ExprKind, Function, Module, Place, SampleMode, Scalar, TextureShape, Type,
+    Binary, Expr, ExprKind, Function, Module, Place, SampleMode, Scalar, Statement, TextureShape,
+    Type,
 };
-use crate::sm5::Stage;
 
 /// How single-eye camera values are named in stereo.
 #[derive(Debug, Clone, Copy)]
@@ -327,5 +327,12 @@ pub fn direct3d_clip_space(module: &mut Module, projections: &[&str], projection
             }
         });
     }
-    module.is_direct3d_position = uses_clip_space && module.stage == Stage::Vertex;
+    let is_position = |statement: &Statement| {
+        let place = match statement {
+            Statement::Assign { place, .. } => place,
+            _ => return false,
+        };
+        *place == Place::Position
+    };
+    module.is_direct3d_position = uses_clip_space && module.body.iter().any(is_position);
 }

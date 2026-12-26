@@ -15,11 +15,10 @@ const GLES_KINDS: [i64; 3] = [2, 3, 4];
 
 /// What the parser does not support yet, and how many programs need it. All are
 /// from Vivify maps.
-const REFUSED: [(&str, usize); 4] = [
-    ("fragment output name", 10),
-    ("varying name gs_", 8),
+const REFUSED: [(&str, usize); 3] = [
+    ("tessellation and geometry stages in GLSL", 30),
     ("function declaration int_bitfieldInsert", 4),
-    ("local or global array type", 2),
+    ("local or global array type", 30),
 ];
 
 pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {
@@ -28,7 +27,7 @@ pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {
         let Some(bytes) = half(&asset.read()?, Platform::Android)? else {
             continue;
         };
-        let shaders: BTreeMap<_, _> = render::shaders(&bytes)?.into_iter().collect();
+        let shaders = render::shaders(&bytes)?;
         for shader in shaders.values() {
             let name = shader.field("m_ParsedForm")?.field("m_Name")?;
             let name = format!("{} {}", asset.id, name.as_str().unwrap_or_default());
@@ -64,7 +63,7 @@ fn gles_programs(shader: &Value) -> Result<Vec<ShaderProgram>> {
     // variants count from the start of the programs for Vulkan.
     let mut entries = BTreeMap::new();
     for pass in render::passes(shader)? {
-        for stage in render::STAGES.into_iter().chain(["progGeometry"]) {
+        for stage in render::STAGES {
             for variant in stage_variants(pass, stage)? {
                 let number = |field| anyhow::Ok(variant.record.field(field)?.as_i64());
                 let kind = number("m_GpuProgramType")?.context("no program type")?;

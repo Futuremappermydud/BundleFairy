@@ -159,18 +159,26 @@ keyword becomes `STEREO_INSTANCING_ON`. Reads of `UnityStereoEyeIndex` become th
 
 In both cases:
 
-- Programs that use instancing get `id >> 1` as their instance id.
-- Pixel shaders read the eye from `SV_RenderTargetArrayIndex`.
-- With tessellation, the eye passes through the hull shader as an ordinary value.
+- Programs that use instancing get `id >> 1` as their instance id. With more stages than a vertex and
+  a pixel shader, the raw id goes from stage to stage as an ordinary value, as in Unity's own SPI
+  variants, and each stage takes the eye and the instance from it.
+- Pixel shaders read the eye from `SV_RenderTargetArrayIndex`, which the last stage before them
+  writes: the geometry shader, else the domain shader, else the vertex shader.
+- A geometry shader writes it again before every vertex it emits, because Direct3D leaves all outputs
+  undefined after an emit. Every vertex then goes to the eye of the first vertex that came in.
+- The new input comes before inputs without a register, such as `SV_PrimitiveID`. Otherwise Game
+  Porting Toolkit crashes on large geometry shaders.
 - Grab-pass, camera depth and screen-space shadow textures become arrays. They are
   recognised by name, so a grab texture set up by another shader is missed.
 - `unity_StereoScaleOffset` becomes the identity, as in Unity's own SPI variants. Screen-space
   patterns and distortion are then up to twice as wide as in SP. The report says so for
-  every shader that uses this value, 293 of them in the corpus.
+  every shader that uses this value, 419 of them in the corpus.
 
-These are `Unsupported`: geometry shaders, hull control point phases, computed indices
-near a camera value, and passes with no free register for the eye. Of these the corpus only has
-geometry shaders, in six assets.
+These are `Unsupported`: geometry shaders with several output streams or instances of their own
+(`dcl_gsinstances`), or with more output values than Direct3D allows once the slice is added, hull
+control point phases, computed indices near a camera value or that may reach the instance id, and
+passes with no free register for the eye. So are shaders that pick an output slice themselves, or pass
+on something else as the instance id. The corpus has none of these.
 
 ### SPI to SP
 
@@ -181,7 +189,9 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 - `SV_InstanceID` eye reads become `UnityStereoEyeIndex`, including `and dst, id, 1`,
   `ishl dst, id, k; and dst, dst, 1 << k`, and `bfi dst, 1, k, id, 0`. `id >> 1` becomes `id`.
 - `SV_RenderTargetArrayIndex` and the interstage eye are removed, and single-component bitwise
-  or move writes directly to the output eye are dropped.
+  or move writes directly to the output eye are dropped. A slice from a temporary is taken to be the
+  eye, and one from a constant or another input is refused. Between stages, the raw instance id becomes
+  the plain one, so that every stage still finds its own settings with GPU instancing.
 - Screen textures become 2D again with UVs mapped by `unity_StereoScaleOffset`.
 - Feature bit `0x2000` in `SFI0` is cleared when no viewport array index remains.
 - Shaders with SP variants already come back unchanged. Shaders with single-eye variants only
@@ -189,14 +199,15 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 - In Unity 2021+ shaders (`m_KeywordNames` / blob version 202012090), new program entries and
   parameter-blob deltas are appended and `m_SerializedKeywordStateMask` is updated.
 
-These are `Unsupported`: geometry shaders, screen textures in hull shaders, multisampled stereo
-screen textures, combined reads/writes of the stereo eye, and unrecognised uses of the raw
-instance id (such as unshifted `iadd`).
+These are `Unsupported`: screen textures in hull shaders, hull control point phases, computing with
+the instance id in a hull shader, multisampled stereo screen textures, combined reads/writes of the
+stereo eye, output slices other than the eye, and computed indices that may reach the eye or the
+instance id. So are geometry shaders with several output streams or instances of their own.
 
 ### D3D11 to GLSL ES
 
-`ir/lower.rs` turns vertex and pixel programs into the IR, `ir/multiview.rs` holds the
-passes for Quest, and `glsl.rs` writes both stages as one program. `crates/engine/src/multiview.rs`
+`ir/lower.rs` turns programs into the IR, `ir/multiview.rs` holds the
+passes for Quest, and `glsl.rs` writes all stages as one program. `crates/engine/src/multiview.rs`
 picks the variants and writes Unity's metadata. The result has the shape of what Unity
 2019.3 compiled for the Quest half of each pair:
 
@@ -217,7 +228,7 @@ between them. If a variant ends up in no program, the shader is refused, because
 then look different without a warning. That does not happen in the corpus.
 
 We compared the result with Unity's Quest bundle of the map above, after taking the geometry shaders
-and 3D textures out of its PC bundle, which cannot be converted otherwise. 89 of its 90 passes get
+and 3D textures out of its PC bundle, which could not be converted otherwise. 89 of its 90 passes get
 the same sets of keywords. The other has no programs in Unity's.
 
 **Clip space.** On D3D11, Unity draws into textures upside down with reversed depth, and
@@ -238,8 +249,35 @@ matching variant without shadows, and the report says so.
 for mobile: light probe volumes, a second reflection probe and box projection. Whether
 the Quest player gives these harmless defaults has not been checked.
 
-**Tessellation fallback.** Quest GLES3.1 with multiview cannot safely run hull and
-domain shaders. For clockwise triangular patches with no hull control-point phase and no
+**Geometry shaders.** What Unity compiles for Quest is wrong in the right eye: its geometry stage always
+reads the left eye's matrices and never picks a layer.
+[vivify-quest](https://github.com/bsq-ports/vivify-quest) patches such shaders in the game to run once
+for each eye, which its authors say works on Quest 2 and 3. We write programs that already do. The
+technique and what is known to work on a headset come from there. The code is ours, since that
+project has no licence.
+
+- The geometry stage has `invocations = 2`. It reads the eye from `gl_InvocationID` once, at the
+  start, and sets `gl_Layer` before every vertex it emits. A geometry shader that returns early or
+  emits in a loop then does so for each eye by itself.
+- A vertex program that depends on the eye runs twice, and hands on both eyes' values of the outputs
+  that differ. The geometry stage picks. Its other outputs are written once.
+- Hull and domain programs are kept if there is a geometry shader, with real tessellation. They have to
+  be the same for both eyes. Without tessellation the vertex stage asks for multiview with
+  `num_views = 2`. With it, no stage does, as in Unity's own output.
+- Positions that the geometry shader calculates with are in Direct3D's form up to the emit.
+- The geometry stage is `#version 320 es` and the others are `#version 310 es`, as Unity writes them.
+  The program type is 2, GLES 3.1 with extensions, and the pass keeps its geometry and tessellation
+  bits. In the Unity 2021 form only the vertex stage has entries that matter, and the
+  parameters of the others are removed.
+- The report calls such a shader a `fallback`, because none has run on a headset yet.
+
+[OpenGL ES](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf) leaves the order of the
+vertices in each triangle that tessellation makes to the driver (page 337), and the renderers of the
+image tests do differ in it. `Roystan/Grass` plants a blade at the first vertex of each triangle, so on
+Quest some of its blades can stand at other points than on PC.
+
+**Tessellation fallback.** A pass with hull and domain shaders but no geometry shader has them
+folded into the vertex shader instead. For clockwise triangular patches with no hull control-point phase and no
 patch constants or side effects, `ir::lower_tessellation` composes the vertex and domain
 stages when the domain shader reads each control point only through its matching
 barycentric weight (`mul` + `mad` + `mad`). The shader is reported as `fallback` because
@@ -257,14 +295,19 @@ stereo or instance inputs. The report notes both.
 **Texture sizes.** Compilers ask `resinfo` for all four values even if only the width is used. GLSL
 ES cannot count mip levels, so a program is only `Unsupported` if it reads that value.
 
-These are `Unsupported`: geometry shaders, ray tracing shaders, non-triangular or
-side-effecting tessellation, keywords that a tessellation stage has and the vertex stage lacks, the
-opcode `bfi`, and shaders whose version precedes 201708220.
+These are `Unsupported`: ray tracing shaders, more than 16 textures in one stage (OpenGL ES 3 guarantees
+no more, Direct3D 11 allows 128), non-triangular or side-effecting tessellation, keywords that a
+tessellation or geometry stage has and the vertex and pixel stages lack, the opcode `bfi`, and shaders
+whose version precedes 201708220. So are geometry shaders with several output streams, instances of
+their own (`dcl_gsinstances`), structured buffers, or more output than OpenGL ES 3.2 guarantees (256
+vertices and 1,024 components), and, together with one, hull or domain programs that depend on the eye,
+counter-clockwise patches, hull control point phases and `pow2` partitioning.
 
 ### GLSL ES to IR
 
 `glsl/parse.rs` (with `lexer.rs`, `preprocess.rs`, and `parse/`) parses combined
-`#ifdef VERTEX` / `#ifdef FRAGMENT` GLSL ES 3.00 and 3.10 programs into two `ir::Module`s.
+`#ifdef VERTEX` / `#ifdef FRAGMENT` GLSL ES 3.00 and 3.10 programs into two `ir::Module`s. It refuses
+programs with more stages than those.
 It drops precision qualifiers, undoes HLSLcc's `hlslcc_mtx4x4` prefix, maps
 `gl_ViewID_OVR` to `Place::Eye`, `gl_FragCoord` to `Place::GlFragCoord`,
 `UnityStereoGlobals` members to `Place::StereoMatrix` / `StereoPosition` /
