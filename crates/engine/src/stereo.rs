@@ -452,6 +452,7 @@ fn convert_program(
         &StereoInput {
             eye_register,
             tessellated,
+            geometry: false,
             eye_buffer: eye_buffer.map(unsigned).transpose()?,
             globals: globals.map(unsigned).transpose()?,
             camera,
