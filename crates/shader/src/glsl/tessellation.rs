@@ -171,9 +171,16 @@ fn interface(
 ) {
     for (i, v) in producer.outputs.iter().enumerate() {
         let ty = type_name(v.ty);
+        // Use the same explicit interpolation on both sides of every
+        // integer patch interface, including instance IDs on Adreno.
+        let flat = if v.ty.scalar == Scalar::Float {
+            ""
+        } else {
+            "flat "
+        };
         line(
             out,
-            format_args!("layout(location = {i}) {direction} highp {ty} {prefix}{i}{array};"),
+            format_args!("layout(location = {i}) {flat}{direction} highp {ty} {prefix}{i}{array};"),
         );
     }
     if multiview {

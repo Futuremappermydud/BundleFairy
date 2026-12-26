@@ -482,6 +482,21 @@ mod tests {
     }
 
     #[test]
+    fn tessellation_preserves_integer_interpolation_without_flattening_floats() {
+        let mut domain = module(Stage::Domain);
+        for scalar in [Scalar::Uint, Scalar::Int] {
+            let mut field = domain.outputs[0].clone();
+            field.ty = Type::new(scalar, 1);
+            domain.outputs.push(field);
+        }
+        let mut source = String::new();
+        tessellation::domain_inputs(&mut source, &domain, false);
+        assert!(source.contains("layout(location = 0) in highp vec4 bf_domain0[];"));
+        assert!(source.contains("layout(location = 1) flat in highp uint bf_domain1[];"));
+        assert!(source.contains("layout(location = 2) flat in highp int bf_domain2[];"));
+    }
+
+    #[test]
     fn tessellation_forwards_the_view_through_the_patch_to_geometry() {
         use crate::ir::Tessellation;
         use crate::sm5::{TessOutput, TessPartitioning};
