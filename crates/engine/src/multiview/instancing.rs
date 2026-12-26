@@ -36,24 +36,102 @@ fn conventional(buffer: &ConstantBufferInfo) -> bool {
         && matrix(world, "unity_WorldToObjectArray")
 }
 
-fn per_instance(buffers: &[ConstantBufferInfo], bindings: &[ShaderBinding]) -> bool {
-    // Ordinary Unity instancing can also carry light probes or material
-    // properties. Do not substitute arbitrary user buffers or procedural draws.
-    buffers.iter().any(conventional)
-        && bindings
-            .iter()
-            .any(|b| b.name == TRANSFORMS && matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)))
-        && buffers.iter().all(|b| match b.name.as_str() {
-            "" | LOOSE | STEREO_GLOBALS => true,
-            TRANSFORMS => conventional(b),
-            "UnityInstancing_PerDraw2" => {
-                matches!(b.structs.as_slice(), [s] if s.name == "unity_Builtins2Array")
-            }
-            "UnityInstancing_Props" => {
-                matches!(b.structs.as_slice(), [s] if s.name == "PropsArray")
-            }
-            _ => false,
+// Unity's named instancing macro emits UnityInstancing_<name> with
+// <name>Array as its only member. The ordinary variant must expose the
+// same properties as loose uniforms. Never infer a binding from a prefix.
+fn named_fields<'a>(
+    buffer: &'a ConstantBufferInfo,
+    bindings: &[ShaderBinding],
+    extent: i32,
+) -> Option<&'a [ShaderParameter]> {
+    let name = buffer.name.strip_prefix("UnityInstancing_")?;
+    let [item] = buffer.structs.as_slice() else {
+        return None;
+    };
+    if name.is_empty()
+        || name.starts_with("PerDraw")
+        || item.name.strip_suffix("Array") != Some(name)
+        || !buffer.parameters.is_empty()
+        || item.offset != 0
+        || item.array_size != extent
+        || item.size <= 0
+        || item.size % 16 != 0
+        || item.size.checked_mul(extent)? != buffer.size
+        || item.members.is_empty()
+        || !bindings.iter().any(|b| {
+            b.name == buffer.name && matches!(b.kind, ShaderBindingKind::ConstantBuffer(_))
         })
+    {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    let mut end = 0;
+    for p in &item.members {
+        if p.name.is_empty()
+            || !names.insert(&p.name)
+            || p.offset < end
+            || p.offset % 4 != 0
+            || p.component != 0
+            || p.rows != 1
+            || !(1..=4).contains(&p.columns)
+            || p.is_matrix != 0
+            || p.array_size != 0
+        {
+            return None;
+        }
+        end = p.offset.checked_add(4 * p.columns)?;
+    }
+    (end <= item.size).then_some(&item.members)
+}
+
+fn per_instance<'a>(
+    buffers: &'a [ConstantBufferInfo],
+    bindings: &[ShaderBinding],
+) -> Option<&'a [ShaderParameter]> {
+    let transforms = buffers.iter().find(|b| conventional(b))?;
+    let extent = transforms.structs.first()?.array_size;
+    if !bindings
+        .iter()
+        .any(|b| b.name == TRANSFORMS && matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)))
+    {
+        return None;
+    }
+    let mut required = None;
+    for b in buffers {
+        match b.name.as_str() {
+            "" | LOOSE | STEREO_GLOBALS => {}
+            TRANSFORMS if conventional(b) => {}
+            "UnityInstancing_PerDraw2" if matches!(b.structs.as_slice(), [s] if s.name == "unity_Builtins2Array") =>
+                {}
+            "UnityInstancing_Props" if matches!(b.structs.as_slice(), [s] if s.name == "PropsArray") =>
+                {}
+            TRANSFORMS | "UnityInstancing_PerDraw2" | "UnityInstancing_Props" => return None,
+            _ if required.is_none() => required = Some(named_fields(b, bindings, extent)?),
+            _ => return None,
+        }
+    }
+    Some(required.unwrap_or_default())
+}
+
+fn loose_field(buffers: &[ConstantBufferInfo], field: &ShaderParameter) -> bool {
+    let mut found = false;
+    for p in buffers
+        .iter()
+        .filter(|b| b.name == LOOSE)
+        .flat_map(|b| &b.parameters)
+        .filter(|p| p.name == field.name)
+    {
+        if p.component != field.component
+            || p.rows != field.rows
+            || p.columns != field.columns
+            || p.is_matrix != field.is_matrix
+            || p.array_size != field.array_size
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 fn ordinary(buffers: &[ConstantBufferInfo]) -> bool {
@@ -76,15 +154,22 @@ fn special(name: &str) -> bool {
 /// For one pass, stage, tier and keyword combination. A procedural sibling
 /// can require GLES 3.1 for storage buffers while both mesh draws use 3.0.
 #[derive(Default)]
-struct Coverage {
-    automatic: BTreeSet<i64>,
-    ordinary: BTreeSet<i64>,
+struct Coverage<'a> {
+    automatic: BTreeMap<i64, Vec<&'a ShaderParameter>>,
+    ordinary: BTreeMap<i64, Vec<&'a [ConstantBufferInfo]>>,
     procedural: bool,
 }
 
-impl Coverage {
+impl Coverage<'_> {
     fn complete(&self) -> bool {
-        (!self.procedural || !self.automatic.is_empty()) && self.automatic.is_subset(&self.ordinary)
+        (!self.procedural || !self.automatic.is_empty())
+            && self.automatic.iter().all(|(kind, required)| {
+                self.ordinary.get(kind).is_some_and(|variants| {
+                    variants
+                        .iter()
+                        .all(|buffers| required.iter().all(|p| loose_field(buffers, p)))
+                })
+            })
     }
 }
 
@@ -185,15 +270,19 @@ fn check(form: &Value, programs: &ShaderPrograms<ShaderEntry>) -> Result<bool> {
                     return Ok(false);
                 }
                 if instanced {
+                    let required = draws.automatic.entry(kind).or_default();
                     if vertex {
-                        if program.code.is_empty() || !per_instance(buffers, bindings) {
+                        let Some(fields) = per_instance(buffers, bindings) else {
+                            return Ok(false);
+                        };
+                        if program.code.is_empty() {
                             return Ok(false);
                         }
+                        required.extend(fields);
                         found = true;
                     }
-                    draws.automatic.insert(kind);
                 } else if !vertex || (!program.code.is_empty() && ordinary(buffers)) {
-                    draws.ordinary.insert(kind);
+                    draws.ordinary.entry(kind).or_default().push(buffers);
                 }
             }
             if !coverage.values().all(Coverage::complete) {
@@ -330,6 +419,121 @@ mod tests {
             programs: vec![ShaderEntry::Program(auto), ShaderEntry::Program(plain)],
             segmented: true,
         }
+    }
+
+    fn named() -> ShaderPrograms<ShaderEntry> {
+        let mut linked = linked();
+        let [ShaderEntry::Program(auto), ShaderEntry::Program(plain)] =
+            linked.programs.as_mut_slice()
+        else {
+            unreachable!()
+        };
+        let vector = ShaderParameter {
+            name: "_Tint".into(),
+            component: 0,
+            rows: 1,
+            columns: 4,
+            is_matrix: 0,
+            array_size: 0,
+            offset: 0,
+        };
+        let scalar = ShaderParameter {
+            name: "_Amount".into(),
+            columns: 1,
+            offset: 16,
+            ..vector.clone()
+        };
+        let name = "UnityInstancing_Paint";
+        auto.bindings.push(ShaderBinding {
+            name: name.into(),
+            register: 2,
+            kind: ShaderBindingKind::ConstantBuffer(0),
+        });
+        auto.buffers.push(ConstantBufferInfo {
+            name: name.into(),
+            size: 64,
+            parameters: vec![],
+            structs: vec![StructParameter {
+                name: "PaintArray".into(),
+                offset: 0,
+                array_size: 2,
+                size: 32,
+                members: vec![vector.clone(), scalar.clone()],
+            }],
+        });
+        let loose = plain.buffers.last_mut().unwrap();
+        loose.parameters.push(ShaderParameter {
+            offset: 64,
+            ..vector
+        });
+        loose.parameters.push(ShaderParameter {
+            offset: 80,
+            ..scalar
+        });
+        loose.size = 96;
+        linked
+    }
+
+    #[test]
+    fn named_instance_fields_require_equivalent_loose_uniforms_on_each_draw() {
+        let shader = form(
+            vec![record(0, 1, &[0], &[]), record(1, 1, &[], &[])],
+            vec![],
+        );
+        assert!(eligible(&shader, &named()));
+        for fault in 0..11 {
+            let mut programs = named();
+            let [ShaderEntry::Program(auto), ShaderEntry::Program(plain)] =
+                programs.programs.as_mut_slice()
+            else {
+                unreachable!()
+            };
+            let block = auto.buffers.last_mut().unwrap();
+            let item = block.structs.first_mut().unwrap();
+            let last = item.members.last_mut().unwrap();
+            let loose = plain
+                .buffers
+                .last_mut()
+                .unwrap()
+                .parameters
+                .last_mut()
+                .unwrap();
+            match fault {
+                0 => block.name = "UserBuffer".into(),
+                1 => item.name = "OtherArray".into(),
+                2 => item.array_size = 1,
+                3 => block.size = 60,
+                4 => last.offset = 32,
+                5 => last.array_size = 1,
+                6 => {
+                    auto.bindings.pop();
+                }
+                7 => loose.name = "_Different".into(),
+                8 => loose.component = 1,
+                9 => loose.columns = 2,
+                _ => loose.array_size = 1,
+            }
+            assert!(!eligible(&shader, &programs), "fault {fault}");
+        }
+    }
+
+    #[test]
+    fn named_fields_must_match_in_both_eye_modes() {
+        let mut programs = named();
+        programs.programs.push(linked().programs.pop().unwrap());
+        let shader = |idx| {
+            form(
+                vec![
+                    record(0, 1, &[0], &[]),
+                    record(1, 1, &[], &[]),
+                    record(0, 1, &[0, 1], &[]),
+                    record(idx, 1, &[1], &[]),
+                ],
+                vec![],
+            )
+        };
+        assert!(eligible(&shader(1), &programs));
+        assert!(!eligible(&shader(2), &programs));
     }
 
     fn record(index: i32, tier: i32, global: &[i32], local: &[i32]) -> Value {
