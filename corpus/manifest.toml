@@ -3,6 +3,7 @@
 #
 # id        BeatMods' number. For a bundle from a Vivify map, the CRC of its contents,
 #           which is also its name on LunarRepo (https://repo.totalbs.dev).
+# inside    The bundle's name in the zip at `url`, for a map from BeatSaver.
 # uploaded  When it was published, according to the site it comes from.
 # pair      The same saber for the other platform.
 # map       The BeatSaver key of the map a bundle belongs to. Its bundles are made from
@@ -2196,3 +2197,181 @@ pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
 pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
 quest-urp-multiview = "several graphics APIs"
 pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 4044840886
+name = "Worlds A Fuck (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_sp"
+license = "none stated"
+md5 = "f085c25900caf132d4fbaa34e1e940d1"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleWindows2019.vivify"
+map = "538b8"
+
+[asset.refused]
+pc-birp-spi = "stereo with a geometry shader"
+pc-urp-spi = "stereo with a geometry shader"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 2783364766
+name = "Worlds A Fuck (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_spi"
+license = "none stated"
+md5 = "383f952f0d959b9b66a44b3d4c9d7c93"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleWindows2021.vivify"
+map = "538b8"
+
+[asset.refused]
+pc-birp-sp = "single-pass stereo for gs"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 1537606531
+name = "Worlds A Fuck (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "6f0601eb9a93332b01d6d9fdd467d353"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleAndroid2021.vivify"
+map = "538b8"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 3571597221
+name = "[RSIH] Sweet Memories (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_sp"
+license = "none stated"
+md5 = "95da26ee303fa2f450f53cb84de5a358"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleWindows2019.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-birp-spi = "stereo with a geometry shader"
+pc-urp-spi = "stereo with a geometry shader"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 2703028256
+name = "[RSIH] Sweet Memories (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_spi"
+license = "none stated"
+md5 = "13eb727f980b72eab4d9bcb6bb3e9703"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleWindows2021.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-birp-sp = "single-pass stereo for gs"
+pc-urp-spi = "more than two forward passes"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 2625965631
+name = "[RSIH] Sweet Memories (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "790f6a092ec657b36a7e347da63abda8"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleAndroid2021.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 4108798413
+name = "[Vivify] acloudyskye - Algae (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-04-05
+rendering = "birp_sp"
+license = "none stated"
+md5 = "b7889774ae064b726a11f1faa247b498"
+url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
+inside = "bundleWindows2019.vivify"
+map = "50158"
+
+[asset.refused]
+pc-birp-spi = "stereo with a geometry shader"
+pc-urp-spi = "stereo with a geometry shader"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 3450104893
+name = "[Vivify] acloudyskye - Algae (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-04-05
+rendering = "birp_spi"
+license = "none stated"
+md5 = "9f59b770709c82cb5ae9e634b5559424"
+url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
+inside = "bundleWindows2021.vivify"
+map = "50158"
+
+[asset.refused]
+pc-birp-sp = "single-pass stereo for gs"
+quest-birp-multiview = "geometry shaders on Quest"
+quest-urp-multiview = "geometry shaders on Quest"
+
+[[asset]]
+id = 3819234534
+name = "ゼウシくん - おにくじゃぽねすく! (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-02-13
+rendering = "birp_sp"
+license = "none stated"
+md5 = "81ed71c644dd3629d0b8184a98f79e31"
+url = "https://r2cdn.beatsaver.com/41e9168933103f2fd2b0e27fa0f3ae8c85410b0d.zip"
+inside = "bundleWindows2019.vivify"
+map = "44384"
+
+[asset.refused]
+pc-birp-spi = "stereo with a geometry shader"
+pc-urp-spi = "stereo with a geometry shader"
+quest-birp-multiview = "counting mip levels"
+quest-urp-multiview = "counting mip levels"
+
+[[asset]]
+id = 419054867
+name = "ゼウシくん - おにくじゃぽねすく! (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-02-13
+rendering = "birp_spi"
+license = "none stated"
+md5 = "7d7b50c4e9a249e1bd6451dbd6132615"
+url = "https://r2cdn.beatsaver.com/41e9168933103f2fd2b0e27fa0f3ae8c85410b0d.zip"
+inside = "bundleWindows2021.vivify"
+map = "44384"
+
+[asset.refused]
+pc-birp-sp = "single-pass stereo for gs"
+pc-urp-spi = "UsePass in URP conversion"
+quest-birp-multiview = "counting mip levels"
+quest-urp-multiview = "counting mip levels"

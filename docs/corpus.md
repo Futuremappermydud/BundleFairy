@@ -33,6 +33,15 @@ belong to 6 of its 15 maps, chosen by hand. It states no licences, and its terms
 mining, so do not mirror it. A bundle's id is the CRC of its unpacked contents, which is what a
 map's `Info.dat` lists.
 
+**BeatSaver** has 10 more map bundles, inside the zips of 4 maps. They were chosen on 2026-12-26 for
+their geometry shaders:
+
+- Of the 172 Vivify maps there, at least 12 have some. Another 14 keep no bundles in their zip and
+  were not checked.
+- 538b8 has the same grass shader as 43a4b, with tessellation, and 512ea has three wireframe
+  shaders. Both have a bundle by Unity for each PC stereo mode and for Quest.
+- 50158 takes in points, and 44384 emits up to 32 vertices.
+
 Verified assets on BeatMods by year of upload. No upload is dated 2025, and three avatars with a
 placeholder date are left out:
 
