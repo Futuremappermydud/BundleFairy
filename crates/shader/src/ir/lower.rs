@@ -1288,7 +1288,7 @@ impl Lower<'_> {
                 };
                 Ok(Expr::binary(operator, value, amount))
             }
-            O::Ubfe => {
+            O::Ubfe | O::Bfi => {
                 let width = self.shift(operation, 0, lanes)?;
                 let offset = self.shift(operation, 1, lanes)?;
                 let value = self.argument(operation, 2, lanes, Scalar::Uint)?;
@@ -1298,8 +1298,18 @@ impl Lower<'_> {
                     Expr::binary(Binary::ShiftLeft, one.clone(), width),
                     one,
                 );
-                let shifted = Expr::binary(Binary::ShiftRight, value, offset);
-                Ok(Expr::binary(Binary::And, shifted, mask))
+                if opcode == O::Ubfe {
+                    let shifted = Expr::binary(Binary::ShiftRight, value, offset);
+                    return Ok(Expr::binary(Binary::And, shifted, mask));
+                }
+                // GLES 3.0 lacks bitfieldInsert. Unsigned shifts also truncate
+                // overflowing fields at bit 31 as required by DXBC.
+                let base = self.argument(operation, 3, lanes, Scalar::Uint)?;
+                let mask = Expr::binary(Binary::ShiftLeft, mask, offset.clone());
+                let insert = Expr::binary(Binary::ShiftLeft, value, offset);
+                let different = Expr::binary(Binary::Xor, base.clone(), insert);
+                let changed = Expr::binary(Binary::And, different, mask);
+                Ok(Expr::binary(Binary::Xor, base, changed))
             }
             O::Itof => {
                 let value = self.argument(operation, 0, lanes, Scalar::Int)?;

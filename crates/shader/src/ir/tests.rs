@@ -237,6 +237,10 @@ fn tessellation_uses_the_vertex_value_at_each_corner() {
 /// A vertex program that multiplies a position by the matrix in rows 17 to 20
 /// and leaves the result in `r0`, followed by `code`.
 fn vertex(code: Vec<Instruction>) -> Vec<u8> {
+    vertex_model(code, 4)
+}
+
+fn vertex_model(code: Vec<Instruction>, major: u8) -> Vec<u8> {
     let (temp, buffer) = (RegisterFile::Temp, RegisterFile::ConstantBuffer);
     let input = |component| one(RegisterFile::Input, &[0], component);
     let mut instructions = vec![
@@ -282,7 +286,7 @@ fn vertex(code: Vec<Instruction>) -> Vec<u8> {
     instructions.push(operation(Opcode::Ret, vec![]));
     let program = Program {
         stage: Stage::Vertex,
-        major: 4,
+        major,
         minor: 0,
         instructions,
     };
@@ -299,7 +303,10 @@ fn vertex(code: Vec<Instruction>) -> Vec<u8> {
                 ("TEXCOORD", SignatureSemantic::None),
             ]),
         ),
-        chunk(b"SHDR", &program.encode().unwrap()),
+        chunk(
+            if major == 5 { b"SHEX" } else { b"SHDR" },
+            &program.encode().unwrap(),
+        ),
     ])
     .unwrap()
 }
@@ -379,6 +386,85 @@ fn for_quest(mut module: Module) -> Module {
 
 fn source(vertex: &Module, fragment: &Module) -> String {
     glsl::write(vertex, fragment, MULTIVIEW).unwrap().source
+}
+
+#[test]
+fn bfi_masks_counts_and_inserts_each_lane_into_its_base() {
+    fn evaluate(expr: &Expr, lane: usize) -> u32 {
+        match &expr.kind {
+            ExprKind::Bits(inner) => evaluate(inner, lane),
+            ExprKind::Literal(bits) => bits[lane],
+            ExprKind::Binary(op, a, b) => {
+                assert_eq!(expr.ty, Type::new(Scalar::Uint, 4));
+                let (a, b) = (evaluate(a, lane), evaluate(b, lane));
+                match op {
+                    Binary::ShiftLeft => a << b,
+                    Binary::Subtract => a - b,
+                    Binary::And => a & b,
+                    Binary::Xor => a ^ b,
+                    _ => panic!("unexpected operation {op:?}"),
+                }
+            }
+            _ => panic!("unexpected expression {expr:?}"),
+        }
+    }
+
+    let imm = |bits| Operand {
+        kind: OperandKind::Immediate4(bits),
+        components: Components::Swizzle(Component::ALL),
+        negate: false,
+        absolute: false,
+        precision: MinPrecision::Default,
+    };
+    let bfi = operation(
+        Opcode::Bfi,
+        vec![
+            to(RegisterFile::Output, 1),
+            imm([4, 32, 40, 31]),
+            imm([8, 7, 60, 1]),
+            imm([0x125, 0, 0xfe, 0x4000_0000]),
+            imm([0xabcd, 0xdead_beef, 0x1234_5678, u32::MAX]),
+        ],
+    );
+    let module = lowered(&vertex_model(vec![bfi], 5)).unwrap();
+    let result = module
+        .body
+        .iter()
+        .find_map(|stmt| match stmt {
+            Statement::Assign {
+                place: Place::Output(0),
+                value,
+                ..
+            } => Some(value),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        [0, 1, 2, 3].map(|lane| evaluate(result, lane)),
+        [0xa5cd, 0xdead_beef, 0xe234_5678, 0x8000_0001]
+    );
+}
+
+#[test]
+fn bfi_with_register_counts_emits_es30_shifts() {
+    use RegisterFile::{Output, Temp};
+    let bfi = operation(
+        Opcode::Bfi,
+        vec![
+            to(Output, 1),
+            one(Temp, &[0], Component::X),
+            one(Temp, &[0], Component::Z),
+            all(Temp, &[0]),
+            one(Temp, &[0], Component::W),
+        ],
+    );
+    let module = for_quest(lowered(&vertex_model(vec![bfi], 5)).unwrap());
+    let glsl = source(&module, &fragment());
+    assert!(
+        glsl.contains("<<") && glsl.contains("31u") && glsl.contains('^'),
+        "{glsl}"
+    );
+    assert!(!glsl.contains("bitfieldInsert"), "{glsl}");
 }
 
 #[test]

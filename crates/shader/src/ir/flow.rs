@@ -83,6 +83,7 @@ pub(super) fn shape(operation: &Operation) -> Result<Shape> {
         | O::Ishr
         | O::Ushr => (Int, &[Int, Int], true),
         O::Imad | O::Umad | O::Ubfe => (Int, &[Int, Int, Int], true),
+        O::Bfi => (Int, &[Int, Int, Int, Int], true),
         O::Not | O::Ineg => (Int, &[Int], true),
         O::Itof | O::Utof => (Float, &[Int], true),
         O::Ftoi | O::Ftou => (Int, &[Float], true),
