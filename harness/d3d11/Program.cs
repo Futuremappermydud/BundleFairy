@@ -11,7 +11,8 @@ using Vortice.Mathematics;
 
 const int Size = 128;
 var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, IncludeFields = true };
-using var output = new StreamWriter(args[1]);
+// Whoever started this watches the file for progress.
+using var output = new StreamWriter(args[1]) { AutoFlush = true };
 var renderer = new Renderer(Size);
 Console.WriteLine($"device: {renderer.Description}");
 foreach (var line in File.ReadLines(args[0]))

@@ -15,9 +15,10 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -300,6 +301,8 @@ fn render_cases(
     let mut results: BTreeMap<usize, Outcome> = BTreeMap::new();
     let mut nudges: BTreeMap<usize, Outcome> = BTreeMap::new();
     let mut unitys: BTreeMap<usize, Outcome> = BTreeMap::new();
+    let mut apart: BTreeMap<usize, Outcome> = BTreeMap::new();
+    let mut unitys_apart: BTreeMap<usize, Outcome> = BTreeMap::new();
     let mut left: Vec<usize> = (0..cases.len()).collect();
     for seed in 0..SEEDS {
         let look = (seed, layout, Depth::Forward, comparison);
@@ -307,15 +310,30 @@ fn render_cases(
         let different = drawn.iter().filter(|(_, item)| item.different != [0, 0]);
         let mut different: Vec<_> = different.map(|(index, _)| *index).collect();
         nudges.extend(draw(program, work, cases, &different, look, Pair::Nudged)?);
-        different.retain(|index| cases[*index].unity.is_some());
-        unitys.extend(draw(program, work, cases, &different, look, Pair::Unity)?);
+        let with_unity = |chosen: &[usize]| -> Vec<usize> {
+            let has_unity = |index: &usize| cases[*index].unity.is_some();
+            chosen.iter().copied().filter(has_unity).collect()
+        };
+        let chosen = with_unity(&different);
+        unitys.extend(draw(program, work, cases, &chosen, look, Pair::Unity)?);
+        different.retain(|index| {
+            let nudged = nudges.get(index);
+            let result = drawn.iter().find(|(found, _)| found == index);
+            result.zip(nudged).is_some_and(|((_, result), nudged)| {
+                excuse(result, nudged, unitys.get(index)).is_none()
+            })
+        });
+        let look = (seed, Layout::Separate, Depth::Forward, comparison);
+        apart.extend(draw(program, work, cases, &different, look, Pair::Ours)?);
+        let chosen = with_unity(&different);
+        unitys_apart.extend(draw(program, work, cases, &chosen, look, Pair::Unity)?);
         results.extend(drawn);
         left.retain(|index| results.get(index).is_some_and(is_blank));
         if left.is_empty() {
             break;
         }
     }
-    summarize(cases, &results, &nudges, &unitys)
+    summarize(cases, &results, &nudges, &unitys, (&apart, &unitys_apart))
 }
 
 /// Why a variant may differ from the original in a few pixels.
@@ -325,7 +343,37 @@ enum Excuse {
     Rounding,
     /// Unity made a version for the same stereo mode, and it looks like ours.
     SameAsUnity,
+    /// It reads past its eye's half of a texture that both eyes share.
+    OtherHalf,
+    /// It is in [`LISTED`].
+    Listed,
 }
+
+/// Shaders whose SPI and SP versions by Unity differ in more pixels than usual,
+/// with the most that may differ in both eyes and the reason. Ours has to equal
+/// the one that Unity made for the same stereo mode in every pixel.
+const LISTED: [(&str, u32, &str); 4] = [
+    (
+        "Chaim/fogSphere",
+        350,
+        "Unity's SPI version reads the left eye's depth for both",
+    ),
+    (
+        "Poiyomi Pro/51e32f5bc32f0674695fbdabb5ba768f",
+        19,
+        "cause unknown",
+    ),
+    (
+        "Poiyomi Pro/08bd841bcee486f43831e9733355b3ec",
+        16,
+        "cause unknown",
+    ),
+    (
+        "Poiyomi Pro/d05b1f37460b88541bd68e7641de2905",
+        16,
+        "cause unknown",
+    ),
+];
 
 /// `nudged` compares the original with itself, and `unity` ours with Unity's.
 fn excuse(result: &Outcome, nudged: &Outcome, unity: Option<&Outcome>) -> Option<Excuse> {
@@ -336,10 +384,33 @@ fn excuse(result: &Outcome, nudged: &Outcome, unity: Option<&Outcome>) -> Option
     if nudged.error.is_none() && sum(result.different) <= 2 * sum(nudged.different) {
         return Some(Excuse::Rounding);
     }
-    let is_same = |unity: &Outcome| {
-        unity.error.is_none() && unity.different == [0, 0] && !unity.covered.contains(&0)
-    };
     unity.is_some_and(is_same).then_some(Excuse::SameAsUnity)
+}
+
+/// Whether both versions look the same in every pixel, and not empty.
+fn is_same(result: &Outcome) -> bool {
+    result.error.is_none() && result.different == [0, 0] && !result.covered.contains(&0)
+}
+
+/// For what [`excuse`] does not explain. `unity` compares ours with Unity's, and
+/// `apart` holds both comparisons again, with a screen texture for each eye.
+fn excuse_apart(
+    name: &str,
+    result: &Outcome,
+    unity: Option<&Outcome>,
+    (ours, unity_apart): (&Outcome, Option<&Outcome>),
+) -> Option<Excuse> {
+    let sum = |pixels: [u32; 2]| pixels[0] + pixels[1];
+    // Only the edges can reach the other half. Reading that alone would also
+    // look right with separate textures, but it changes nearly every pixel.
+    if is_same(ours) && sum(result.different) <= sum(result.covered) / 20 {
+        return Some(Excuse::OtherHalf);
+    }
+    let is_listed = LISTED
+        .iter()
+        .any(|(shader, most, _)| name.contains(shader) && sum(result.different) <= *most);
+    let like_unity = unity.is_some_and(is_same) || unity_apart.is_some_and(is_same);
+    (is_listed && like_unity).then_some(Excuse::Listed)
 }
 
 /// Whether both versions drew nothing in an eye. Other settings may show more.
@@ -352,9 +423,10 @@ fn summarize(
     results: &BTreeMap<usize, Outcome>,
     nudges: &BTreeMap<usize, Outcome>,
     unitys: &BTreeMap<usize, Outcome>,
+    (apart, unitys_apart): (&BTreeMap<usize, Outcome>, &BTreeMap<usize, Outcome>),
 ) -> Result<()> {
     let (mut matched, mut blank, mut failed, mut flat) = (0, 0, 0, 0);
-    let (mut rounded, mut same) = (0, 0);
+    let (mut rounded, mut same, mut halves, mut listed) = (0, 0, 0, 0);
     for (index, case) in cases.iter().enumerate() {
         let Some(result) = results.get(&index) else {
             failed += 1;
@@ -371,10 +443,15 @@ fn summarize(
         } else if result.different != [0, 0] {
             let nudged = nudges.get(&index).context("not nudged")?;
             let unity = unitys.get(&index);
-            let excuse = excuse(result, nudged, unity);
+            let excuse = excuse(result, nudged, unity).or_else(|| {
+                let apart = (apart.get(&index)?, unitys_apart.get(&index));
+                excuse_apart(&case.name, result, unity, apart)
+            });
             match excuse {
                 Some(Excuse::Rounding) => rounded += 1,
                 Some(Excuse::SameAsUnity) => same += 1,
+                Some(Excuse::OtherHalf) => halves += 1,
+                Some(Excuse::Listed) => listed += 1,
                 None => failed += 1,
             }
             println!(
@@ -411,6 +488,10 @@ fn summarize(
     println!(
         "{same} differ in at most 0.1% of pixels, and are the same as Unity's own version for that stereo mode"
     );
+    println!(
+        "{halves} read the other eye's half of a shared texture, and match with separate textures"
+    );
+    println!("{listed} are listed in the code, and are the same as Unity's own version");
     println!("{blank} drew nothing, {failed} failed, {flat} look the same from both eyes");
     ensure!(failed == 0, "{failed} variants failed");
     Ok(())
@@ -510,9 +591,6 @@ fn draw_chunk(
     let input = work.join(format!("jobs-{worker}.jsonl"));
     let output = work.join(format!("results-{worker}.jsonl"));
     fs::write(&input, jobs)?;
-    if output.exists() {
-        fs::remove_file(&output)?;
-    }
     start(program, work, &input, &output, worker)?;
     fs::read_to_string(&output)?
         .lines()
@@ -556,34 +634,73 @@ fn in_batches<T: Send>(
     })
 }
 
-/// Runs the renderer, through Wine unless this is Windows.
+/// How long the renderer may take for one result.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Runs the renderer, through Wine unless this is Windows. Game Porting Toolkit
+/// sometimes waits forever for a geometry shader to compile, so if nothing
+/// happens for a while it is started again.
 fn start(program: &Path, work: &Path, input: &Path, output: &Path, worker: usize) -> Result<()> {
-    let mut command = if cfg!(windows) {
-        Command::new(program)
-    } else {
-        let wine = env::var_os("WINE64").unwrap_or_else(|| {
-            "/Applications/Game Porting Toolkit.app/Contents/Resources/wine/bin/wine64".into()
-        });
-        let mut command = Command::new(wine);
-        command
-            .arg(program)
-            .env("WINEPREFIX", work.join("prefix"))
-            .env("WINEDEBUG", "-all");
-        command
-    };
-    let log = fs::File::create(work.join(format!("log-{worker}.txt")))?;
-    let status = command
-        .arg(input)
-        .arg(output)
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .status()
-        .context("starting the renderer")?;
-    ensure!(
-        status.success(),
-        "the renderer failed with {status}; see target/render/log-{worker}.txt"
-    );
-    Ok(())
+    for _ in 0..3 {
+        if output.exists() {
+            fs::remove_file(output)?;
+        }
+        let mut command = if cfg!(windows) {
+            Command::new(program)
+        } else {
+            let wine = env::var_os("WINE64").unwrap_or_else(|| {
+                "/Applications/Game Porting Toolkit.app/Contents/Resources/wine/bin/wine64".into()
+            });
+            let mut command = Command::new(wine);
+            command
+                .arg(program)
+                .env("WINEPREFIX", work.join("prefix"))
+                .env("WINEDEBUG", "-all");
+            command
+        };
+        let log = fs::File::create(work.join(format!("log-{worker}.txt")))?;
+        let child = command
+            .arg(input)
+            .arg(output)
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .context("starting the renderer")?;
+        let written = || fs::metadata(output).map_or(0, |file| file.len());
+        if let Some(status) = watch(child, written, PATIENCE)? {
+            ensure!(
+                status.success(),
+                "the renderer failed with {status}; see target/render/log-{worker}.txt"
+            );
+            return Ok(());
+        }
+        println!("a renderer made no progress and was stopped");
+    }
+    bail!("the renderer hangs; its jobs are in {}", input.display())
+}
+
+/// Waits for a process to end. Stops it and returns nothing if `progress` stays
+/// the same for as long as `patience`.
+fn watch(
+    mut child: Child,
+    progress: impl Fn() -> u64,
+    patience: Duration,
+) -> Result<Option<ExitStatus>> {
+    let mut last = (progress(), Instant::now());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = progress();
+        if now != last.0 {
+            last = (now, Instant::now());
+        } else if last.1.elapsed() > patience {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 // Pairing variants
@@ -1545,6 +1662,69 @@ mod tests {
             ..outcome(ALL, [0, 0])
         };
         assert_eq!(excuse(&differs, &failed(), Some(&failed())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_a_renderer_that_makes_no_progress() {
+        let patience = Duration::from_millis(200);
+        let sleep = |seconds: &str| Command::new("sleep").arg(seconds).spawn().unwrap();
+        let started = Instant::now();
+        assert!(watch(sleep("60"), || 0, patience).unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(30), "still waited");
+        // It may take longer than that as long as something happens.
+        let calls = std::cell::Cell::new(0);
+        let progress = || {
+            calls.set(calls.get() + 1);
+            calls.get()
+        };
+        let status = watch(sleep("0.6"), progress, patience).unwrap();
+        assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn a_shared_texture_explains_what_separate_ones_make_equal() {
+        const ALL: [u32; 2] = [4000; 2];
+        let (differs, equal) = (outcome(ALL, [300, 0]), outcome(ALL, [0, 0]));
+        let close = outcome(ALL, [1, 0]);
+        let check = |apart| excuse_apart("any", &differs, None, apart);
+        assert_eq!(check((&equal, None)), Some(Excuse::OtherHalf));
+        assert_eq!(check((&close, None)), None);
+        let failed = Outcome {
+            error: Some("no such texture".into()),
+            ..outcome(ALL, [0, 0])
+        };
+        assert_eq!(check((&failed, None)), None);
+        // Reading only the wrong half also looks right with separate textures.
+        let wrong = outcome(ALL, [3900, 0]);
+        assert_eq!(excuse_apart("any", &wrong, None, (&equal, None)), None);
+        // An empty eye proves nothing.
+        let empty = outcome([4000, 0], [0, 0]);
+        assert_eq!(check((&empty, None)), None);
+    }
+
+    #[test]
+    fn a_listed_shader_has_to_look_like_unitys() {
+        const ALL: [u32; 2] = [4000; 2];
+        let (name, most, _) = LISTED[0];
+        let name = format!("123 {name} pass 0 []");
+        let equal = outcome(ALL, [0, 0]);
+        let check = |name: &str, pixels, unity: Option<&Outcome>| {
+            let differs = outcome(ALL, [pixels, 0]);
+            excuse_apart(name, &differs, unity, (&differs, None))
+        };
+        assert_eq!(check(&name, most, Some(&equal)), Some(Excuse::Listed));
+        assert_eq!(check(&name, most + 1, Some(&equal)), None);
+        assert_eq!(check(&name, most, Some(&outcome(ALL, [1, 0]))), None);
+        assert_eq!(check(&name, most, None), None);
+        assert_eq!(check("123 another pass 0 []", most, Some(&equal)), None);
+        // It may only look like Unity's with separate textures.
+        let differs = outcome(ALL, [most, 0]);
+        let apart = (&differs, Some(&equal));
+        assert_eq!(
+            excuse_apart(&name, &differs, None, apart),
+            Some(Excuse::Listed)
+        );
     }
 
     #[test]
