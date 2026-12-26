@@ -25,9 +25,57 @@ fn unbound(mat: &Value) -> Option<bool> {
     )
 }
 
-// Each candidate must be a direct material export whose complete dependency
-// list consists of its own shader and itself. Sharing either invalidates it.
-fn exports(bundle: &Value) -> Option<BTreeMap<i64, i64>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Replace,
+    AlphaOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Dependency {
+    file: i64,
+    path: i64,
+}
+
+impl Dependency {
+    fn read(value: &Value) -> Option<Self> {
+        Some(Self {
+            file: value.get("m_FileID")?.as_i64()?,
+            path: value.get("m_PathID")?.as_i64()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Export {
+    material: i64,
+    fallback: Option<Dependency>,
+}
+
+// Unity serializes the preload set in either order. Only the two local
+// objects may participate, plus at most one external fallback reference.
+fn pair(range: &[Value], material: i64) -> Option<(i64, Export)> {
+    if material == 0 || !(2..=3).contains(&range.len()) {
+        return None;
+    }
+    let mut shader = None;
+    let mut found = false;
+    let mut fallback = None;
+    for value in range {
+        let dep = Dependency::read(value)?;
+        match dep.file {
+            0 if dep.path == material && !found => found = true,
+            0 if dep.path != 0 && dep.path != material && shader.is_none() => {
+                shader = Some(dep.path)
+            }
+            n if n > 0 && dep.path != 0 && fallback.is_none() => fallback = Some(dep),
+            _ => return None,
+        }
+    }
+    found.then_some((shader?, Export { material, fallback }))
+}
+
+fn exports(bundle: &Value) -> Option<BTreeMap<i64, Export>> {
     if !bundle.get("m_Dependencies")?.as_array()?.is_empty()
         || local_path(bundle.get("m_MainAsset")?.get("asset")?)? != 0
     {
@@ -61,19 +109,20 @@ fn exports(bundle: &Value) -> Option<BTreeMap<i64, i64>> {
         if overlaps {
             continue;
         }
-        if let [first, last] = table.get(i..end)?
-            && let Some(shader) = local_path(first)
-            && local_path(last) == Some(asset)
+        if let Some((shader, export)) = pair(table.get(i..end)?, asset)
             && !shared.contains(&asset)
             && !shared.contains(&shader)
         {
-            result.insert(shader, asset);
+            result.insert(shader, export);
         }
     }
     Some(result)
 }
 
-pub(super) fn inspect(file: &SerializedFile, limits: &Limits) -> Option<BTreeSet<i64>> {
+pub(super) fn inspect(
+    file: &SerializedFile,
+    limits: &Limits,
+) -> Option<BTreeMap<i64, Option<Dependency>>> {
     if !file.script_types.is_empty()
         || file.externals.iter().any(|e| {
             !matches!(
@@ -108,7 +157,22 @@ pub(super) fn inspect(file: &SerializedFile, limits: &Limits) -> Option<BTreeSet
     Some(
         exposed?
             .into_iter()
-            .filter_map(|(id, mat)| (owners.get(&id) == Some(&Some(mat))).then_some(id))
+            .filter_map(|(id, export)| {
+                if owners.get(&id) != Some(&Some(export.material)) {
+                    return None;
+                }
+                if let Some(dep) = export.fallback {
+                    let index = usize::try_from(dep.file).ok()?.checked_sub(1)?;
+                    let ext = file.externals.get(index)?;
+                    if ext.path != "Resources/unity_builtin_extra"
+                        || ext.kind != 0
+                        || !ext.asset_path.is_empty()
+                    {
+                        return None;
+                    }
+                }
+                Some((id, export.fallback))
+            })
             .collect(),
     )
 }
@@ -122,17 +186,37 @@ fn literal(s: &Value, field: &str, expected: f64) -> bool {
     })
 }
 
-fn overwrite(s: &Value) -> bool {
+// A dependency must identify the very same built-in reference in the
+// export and in the shader. A shader with other declared dependencies
+// or immutable textures cannot establish that it is the sole fallback.
+fn fallback(shader: &Value, form: &Value, expected: Dependency) -> Option<()> {
+    let [dep] = shader.get("m_Dependencies")?.as_array()? else {
+        return None;
+    };
+    let name = form.get("m_FallbackName")?.as_str()?.trim();
+    (Dependency::read(dep)? == expected
+        && !name.is_empty()
+        && !name.eq_ignore_ascii_case("off")
+        && form.get("m_Dependencies")?.as_array()?.is_empty()
+        && shader.get("m_NonModifiableTextures")?.as_map()?.is_empty())
+    .then_some(())
+}
+
+fn state(s: &Value, mode: Mode) -> bool {
+    let (z_test, src, dst) = match mode {
+        Mode::Replace => (8., 1., 0.),
+        Mode::AlphaOne => (4., 5., 10.),
+    };
     s.get("lighting").and_then(Value::as_bool) == Some(false)
-        && literal(s, "zTest", 8.)
+        && literal(s, "zTest", z_test)
         && literal(s, "zWrite", 0.)
         && literal(s, "culling", 0.)
         && s.get("rtBlend0").is_some_and(|v| {
             [
-                ("srcBlend", 1.),
-                ("destBlend", 0.),
-                ("srcBlendAlpha", 1.),
-                ("destBlendAlpha", 0.),
+                ("srcBlend", src),
+                ("destBlend", dst),
+                ("srcBlendAlpha", src),
+                ("destBlendAlpha", dst),
                 ("blendOp", 0.),
                 ("blendOpAlpha", 0.),
                 ("colMask", 15.),
@@ -140,9 +224,26 @@ fn overwrite(s: &Value) -> bool {
             .iter()
             .all(|&(field, val)| literal(v, field, val))
         })
+        && (mode == Mode::Replace
+            || (s.get("rtSeparateBlend").and_then(Value::as_bool) == Some(false)
+                && literal(s, "alphaToMask", 0.)
+                && literal(s, "offsetFactor", 0.)
+                && literal(s, "offsetUnits", 0.)
+                && ["stencilOp", "stencilOpFront", "stencilOpBack"]
+                    .iter()
+                    .all(|key| {
+                        s.get(key).is_some_and(|op| {
+                            literal(op, "comp", 8.)
+                                && ["pass", "fail", "zFail"].iter().all(|k| literal(op, k, 0.))
+                        })
+                    })))
 }
 
-pub(super) fn eligible(form: &Value) -> Option<()> {
+pub(super) fn eligible(shader: &Value, dep: Option<Dependency>) -> Option<Mode> {
+    let form = shader.get("m_ParsedForm")?;
+    if let Some(dep) = dep {
+        fallback(shader, form, dep)?;
+    }
     let mut props = form
         .get("m_PropInfo")?
         .get("m_Props")?
@@ -158,12 +259,14 @@ pub(super) fn eligible(form: &Value) -> Option<()> {
     }
     let all = passes(form).ok()?;
     let [p] = all.as_slice() else { return None };
-    if integer(p, "m_Type").ok()? != 0
-        || integer(p, "m_ProgramMask").ok()? != 6
-        || !overwrite(p.get("m_State")?)
-    {
+    if integer(p, "m_Type").ok()? != 0 || integer(p, "m_ProgramMask").ok()? != 6 {
         return None;
     }
+    // Preload order and fallback metadata say nothing about blending.
+    let pass_state = p.get("m_State")?;
+    let mode = [Mode::Replace, Mode::AlphaOne]
+        .into_iter()
+        .find(|&mode| state(pass_state, mode))?;
     for stage in ["progVertex", "progFragment"] {
         let variants = stage_variants(p, stage).ok()?;
         let [entry] = variants.as_slice() else {
@@ -173,7 +276,59 @@ pub(super) fn eligible(form: &Value) -> Option<()> {
             return None;
         }
     }
-    Some(())
+    Some(mode)
+}
+
+// A single straight-line return with one write per channel makes the
+// source-alpha blend an overwrite. Do not infer constants across branches,
+// through temporary values, or from the value of a material parameter.
+fn opaque(body: &[ir::Statement]) -> bool {
+    use ir::{ExprKind, Place, Statement};
+    let [statements @ .., Statement::Return] = body else {
+        return false;
+    };
+    let mut mask = 0u8;
+    for stmt in statements {
+        match stmt {
+            Statement::Assign {
+                place: Place::Output(0),
+                components,
+                value,
+            } => {
+                if value.ty.scalar != Scalar::Float
+                    || components.len() != usize::from(value.ty.width)
+                {
+                    return false;
+                }
+                for (i, &c) in components.iter().enumerate() {
+                    if c > 3 || mask & (1 << c) != 0 {
+                        return false;
+                    }
+                    mask |= 1 << c;
+                    if c == 3
+                        && !matches!(&value.kind, ExprKind::Literal(bits) if bits.get(i)==Some(&1f32.to_bits()))
+                    {
+                        return false;
+                    }
+                }
+            }
+            Statement::Assign {
+                place: Place::Temp { .. } | Place::Scratch(_) | Place::Indexable { .. },
+                ..
+            }
+            | Statement::Let(..) => {}
+            _ => return false,
+        }
+    }
+    mask == 15
+}
+
+impl Mode {
+    pub(super) fn accepts(self, fragment: &ir::Module) -> bool {
+        self == Self::Replace
+            || (matches!(fragment.outputs.as_slice(), [out] if out.index == 0 && out.ty.scalar == Scalar::Float && out.ty.width == 4)
+                && opaque(&fragment.body))
+    }
 }
 
 pub(super) fn source(vertex: &ShaderProgram, fragment: &ShaderProgram) -> bool {
@@ -181,10 +336,26 @@ pub(super) fn source(vertex: &ShaderProgram, fragment: &ShaderProgram) -> bool {
         .bindings
         .iter()
         .filter(|b| !matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)));
-    vertex.channels.len()==2 && channel_map(vertex)==17 // position and UV0
-       && vertex.bindings.iter().all(|b|matches!(b.kind,ShaderBindingKind::ConstantBuffer(_)))
-       && textures.next().is_some_and(|t|t.name==SOURCE&&matches!(t.kind,ShaderBindingKind::Texture{dimension:TEXTURE_2D,multisampled:false,..}))
-       && textures.next().is_none()
+    // Exactly position and UV0. The only fragment texture must be the source.
+    let Some(input) = textures.next() else {
+        return false;
+    };
+    vertex.channels.len() == 2
+        && channel_map(vertex) == 17
+        && vertex
+            .bindings
+            .iter()
+            .all(|b| matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)))
+        && input.name == SOURCE
+        && matches!(
+            input.kind,
+            ShaderBindingKind::Texture {
+                dimension: TEXTURE_2D,
+                multisampled: false,
+                ..
+            }
+        )
+        && textures.next().is_none()
 }
 
 #[cfg(test)]
@@ -236,8 +407,27 @@ mod tests {
                 ),
             ])
         };
-        assert_eq!(exports(&bundle(vec![1, 2])), Some(BTreeMap::from([(1, 2)])));
-        for ids in [vec![1, 2, 1], vec![1, 2, 2], vec![1, 3]] {
+        for ids in [vec![1, 2], vec![2, 1]] {
+            assert_eq!(
+                exports(&bundle(ids)),
+                Some(BTreeMap::from([(
+                    1,
+                    Export {
+                        material: 2,
+                        fallback: None
+                    }
+                )]))
+            );
+        }
+        for ids in [
+            vec![1, 2, 1],
+            vec![1, 2, 2],
+            vec![1, 3],
+            vec![2, 2],
+            vec![2, 1, 1],
+            vec![2, 1, 2],
+            vec![0, 2],
+        ] {
             assert_eq!(exports(&bundle(ids)), Some(BTreeMap::new()));
         }
     }
@@ -266,5 +456,96 @@ mod tests {
         fs.bindings.pop();
         fs.bindings.first_mut().unwrap().name = "_Surface".into();
         assert!(!source(&vs, &fs));
+    }
+    #[test]
+    fn only_one_literal_alpha_and_one_exit() {
+        use ir::{Expr, ExprKind, Place, Statement, Type};
+        let write = |lanes: &[u8], bits: &[f32]| Statement::Assign {
+            place: Place::Output(0),
+            components: lanes.to_vec(),
+            value: Expr {
+                ty: Type {
+                    scalar: Scalar::Float,
+                    width: lanes.len() as u8,
+                },
+                kind: ExprKind::Literal(bits.iter().map(|x| x.to_bits()).collect()),
+            },
+        };
+        let rgb = write(&[0, 1, 2], &[0., 0., 0.]);
+        let alpha = write(&[3], &[1.]);
+        let check = |a: Statement| opaque(&[rgb.clone(), a, Statement::Return]);
+        assert!(check(alpha.clone()));
+        assert!(!check(write(&[3], &[0.99])));
+        assert!(!check(write(&[2], &[1.])));
+        assert!(!opaque(&[alpha.clone(), Statement::Return]));
+        assert!(!opaque(&[
+            rgb.clone(),
+            alpha.clone(),
+            alpha.clone(),
+            Statement::Return
+        ]));
+        for stmt in [Statement::Discard, Statement::Return, Statement::Loop] {
+            assert!(!opaque(&[
+                stmt,
+                rgb.clone(),
+                alpha.clone(),
+                Statement::Return
+            ]));
+        }
+        let mut read = alpha.clone();
+        if let Statement::Assign { value, .. } = &mut read {
+            value.kind = ExprKind::Read(Place::Input(0));
+        }
+        assert!(!check(read));
+    }
+    #[test]
+    fn builtin_pointer_must_match_the_only_shader_dependency() {
+        let external = |path| {
+            fields(vec![
+                ("m_FileID", Value::I32(2)),
+                ("m_PathID", Value::I64(path)),
+            ])
+        };
+        let dep = Dependency { file: 2, path: 4 };
+        let pair0 = Export {
+            material: 2,
+            fallback: Some(dep),
+        };
+        for ids in [[external(4), ptr(1), ptr(2)], [ptr(2), external(4), ptr(1)]] {
+            assert_eq!(pair(&ids, 2), Some((1, pair0)));
+        }
+        for ids in [
+            [ptr(1), ptr(2), ptr(3)],
+            [external(4), external(5), ptr(2)],
+            [external(0), ptr(2), ptr(1)],
+        ] {
+            assert!(pair(&ids, 2).is_none());
+        }
+        let shader = |deps| {
+            fields(vec![
+                ("m_Dependencies", Value::Array(deps)),
+                ("m_NonModifiableTextures", Value::Map(vec![])),
+            ])
+        };
+        let form = |name: &str| {
+            fields(vec![
+                ("m_FallbackName", Value::String(name.into())),
+                ("m_Dependencies", Value::Array(vec![])),
+            ])
+        };
+        let good = shader(vec![external(4)]);
+        let named = form("fallback");
+        assert_eq!(fallback(&good, &named, dep), Some(()));
+        for deps in [
+            vec![],
+            vec![external(5)],
+            vec![external(4), external(4)],
+            vec![ptr(4)],
+        ] {
+            assert!(fallback(&shader(deps), &named, dep).is_none());
+        }
+        for name in ["", "Off"] {
+            assert!(fallback(&good, &form(name), dep).is_none());
+        }
     }
 }

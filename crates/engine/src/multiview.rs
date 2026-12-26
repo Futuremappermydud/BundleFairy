@@ -108,8 +108,9 @@ pub fn convert_shaders(
             .to_owned();
         let white = samplers::eligible(shader.field("m_ParsedForm")?, unbound.get(&object.path_id))
             .unwrap_or_default();
-        let blit = fullscreen.contains(&object.path_id)
-            && fullscreen::eligible(shader.field("m_ParsedForm")?).is_some();
+        let blit = fullscreen
+            .get(&object.path_id)
+            .and_then(|&dep| fullscreen::eligible(&shader, dep));
         let mut converted = convert_shader(
             &mut shader,
             limits,
@@ -125,7 +126,7 @@ pub fn convert_shaders(
             && converted.2.need.save > 0
             && let Some((packed, groups, mut candidate)) =
                 arrays::pack(bundle, file, object.path_id, &converted.2.need, limits)
-            && let Ok(retry) = convert_shader(&mut candidate, limits, true, false, &white, &groups)
+            && let Ok(retry) = convert_shader(&mut candidate, limits, true, None, &white, &groups)
             && retry.2.need.save == 0
         {
             *file = packed;
@@ -202,7 +203,7 @@ fn convert_shader(
     shader: &mut Value,
     limits: &Limits,
     birp: bool,
-    blit: bool,
+    blit: Option<fullscreen::Mode>,
     white: &BTreeSet<String>,
     groups: &BTreeMap<String, Vec<String>>,
 ) -> Result<(Fidelity, String, Draws)> {
@@ -232,7 +233,7 @@ fn convert_shader(
         None => None,
     };
     let mut output = Output {
-        blit: birp && blit,
+        blit: if birp { blit } else { None },
         white: birp.then_some(white),
         groups,
         need: arrays::Need::default(),
@@ -322,7 +323,7 @@ pub struct Variant {
 }
 
 struct Output<'a> {
-    blit: bool,
+    blit: Option<fullscreen::Mode>,
     white: Option<&'a BTreeSet<String>>,
     groups: &'a BTreeMap<String, Vec<String>>,
     need: arrays::Need,
@@ -604,7 +605,10 @@ impl Output<'_> {
             }
             None => ir::lower(&stage_input(&vertex.program)?)?,
         };
-        let blit = multiview && self.blit && fullscreen::source(&vertex.program, &fragment.program);
+        let fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
+        let blit = multiview
+            && self.blit.is_some_and(|mode| mode.accepts(&fragment_module))
+            && fullscreen::source(&vertex.program, &fragment.program);
         if blit {
             notes.insert("inferred stereo screen source for a standalone fullscreen material");
         }
@@ -613,7 +617,7 @@ impl Output<'_> {
                 || screens.contains(name)
                 || (blit && name == fullscreen::SOURCE)
         };
-        let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
+        let mut modules = [vertex_module, fragment_module];
         for module in &mut modules {
             if from_instanced {
                 check_eye_independent(module)?;
