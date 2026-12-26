@@ -128,6 +128,22 @@ as many pixels, the shader magnifies rounding and the test cannot judge it. It i
 with other settings, and counted as unstable if none of them help. The few variants that differ
 anyway are listed in the code with the reason and the most pixels that may differ.
 
+**Geometry shaders** need another renderer, since SwiftShader has none: Apple's OpenGL 4.1, which every
+Mac has. It does not read OpenGL ES, so `glslangValidator` checks these texts first
+(`brew install glslang`). They are compared in two ways:
+
+- With D3D11, like the others, but without splitting any triangles. Where the pieces' vertices
+  start is up to the driver, and a geometry shader can tell.
+- With our version for one eye, in the same renderer and with split triangles. Both eyes have to look
+  like it, and no instability excuses a difference.
+
+Grass scatters its blades with `frac(sin(x) * 43758.5)`, which turns the last bit of `x` into another
+blade. No two renderers agree on that, and Apple's OpenGL does not always agree with itself. So programs
+with a geometry stage are drawn with the factor 43.75 instead, in every version alike.
+
+Two deliberate mistakes were tried on `Snail/Marker` and `Roystan/Grass`: leaving out `gl_Layer`, and
+swapping the eyes' matrices. Each failed all nine variants.
+
 This does not show that Unity's Quest player accepts the metadata, or how a headset's GPU
 and its lower precision behave.
 

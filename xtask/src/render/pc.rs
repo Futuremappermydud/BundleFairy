@@ -327,6 +327,7 @@ fn collect_sources(
                         before,
                         ours: source.clone(),
                         unity: None,
+                        single: None,
                         original: Some(programs_for(&originals, &plain)?),
                     });
                 }

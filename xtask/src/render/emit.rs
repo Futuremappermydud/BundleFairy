@@ -565,6 +565,7 @@ fn job(
                 seed,
                 depth: Depth::Forward,
                 nudge,
+                split: true,
             },
             false,
             &screen,

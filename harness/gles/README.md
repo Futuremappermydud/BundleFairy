@@ -14,13 +14,34 @@ python3 harness/gles/self-test.py /tmp/bf-gles "$gles_lib"
 
 The runner loads `libEGL.dylib` and `libGLESv2.dylib` from the directory
 argument. It tries ANGLE on Vulkan with SwiftShader, then ANGLE on Metal,
-then the library's default. Use `--backend vulkan|metal|direct|default`
+then the library's default. Use `--backend vulkan|metal|direct|default|opengl`
 before the job or mode to select a backend explicitly. The `direct` option
 loads the `libswiftshader_libEGL.dylib` and `libswiftshader_libGLESv2.dylib`
 pair in the same directory. A custom installation may require running from
 that directory or setting `DYLD_LIBRARY_PATH` and `VK_ICD_FILENAMES` to
 the library directory and its `vk_swiftshader_icd.json`, respectively.
 The platform and device values come from the [ANGLE EGL extension definitions](https://chromium.googlesource.com/angle/angle/+/HEAD/include/EGL/eglext_angle.h).
+
+## Geometry and tessellation stages
+
+None of those backends has them, and a program with one is refused there. Use
+`--backend opengl` for it, which loads Apple's own OpenGL 4.1 and ignores the
+directory argument. It has no OpenGL ES, so the runner writes `#version 410 core`
+in place of the ES versions and removes extensions, and uniform locations as for
+version 300 es. So this backend does not show that a text is valid OpenGL ES; use
+`glslangValidator` for that, as `cargo xtask render quest` does. Storage buffers
+and multiview are missing.
+
+A geometry stage picks the layer to draw into by itself, so with `multiview 1` the
+whole array is attached and drawn once (`layered_geometry`). After tessellation
+Apple's driver has two faults that the runner works around:
+
+- It ignores `gl_Layer`. The runner passes the layer on to the fragment stage
+  instead, and draws once for each layer, dropping what is for the other
+  (`filtered_layers`).
+- It runs everything up to the geometry stage on the CPU, where `sin` and `cos`
+  are off by up to 0.001, against 0.0000001 on the GPU. The runner replaces them.
+  `tan` and `atan` are off by about as much and stay as they are.
 
 ## Job format
 
@@ -48,7 +69,8 @@ texture shadow 2d DEPTH32F 1 1 1 point clamp compare 0000003f
 end
 ```
 
-- Programs use Unity's combined `#ifdef VERTEX` and `#ifdef FRAGMENT` form.
+- Programs use Unity's combined `#ifdef VERTEX` and `#ifdef FRAGMENT` form,
+  and `HULL`, `DOMAIN` and `GEOMETRY` alike. Patches have three vertices.
   Each stage begins with its own version. The runner flips Unity's uniform
   location define to 0 for version 300 es and preserves it for version 310 es.
 - Indices are unsigned 32-bit triangle list indices. Each named attribute
@@ -93,6 +115,7 @@ continues with later draws, and exits 1 if any draw failed.
 | ANGLE Metal | OpenGL ES 3.0.0 (same ANGLE build) | ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Version 27.2 (Build 26B5101f)) | No / no |
 | SwiftShader direct | OpenGL ES 3.0 SwiftShader 4.6.6.6 | Google SwiftShader | No / no |
 | ANGLE default | OpenGL ES 3.0.0 (same ANGLE build) | ANGLE (Apple, Apple M4 Pro, OpenGL 4.1 Metal - 91.7) | No / no |
+| Apple OpenGL | 4.1 Metal - 91.7 | Apple M4 Pro | No / no |
 
 The ANGLE requestable extension strings were empty in these probes.
 Direct SwiftShader did not expose the request extension API.

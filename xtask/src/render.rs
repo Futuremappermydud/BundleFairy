@@ -951,6 +951,9 @@ struct Scene {
     seed: u64,
     depth: Depth,
     nudge: Nudge,
+    /// Whether tessellation splits anything. Renderers start the pieces at
+    /// different vertices, and a geometry shader can tell.
+    split: bool,
 }
 
 /// Relative change that a stable shader should not show: some 16 times the
@@ -1117,6 +1120,7 @@ fn draw_json(
         seed,
         depth,
         nudge,
+        split: true,
     };
     let is_screen = |stage: usize, _: u32, name: &str| {
         let changed = screen_textures(case, stage);
@@ -1405,6 +1409,7 @@ fn values(item: &ShaderParameter, element: usize, scene: Scene) -> Vec<u8> {
         seed,
         depth,
         nudge,
+        split,
     } = scene;
     let count = if item.is_matrix != 0 {
         16
@@ -1466,6 +1471,10 @@ fn values(item: &ShaderParameter, element: usize, scene: Scene) -> Vec<u8> {
             Some(vec![flip, 0.3, 100.0, 0.01])
         }
         "_ScreenParams" => Some(vec![128.0, 128.0, 1.0 + 1.0 / 128.0, 1.0 + 1.0 / 128.0]),
+        // Into how many pieces to split each edge. Others are left at random
+        // values below 1, which split nothing.
+        "_TessellationUniform" if split => Some(vec![1.5 + noise(&item.name, 0, seed)]),
+        "_TessellationUniform" => Some(vec![1.0]),
         _ => None,
     });
     match known {
@@ -1818,6 +1827,7 @@ mod tests {
             seed: 0,
             depth: Depth::Forward,
             nudge: Nudge::Nothing,
+            split: true,
         };
         let data = contents(&info, scene).unwrap();
         assert_ne!(data[..16], data[32..48], "_Color");
@@ -1853,6 +1863,7 @@ mod tests {
             seed: 0,
             depth: Depth::Forward,
             nudge: Nudge::Nothing,
+            split: true,
         };
         let data = contents(&info, scene).unwrap();
         assert_eq!(data.len(), 32);
@@ -1877,6 +1888,7 @@ mod tests {
                 seed: 0,
                 depth: Depth::Forward,
                 nudge: Nudge::Nothing,
+                split: true,
             };
             let bytes = values(&item, instance, scene);
             let words = bytes.as_chunks::<4>().0;
@@ -1920,6 +1932,33 @@ mod tests {
     }
 
     #[test]
+    fn splits_triangles_only_where_one_renderer_draws_both_images() {
+        let item = ShaderParameter {
+            name: "_TessellationUniform".into(),
+            component: 0,
+            rows: 1,
+            columns: 1,
+            is_matrix: 0,
+            array_size: 0,
+            offset: 0,
+        };
+        let value = |seed, split| {
+            let scene = Scene {
+                view: View::Both,
+                seed,
+                depth: Depth::Reversed,
+                nudge: Nudge::Nothing,
+                split,
+            };
+            f32::from_le_bytes(values(&item, 0, scene)[..4].try_into().unwrap())
+        };
+        for seed in 0..8 {
+            assert_eq!(value(seed, false), 1.0);
+            assert!(value(seed, true) > 1.0);
+        }
+    }
+
+    #[test]
     fn moves_the_image_of_single_eye_and_stereo_programs_alike() {
         let matrix = |name: &str, element, view, nudge| {
             let item = ShaderParameter {
@@ -1936,6 +1975,7 @@ mod tests {
                 seed: 0,
                 depth: Depth::Reversed,
                 nudge,
+                split: true,
             };
             values(&item, element, scene)
         };

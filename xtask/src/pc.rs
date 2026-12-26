@@ -12,6 +12,7 @@ use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 use crate::{
     corpus::{Asset, count, expect, note},
     quest::{TEXTURES, check_archive, half, number, pixels, psnr, text, without},
+    render::{passes, shaders},
     serialized::check_components,
 };
 
@@ -20,6 +21,10 @@ const ASSET_BUNDLE: i32 = 142;
 const TARGETS: [&str; 2] = ["pc-birp-spi", "pc-birp-sp"];
 /// Why Quest shaders from Unity 2021 or later cannot be converted yet.
 const NEW_QUEST_SHADER: &str = "a Quest shader from Unity 2021 or later";
+/// Why none with a geometry stage can.
+const QUEST_GEOMETRY: &str = "tessellation and geometry shaders from Quest";
+/// The bit of a geometry stage in `m_ProgramMask`.
+const GEOMETRY_BIT: u64 = 1 << 3;
 
 pub fn dir() -> PathBuf {
     crate::root().join("target/pc")
@@ -35,7 +40,7 @@ pub fn prepare() -> Result<()> {
 }
 
 /// Assets without a Quest half are converted to Quest first. All of those have to
-/// make it back, except the ones from Unity 2021 or later.
+/// make it back, except the ones from Unity 2021 or later, or with a geometry shader.
 pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let id = asset.id;
@@ -70,13 +75,18 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
         let major = bundle.unity_version.split('.').next();
         major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 2021))
     });
+    let refusal = if has_geometry(&quest)? {
+        Some(QUEST_GEOMETRY)
+    } else {
+        is_new.then_some(NEW_QUEST_SHADER)
+    };
     for target in TARGETS {
         let profile = TargetProfile::by_id(target)?;
         let output = if has_quest {
             asset.convert(&input, profile)?
         } else {
             let output = convert(&input, profile, &limits);
-            let output = expect(output, is_new.then_some(NEW_QUEST_SHADER)).context(target)?;
+            let output = expect(output, refusal).context(target)?;
             if let Some(output) = &output {
                 check_components(&output.bytes).context(target)?;
             }
@@ -102,6 +112,18 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
         count(format!("{target} from {from}: converted"));
     }
     Ok(())
+}
+
+fn has_geometry(bundle: &[u8]) -> Result<bool> {
+    for shader in shaders(bundle)?.values() {
+        for pass in passes(shader)? {
+            let mask = pass.field("m_ProgramMask")?.as_u64().unwrap_or_default();
+            if mask & GEOMETRY_BIT != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {
