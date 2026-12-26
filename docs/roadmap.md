@@ -26,12 +26,12 @@ Each milestone ends with something people can use. Sabers come first.
       corpus assets and `quest-urp-multiview` 178, and both convert the demo bundles. All of them
       load in Unity 6000.4.7f1. Left: draw them, and check against a real Beat Saber URP build
       and on a headset.
-- [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the corpus
-      has all of these but walls, and 178 of its 202 assets convert to every target. Left: Quest
-      packages for notes (`.cyoob`) and walls (`.box`), which need examples in the corpus first;
-      what some maps need on Quest: `bfi`, texture arrays, 3D textures and geometry shaders;
-      crunched DXT5 and BC4 textures, which two notes and a platform have; and the CRCs that a
-      map's `Info.dat` lists.
+- [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the
+      corpus has all of these but walls, and 178 of its 202 assets convert to every target.
+      Left: Quest packages for notes (`.cyoob`) and walls (`.box`), which need examples in the
+      corpus first; what some maps need on Quest: `bfi`, texture arrays, 3D textures and
+      geometry shaders; and crunched DXT5 and BC4 textures, which two notes and a platform have.
+      Out of scope: the CRCs in a Vivify map's `Info.dat`.
 
 **Test harness, alongside 1 to 3.** Start with a small Unity scene that renders a
 bundle to images on a Mac. Then try the PC game under CrossOver and the Quest build
