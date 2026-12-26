@@ -51,16 +51,19 @@ pub fn convert_bundle(
             closed.then_some(&bundle),
         )?;
         if let Some(defaults) = defaults {
-            // Apply both changes to the same material before serializing it.
+            // Apply all changes to the same material before serializing it.
             for object in file.objects.clone() {
                 if file.object_type(&object)?.class_id != MATERIAL {
                     continue;
                 }
                 let mut material = file.read_object(&object, limits)?;
+                let cleared = material
+                    .get_mut("stringTagMap")
+                    .is_some_and(|tags| multiview::set_camera_depth_tag(tags, false));
                 let marked = defaults.mark_material(&mut material, &mut report.entries);
                 let changed =
                     multiview::instancing::apply(&ordinary, &mut material, &mut report.entries);
-                if marked || changed {
+                if cleared || marked || changed {
                     file.replace_object(object.path_id, &material)?;
                 }
             }

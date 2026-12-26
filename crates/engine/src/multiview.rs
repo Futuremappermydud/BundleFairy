@@ -50,6 +50,8 @@ const PATCH_PROGRAMS: i64 = 0x30;
 const PATCH_REQUIREMENTS: i64 = 0x30000;
 
 const LOOSE: &str = "$Globals";
+const CAMERA_DEPTH: &str = "_CameraDepthTexture";
+const CAMERA_DEPTH_TAG: &str = "BundleFairyCameraDepth";
 const STEREO_GLOBALS: &str = "UnityStereoGlobals";
 const STEREO_GLOBALS_SIZE: i32 = 1088;
 /// Unity scales screen positions by this, whose sign is that of the platform.
@@ -217,6 +219,7 @@ fn convert_shader(
             grabbed.insert(name.to_owned());
         }
     }
+    let global_depth = birp && camera_depth_is_global(form, &grabbed);
     let source = Blob::read_player(shader, D3D11, limits)?;
     let keyword_form = match form.get("m_KeywordNames") {
         Some(_) => {
@@ -243,6 +246,7 @@ fn convert_shader(
         known: HashMap::new(),
         notes: BTreeSet::new(),
         point_only: birp,
+        camera_depth: false,
         limits,
         size: 0,
     };
@@ -252,11 +256,15 @@ fn convert_shader(
         .is_some_and(|values| values.len() > 1);
     let form = shader.field_mut("m_ParsedForm")?;
     for sub_shader in array_mut(form.field_mut("m_SubShaders")?)? {
+        output.camera_depth = false;
         for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
             if multiple {
                 keep_d3d11(pass)?;
             }
             output.pass(pass, keyword_form.as_ref())?;
+        }
+        if birp && let Some(tags) = sub_shader.get_mut("m_Tags").and_then(|v| v.get_mut("tags")) {
+            set_camera_depth_tag(tags, global_depth && output.camera_depth);
         }
     }
     let Output {
@@ -285,6 +293,44 @@ fn convert_shader(
             need,
         },
     ))
+}
+
+// A named grab or a material property can supply the same name locally.
+fn camera_depth_is_global(form: &Value, grabbed: &BTreeSet<String>) -> bool {
+    !grabbed.contains(CAMERA_DEPTH)
+        && form
+            .get("m_PropInfo")
+            .and_then(|info| info.get("m_Props"))
+            .and_then(Value::as_array)
+            .is_some_and(|props| {
+                !props
+                    .iter()
+                    .any(|prop| prop.get("m_Name").and_then(Value::as_str) == Some(CAMERA_DEPTH))
+            })
+}
+
+fn reads_camera_depth(program: &ShaderProgram) -> bool {
+    !program.code.is_empty()
+        && [TEXTURE_2D, TEXTURE_2D_ARRAY].into_iter().any(|dimension| {
+            texture_names(&program.bindings, dimension).any(|name| name == CAMERA_DEPTH)
+        })
+}
+
+/// Only converted subshaders may supply this tag. Material overrides would
+/// otherwise take precedence over the selected subshader in Material.GetTag.
+pub(crate) fn set_camera_depth_tag(tags: &mut Value, required: bool) -> bool {
+    let Value::Map(tags) = tags else {
+        return false;
+    };
+    let before = tags.len();
+    tags.retain(|(key, _)| key.as_str() != Some(CAMERA_DEPTH_TAG));
+    if required {
+        tags.push((
+            Value::String(CAMERA_DEPTH_TAG.into()),
+            Value::String("1".into()),
+        ));
+    }
+    required || tags.len() != before
 }
 
 /// The legacy parsed form interleaves records from all APIs, each indexing its
@@ -335,6 +381,8 @@ struct Output<'a> {
     notes: BTreeSet<&'static str>,
     /// Only a direct point-input GS on every pass can require a point mesh.
     point_only: bool,
+    /// Union of the linked variants of the current subshader only.
+    camera_depth: bool,
     limits: &'a Limits,
     size: u64,
 }
@@ -566,6 +614,8 @@ impl Output<'_> {
         old_names: &BTreeMap<i64, String>,
         keyword: Option<u16>,
     ) -> Result<()> {
+        // Player builds move the final texture bindings into a separate record.
+        self.camera_depth |= reads_camera_depth(&program);
         if let Some(keyword) = keyword {
             let parsed = player_record(&variant.parsed, &program, keyword)?;
             let parameters = ShaderParameters {
@@ -1608,6 +1658,63 @@ mod tests {
                 multisampled,
             },
         }
+    }
+
+    #[test]
+    fn camera_depth_requires_linked_2d_or_array_binding() {
+        let mut program = variant(&[], &[]).program;
+        program.bindings = vec![texture(CAMERA_DEPTH, 0, TEXTURE_2D, false)];
+        assert!(!reads_camera_depth(&program));
+        program.code = b"void main() {}".to_vec();
+        assert!(reads_camera_depth(&program));
+        program.bindings = vec![texture(CAMERA_DEPTH, 4, TEXTURE_2D_ARRAY, false)];
+        assert!(reads_camera_depth(&program));
+        program.bindings = vec![
+            texture("_CameraDepthTextureCopy", 0, TEXTURE_2D, false),
+            texture("_CameraDepthNormalsTexture", 1, TEXTURE_2D_ARRAY, false),
+            texture(CAMERA_DEPTH, 2, 4, false),
+            texture(CAMERA_DEPTH, 3, TEXTURE_2D, true),
+            ShaderBinding {
+                name: CAMERA_DEPTH.into(),
+                register: 4,
+                kind: ShaderBindingKind::ConstantBuffer(0),
+            },
+        ];
+        assert!(!reads_camera_depth(&program));
+    }
+
+    #[test]
+    fn camera_depth_excludes_named_grabs_and_local_properties() {
+        let form = |name: &str| {
+            let prop = fields(vec![("m_Name", Value::String(name.into()))]);
+            let info = fields(vec![("m_Props", Value::Array(vec![prop]))]);
+            fields(vec![("m_PropInfo", info)])
+        };
+        let mut grabs = BTreeSet::from(["_GrabTexture".into()]);
+        assert!(camera_depth_is_global(&form("_MainTex"), &grabs));
+        assert!(!camera_depth_is_global(&form(CAMERA_DEPTH), &grabs));
+        grabs.insert(CAMERA_DEPTH.into());
+        assert!(!camera_depth_is_global(&form("_MainTex"), &grabs));
+    }
+
+    #[test]
+    fn camera_depth_replaces_source_tags_and_clears_material_overrides() {
+        let text = |s: &str| Value::String(s.into());
+        let ordinary = (text("RenderType"), text("Opaque"));
+        let mut tags = Value::Map(vec![
+            ordinary.clone(),
+            (text(CAMERA_DEPTH_TAG), text("0")),
+            (text(CAMERA_DEPTH_TAG), text("1")),
+        ]);
+        let mut other = tags.clone();
+        assert!(set_camera_depth_tag(&mut tags, true));
+        assert_eq!(
+            tags,
+            Value::Map(vec![ordinary.clone(), (text(CAMERA_DEPTH_TAG), text("1"))])
+        );
+        assert!(set_camera_depth_tag(&mut other, false));
+        assert_eq!(other, Value::Map(vec![ordinary]));
+        assert!(!set_camera_depth_tag(&mut other, false));
     }
 
     #[test]
