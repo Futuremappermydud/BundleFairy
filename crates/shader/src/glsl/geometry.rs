@@ -261,9 +261,8 @@ pub(super) fn stages(
     } else {
         gs.push_str("    gl_Position = bf_position;\n");
     }
-    if !multiview {
-        gs.push_str("    gl_Layer = bf_targetEye;\n");
-    }
+    // A mono target has no layer selector. OVR multiview supplies its own.
+    // Adreno can reject the entire mono program even for a constant layer 0.
     gs.push_str("    EmitVertex();\n}\n");
     gs.push_str("void main()\n{\n");
     writer.locals(gs);
@@ -469,7 +468,7 @@ mod tests {
         assert!(result.source.contains("bf_targetEye = 0;"));
         assert!(!result.source.contains("bf_geometryEye"));
         assert!(!result.source.contains("gl_ViewID_OVR"));
-        assert!(result.source.contains("gl_Layer = bf_targetEye;"));
+        assert!(!result.source.contains("gl_Layer"));
         assert!(!result.source.contains("bf_vertex(1);"));
         geometry.invocations = 17;
         assert!(write_geometry(&vertex, &geometry, &fragment, options).is_err());
@@ -575,6 +574,7 @@ mod tests {
         assert!(!mono.source.contains("bf_patchEye"));
         assert!(!mono.source.contains("bf_domainEye"));
         assert!(mono.source.contains("bf_targetEye = 0;"));
+        assert!(!mono.source.contains("gl_Layer"));
         assert_eq!(source.matches("bf_position.w - 2.0").count(), 1);
         assert!(!source.contains("bf_vertex("));
         geometry.input = InputPrimitive::Line;
