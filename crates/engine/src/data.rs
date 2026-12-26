@@ -28,6 +28,8 @@ const BC6H: i64 = 24;
 const BC7: i64 = 25;
 const BC4: i64 = 26;
 const BC5: i64 = 27;
+const DXT1_CRUNCHED: i64 = 28;
+const DXT5_CRUNCHED: i64 = 29;
 const ETC1: i64 = 34;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
@@ -38,7 +40,7 @@ const PORTABLE: [i64; 3] = [ALPHA8, RGB24, RGBA32];
 /// Alignment of each piece of data in a resource file.
 const RESOURCE_ALIGN: usize = 16;
 
-/// Checks that a finished file only has data that `target` can use.
+/// Checks that a finished file has only translated formats or known fallbacks.
 pub fn check(
     file: &SerializedFile,
     bundle: &Bundle,
@@ -52,12 +54,14 @@ pub fn check(
     for object in &file.objects {
         let class = file.object_type(object)?.class_id;
         let value = file.read_object(object, limits)?;
-        if let Some(stream) = Stream::of(&value)? {
-            stream.read(bundle)?;
-        }
+        let streamed = Stream::of(&value)?
+            .map(|stream| stream.read(bundle))
+            .transpose()?;
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
             let format = integer(&value, "m_TextureFormat")?;
-            if !PORTABLE.contains(&format) && !compressed.contains(&format) {
+            if is_crunch_fallback(class, target, format) {
+                check_crunch(&value, texture_bytes(&value, streamed)?, format, limits)?;
+            } else if !PORTABLE.contains(&format) && !compressed.contains(&format) {
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
         }
@@ -205,11 +209,27 @@ pub fn convert(
             .transpose()?;
         let mut converted = None;
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
-            let data = match streamed {
-                Some(data) => data,
-                None => value.field("image data")?.as_bytes().unwrap_or_default(),
+            let data = texture_bytes(&value, streamed)?;
+            let format = integer(&value, "m_TextureFormat")?;
+            let (fidelity, note) = if is_crunch_fallback(class, target, format) {
+                // Unity Crunch stores all mips together. The decoder exposes only
+                // the top mip, so leave the entire stream and metadata intact.
+                check_crunch(&value, data, format, limits)?;
+                (
+                    Fidelity::Fallback,
+                    Some(format!(
+                        "Preserved DXT Crunch format {format} and all mips. Quest runtime decoding is unverified."
+                    )),
+                )
+            } else {
+                converted = convert_texture(&value, data, target, limits)?;
+                let fidelity = match &converted {
+                    Some(texture) if texture.loses_range => Fidelity::Fallback,
+                    Some(_) => Fidelity::Translated,
+                    None => Fidelity::Exact,
+                };
+                (fidelity, converted.as_ref().map(|item| item.note.into()))
             };
-            converted = convert_texture(&value, data, target, limits)?;
             entries.push(ReportEntry {
                 kind: "texture".into(),
                 name: value
@@ -217,14 +237,8 @@ pub fn convert(
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
-                fidelity: match converted {
-                    Some(Texture {
-                        loses_range: true, ..
-                    }) => Fidelity::Fallback,
-                    Some(_) => Fidelity::Translated,
-                    None => Fidelity::Exact,
-                },
-                note: converted.as_ref().map(|item| item.note.into()),
+                fidelity,
+                note,
             });
         }
         if class == VIDEO {
@@ -267,6 +281,68 @@ pub fn convert(
         }
     }
     Ok(())
+}
+
+fn texture_bytes<'a>(value: &'a Value, streamed: Option<&'a [u8]>) -> Result<&'a [u8]> {
+    match streamed {
+        Some(data) => Ok(data),
+        None => Ok(value.field("image data")?.as_bytes().unwrap_or_default()),
+    }
+}
+
+fn is_crunch_fallback(class: i32, target: Platform, format: i64) -> bool {
+    class == TEXTURE_2D
+        && target == Platform::Android
+        && matches!(format, DXT1_CRUNCHED | DXT5_CRUNCHED)
+}
+
+/// Validate the big-endian CRN header and mip extents against the Unity
+/// metadata. The compressed contents are left to the runtime decoder.
+fn check_crunch(value: &Value, data: &[u8], format: i64, limits: &Limits) -> Result<()> {
+    const MIP_TABLE: usize = 70;
+    let invalid = || Error::Malformed("inconsistent Unity Crunch texture".into());
+    let word = |i| {
+        data.get(i..)
+            .and_then(|bytes: &[u8]| bytes.first_chunk::<2>())
+            .copied()
+            .map(u16::from_be_bytes)
+            .ok_or_else(invalid)
+    };
+    let dword = |i| {
+        data.get(i..)
+            .and_then(|bytes: &[u8]| bytes.first_chunk::<4>())
+            .copied()
+            .map(u32::from_be_bytes)
+            .ok_or_else(invalid)
+    };
+    let width = size(value, "m_Width")?;
+    let height = size(value, "m_Height")?;
+    let mips = size(value, "m_MipCount")?;
+    let header = usize::from(word(2)?);
+    let codec = if format == DXT1_CRUNCHED { 0 } else { 2 };
+    if !data.starts_with(b"Hx")
+        || size(value, "m_ImageCount")? != 1
+        || size(value, "m_CompleteImageSize")? as usize != data.len()
+        || dword(6)? as usize != data.len()
+        || u32::from(word(12)?) != width
+        || u32::from(word(14)?) != height
+        || mips > width.max(height).ilog2() + 1
+        || data.get(16..19) != Some(&[mips as u8, 1, codec])
+        || header != MIP_TABLE + 4 * mips as usize
+    {
+        return Err(invalid());
+    }
+    let mut next = data.len();
+    let mut decoded = 0u64;
+    for mip in (0..mips).rev() {
+        let offset = dword(MIP_TABLE + mip as usize * 4)? as usize;
+        if offset < header || offset >= next {
+            return Err(invalid());
+        }
+        next = offset;
+        decoded += u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4;
+    }
+    limits.check_unpacked(decoded)
 }
 
 /// The largest image of a texture as RGBA, and its width and height.
@@ -459,6 +535,42 @@ mod tests {
         }
         assert!(converted(ETC2_RGB, [4, 4], &[7; 8], Platform::Android).is_none());
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
+    }
+
+    #[test]
+    fn crunch_requires_a_matching_2d_header_and_complete_mip_chain() {
+        for (format, codec) in [(DXT1_CRUNCHED, 0), (DXT5_CRUNCHED, 2)] {
+            assert!(is_crunch_fallback(TEXTURE_2D, Platform::Android, format));
+            assert!(!is_crunch_fallback(CUBEMAP, Platform::Android, format));
+            assert!(!is_crunch_fallback(TEXTURE_2D, Platform::Windows, format));
+            let mut value = texture(format, 4, 4);
+            *value.field_mut("m_MipCount").unwrap() = Value::I32(2);
+            if let Value::Struct(fields) = &mut value {
+                fields.push(("m_CompleteImageSize".into(), Value::I32(86)));
+            }
+            let mut data = vec![
+                b'H', b'x', 0, 78, 0, 0, 0, 0, 0, 86, 0, 0, 0, 4, 0, 4, 2, 1, codec,
+            ];
+            data.resize(70, 0);
+            data.extend([0, 0, 0, 78, 0, 0, 0, 82]);
+            data.resize(86, 0);
+            let validate = |data: &[u8]| check_crunch(&value, data, format, &Limits::default());
+            validate(&data).unwrap();
+            assert!(validate(&[]).is_err());
+            for index in [0, 3, 9, 13, 15, 16, 17, 18, 73, 77] {
+                let mut corrupt = data.clone();
+                corrupt[index] = 255;
+                assert!(validate(&corrupt).is_err());
+            }
+            let small = Limits {
+                max_unpacked_bytes: 64,
+                ..Limits::default()
+            };
+            assert!(matches!(
+                check_crunch(&value, &data, format, &small),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
     }
 
     #[test]
