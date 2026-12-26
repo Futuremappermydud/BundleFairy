@@ -162,6 +162,24 @@ fn a_geometry_shader_writes_the_slice_before_every_emit() {
 }
 
 #[test]
+fn the_eye_comes_before_inputs_without_a_register() {
+    // Game Porting Toolkit crashes if it follows the primitive's number.
+    let primitive = SignatureElement {
+        register: None,
+        system: SignatureSemantic::PrimitiveId,
+        ..x("SV_PrimitiveID", 0)
+    };
+    let signatures = [vec![float4("DATA", 0), primitive], vec![float4("DATA", 0)]];
+    let code = [triangles(3), vec![show_eye(), simple(Opcode::Emit)]].concat();
+    let output = instance(&shader(Stage::Geometry, signatures, code), &input()).unwrap();
+    let chunks = dxbc::chunks(&output.container).unwrap();
+    let inputs = chunks.iter().find(|chunk| &chunk.tag == b"ISGN").unwrap();
+    let inputs = Signature::decode(*b"ISGN", inputs.data).unwrap();
+    let names: Vec<_> = inputs.elements.iter().map(|item| &item.name[..]).collect();
+    assert_eq!(names, ["DATA", EYE_SEMANTIC, "SV_PrimitiveID"]);
+}
+
+#[test]
 fn stages_before_a_geometry_shader_only_pass_the_eye_on() {
     for stage in [Stage::Vertex, Stage::Domain] {
         let input = StereoInput {

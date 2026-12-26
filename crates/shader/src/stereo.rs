@@ -813,9 +813,14 @@ impl Pass<'_> {
             } else {
                 (EYE_SEMANTIC, SignatureSemantic::None)
             };
-            signature
-                .elements
-                .push(element(name, system, register, usage));
+            // Game Porting Toolkit crashes if this follows an element without a
+            // register, such as the primitive's number.
+            let elements = &mut signature.elements;
+            let at = elements
+                .iter()
+                .position(|item| item.register.is_none())
+                .unwrap_or(elements.len());
+            elements.insert(at, element(name, system, register, usage));
         }
         Ok(())
     }
