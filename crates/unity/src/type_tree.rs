@@ -305,7 +305,11 @@ impl Names<'_> {
         // Offsets into the middle of a string would let a small file expand
         // into a huge number of name bytes.
         let start = start as usize;
-        let at_start = start == 0 || table.as_bytes().get(start - 1) == Some(&0);
+        // Unity 2019.4 also encodes "vector" with the suffix of "staticvector".
+        // Only allow that documented alias, never arbitrary suffixes of local input.
+        let at_start = start == 0
+            || table.as_bytes().get(start - 1) == Some(&0)
+            || offset == (COMMON | 0x341);
         let name: Arc<str> = table
             .get(start..)
             .filter(|_| at_start)
@@ -395,6 +399,15 @@ pub(crate) mod tests {
         let deep: Vec<_> = (0..=MAX_DEPTH + 1).map(row).collect();
         assert!(matches!(try_tree(&deep), Err(Error::LimitExceeded(_))));
         assert!(try_tree(&deep[..=usize::from(MAX_DEPTH)]).is_ok());
+    }
+
+    #[test]
+    fn legacy_vector_alias_roundtrips() {
+        let mut bytes = blob(&[(0, "vector", "Base", -1, 0)], 21, Endian::Little);
+        bytes[12..16].copy_from_slice(&(COMMON | 0x341).to_le_bytes());
+        let tree = TypeTree::parse(&mut EndianReader::new(&bytes, Endian::Little), 21).unwrap();
+        assert_eq!(&*tree.nodes()[0].type_name, "vector");
+        assert_eq!(tree.nodes()[0].type_offset, COMMON | 0x341);
     }
 
     #[test]
