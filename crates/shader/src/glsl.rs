@@ -815,7 +815,6 @@ impl<'a> Writer<'a> {
                 self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
                 match place {
                     Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
-                    _ if self.options.multiview => "(gl_InvocationID >> 1)".into(),
                     _ => "gl_InvocationID".into(),
                 }
             }

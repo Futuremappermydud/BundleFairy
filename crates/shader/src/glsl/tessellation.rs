@@ -59,8 +59,8 @@ impl<'a> Writers<'a> {
             Some(HULL_OUT),
             Some(DOMAIN_OUT),
         )?;
-        // Eye duplication happens in GS. A view-dependent patch would need
-        // a different execution model to keep both eyes' inputs intact.
+        // The original patch math must be view independent. Forward the
+        // vertex view index separately for the geometry stage.
         if [vertex, &hull, &domain].iter().any(|w| w.eye) {
             return Err(Error::Unsupported(
                 "view-dependent tessellation patch".into(),
@@ -87,14 +87,15 @@ impl<'a> Writers<'a> {
         shared: &Shared,
     ) {
         // Positions stay in the source coordinate system until GS EmitVertex.
-        interface(vs, vertex.module, "out", VERTEX_OUT, "");
+        let multiview = shared.options.multiview;
+        interface(vs, vertex.module, "out", VERTEX_OUT, "", multiview);
         program(vs, vertex, shared, "main");
 
         out.push_str("\n#ifdef HULL\n");
         shared.header(out, self.hull.module);
         out.push_str("layout(vertices = 3) out;\n");
-        interface(out, vertex.module, "in", VERTEX_OUT, "[]");
-        interface(out, vertex.module, "out", HULL_OUT, "[]");
+        interface(out, vertex.module, "in", VERTEX_OUT, "[]", multiview);
+        interface(out, vertex.module, "out", HULL_OUT, "[]", multiview);
         out.push_str("float bf_factor0, bf_factor1, bf_factor2, bf_factor3;\n");
         program(out, &self.hull, shared, "bf_levels");
         out.push_str("void main()\n{\n    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n");
@@ -105,6 +106,9 @@ impl<'a> Writers<'a> {
                     "    {HULL_OUT}{i}[gl_InvocationID] = {VERTEX_OUT}{i}[gl_InvocationID];"
                 ),
             );
+        }
+        if multiview {
+            out.push_str("    bf_patchEye[gl_InvocationID] = bf_controlEye[gl_InvocationID];\n");
         }
         // Only invocation zero owns the patch levels. Run the original
         // control flow in a helper so its returns cannot skip the final copy.
@@ -132,8 +136,8 @@ impl<'a> Writers<'a> {
             out,
             format_args!("layout(triangles, {}, ccw{mode}) in;", self.spacing),
         );
-        interface(out, vertex.module, "in", HULL_OUT, "[]");
-        interface(out, self.domain.module, "out", DOMAIN_OUT, "");
+        interface(out, vertex.module, "in", HULL_OUT, "[]", multiview);
+        interface(out, self.domain.module, "out", DOMAIN_OUT, "", multiview);
         program(out, &self.domain, shared, "main");
         out.push_str("#endif\n");
     }
@@ -146,11 +150,25 @@ fn program(out: &mut String, writer: &Writer, shared: &Shared, name: &str) {
     }
     line(out, format_args!("void {name}()\n{{"));
     writer.locals(out);
+    if shared.options.multiview {
+        match writer.module.stage {
+            Stage::Vertex => out.push_str("    bf_controlEye = int(gl_ViewID_OVR);\n"),
+            Stage::Domain => out.push_str("    bf_domainEye = bf_patchEye[0];\n"),
+            _ => {}
+        }
+    }
     out.push_str(&writer.body);
     out.push_str("}\n");
 }
 
-fn interface(out: &mut String, producer: &Module, direction: &str, prefix: &str, array: &str) {
+fn interface(
+    out: &mut String,
+    producer: &Module,
+    direction: &str,
+    prefix: &str,
+    array: &str,
+    multiview: bool,
+) {
     for (i, v) in producer.outputs.iter().enumerate() {
         let ty = type_name(v.ty);
         line(
@@ -158,8 +176,17 @@ fn interface(out: &mut String, producer: &Module, direction: &str, prefix: &str,
             format_args!("layout(location = {i}) {direction} highp {ty} {prefix}{i}{array};"),
         );
     }
+    if multiview {
+        let location = producer.outputs.len();
+        line(
+            out,
+            format_args!(
+                "layout(location = {location}) flat {direction} highp int {prefix}Eye{array};"
+            ),
+        );
+    }
 }
 
-pub(super) fn domain_inputs(out: &mut String, domain: &Module) {
-    interface(out, domain, "in", DOMAIN_OUT, "[]");
+pub(super) fn domain_inputs(out: &mut String, domain: &Module, multiview: bool) {
+    interface(out, domain, "in", DOMAIN_OUT, "[]", multiview);
 }
