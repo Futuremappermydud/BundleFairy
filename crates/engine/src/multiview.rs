@@ -90,21 +90,12 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let notes = convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
+        let (fidelity, note) =
+            convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
         if let Some(defaults) = defaults.as_deref_mut() {
             defaults.record_shader(object.path_id, shader.field_mut("m_ParsedForm")?);
         }
         file.replace_object(object.path_id, &shader)?;
-        let mut note = String::from("from its Direct3D 11 variants");
-        let fidelity = if notes.contains(TESSELLATION_NOTE) {
-            Fidelity::Fallback
-        } else {
-            Fidelity::Translated
-        };
-        for extra in notes {
-            note.push_str("; ");
-            note.push_str(extra);
-        }
         entries.push(ReportEntry {
             kind: "shader".into(),
             name,
@@ -126,8 +117,31 @@ pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-/// Returns notes for the report.
-fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'static str>> {
+/// A shader may consist entirely of empty passes, external references or
+/// parameter records. A readable blob alone does not prove any code ran
+/// through the translator.
+fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, String) {
+    let has_code = programs
+        .iter()
+        .any(|entry| matches!(entry, ShaderEntry::Program(p) if !p.code.is_empty()));
+    let mut note = if has_code {
+        String::from("from its Direct3D 11 variants")
+    } else {
+        String::from("no executable program emitted from the source passes")
+    };
+    let fidelity = if !has_code || notes.contains(TESSELLATION_NOTE) {
+        Fidelity::Fallback
+    } else {
+        Fidelity::Translated
+    };
+    for extra in notes {
+        note.push_str("; ");
+        note.push_str(extra);
+    }
+    (fidelity, note)
+}
+
+fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<(Fidelity, String)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
     for pass in passes(form)? {
@@ -178,6 +192,7 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
     let Output {
         programs, notes, ..
     } = output;
+    let report = shader_report(&programs, notes);
     let segmented = source.programs.segmented;
     let mut blob = source;
     blob.programs = ShaderPrograms {
@@ -185,7 +200,7 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
         segmented,
     };
     blob.write_only(shader, GLES3)?;
-    Ok(notes)
+    Ok(report)
 }
 
 /// The legacy parsed form interleaves records from all APIs, each indexing its
@@ -1277,6 +1292,30 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_reports_require_a_nonempty_program() {
+        let mut program = variant(&[], &[]).program;
+        let mut entries = vec![];
+        assert_eq!(
+            shader_report(&entries, BTreeSet::new()).0,
+            Fidelity::Fallback
+        );
+        entries.push(ShaderEntry::Program(program.clone()));
+        let (status, note) = shader_report(&entries, BTreeSet::new());
+        assert_eq!(status, Fidelity::Fallback);
+        assert!(note.contains("no executable program"));
+        program.code = b"void main() {}".to_vec();
+        entries.push(ShaderEntry::Program(program));
+        assert_eq!(
+            shader_report(&entries, BTreeSet::new()).0,
+            Fidelity::Translated
+        );
+        assert_eq!(
+            shader_report(&entries, BTreeSet::from([TESSELLATION_NOTE])).0,
+            Fidelity::Fallback
+        );
+    }
 
     fn variant(words: &[&str], uniforms: &[(&str, &str)]) -> Variant {
         // Minimal player program header with no code, bindings or channels.
