@@ -23,6 +23,8 @@ use crate::shader_object::*;
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
 /// Program types.
+/// GLES 3.1 with the Android extension pack, which has geometry shaders.
+const GLES31_EXTENDED_PROGRAM: i32 = 2;
 const GLES31_PROGRAM: i32 = 3;
 const GLES3_PROGRAM: i32 = 4;
 const SM5_PROGRAMS: [i32; 2] = [16, 18];
@@ -42,6 +44,7 @@ const MAX_LINKS: usize = 1 << 12;
 const MAX_COMPARISONS: usize = 1 << 24;
 
 const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, so displacement between vertices and patch culling are lost";
+const GEOMETRY_NOTE: &str = "it has a geometry shader, which has not been checked on Quest";
 /// The hull/domain bits of the pass mask and requirements word.
 const PATCH_PROGRAMS: i64 = 0x30;
 const PATCH_REQUIREMENTS: i64 = 0x30000;
@@ -244,14 +247,13 @@ impl Output<'_> {
         if let Some(platforms) = pass.get_mut("m_Platforms") {
             *platforms = Value::Bytes(vec![GLES3 as u8]);
         }
-        if !stage_variants(pass, "progGeometry")?.is_empty() {
-            return Err(Error::Unsupported("geometry shaders on Quest".into()));
-        }
         if !stage_variants(pass, "progRayTracing")?.is_empty() {
             return Err(Error::Unsupported("ray tracing shaders on Quest".into()));
         }
         let tessellated = !stage_variants(pass, "progHull")?.is_empty()
             || !stage_variants(pass, "progDomain")?.is_empty();
+        // OpenGL ES has these, but not together with multiview.
+        let has_geometry = !stage_variants(pass, "progGeometry")?.is_empty();
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
         let form = player.map_or(&empty, |(form, _)| form);
@@ -263,11 +265,16 @@ impl Output<'_> {
             if hulls.is_empty() || domains.is_empty() {
                 return Err(Error::Unsupported("incomplete tessellation pass".into()));
             }
-            self.notes.insert(TESSELLATION_NOTE);
             (hulls, domains)
         } else {
             (Vec::new(), Vec::new())
         };
+        let geometries = self.variants(form, pass, "progGeometry", false)?;
+        if has_geometry {
+            self.notes.insert(GEOMETRY_NOTE);
+        } else if tessellated {
+            self.notes.insert(TESSELLATION_NOTE);
+        }
         if vertices.is_empty()
             && fragments.is_empty()
             && stage_variants(pass, "progVertex")?.is_empty()
@@ -275,8 +282,11 @@ impl Output<'_> {
         {
             return Ok(());
         }
-        let from_instanced =
-            player.is_some() && !tessellated && vertices.is_empty() && fragments.is_empty();
+        let from_instanced = player.is_some()
+            && !tessellated
+            && !has_geometry
+            && vertices.is_empty()
+            && fragments.is_empty();
         let (vertices, fragments) = if from_instanced {
             self.notes
                 .insert("from stereo-keyword variants with no stereo or instance inputs");
@@ -294,7 +304,7 @@ impl Output<'_> {
         }
 
         let mut names = Names::empty();
-        let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
+        let mut vertex_records = Records::default();
         let keyword = player.map(|(_, index)| *index);
         for variants in [&hulls, &domains] {
             if !only_in(variants, &vertices, Variant::words).is_empty() {
@@ -303,7 +313,15 @@ impl Output<'_> {
                 ));
             }
         }
-        for link in links(&vertices, &fragments, Variant::words)? {
+        let links = links(&vertices, &fragments, Variant::words)?;
+        let linked_geometries = if has_geometry {
+            let geometries =
+                geometry_variants(&links, [&vertices, &fragments, &geometries], Variant::words)?;
+            geometries.into_iter().map(Some).collect()
+        } else {
+            vec![None; links.len()]
+        };
+        for (link, geometry) in links.into_iter().zip(linked_geometries) {
             let extra = link.extra(Variant::words);
             let Link {
                 vertex,
@@ -314,10 +332,11 @@ impl Output<'_> {
             if !extra.is_empty() {
                 add_keywords(&mut parsed, &donor.parsed, &extra, (form, pass))?;
             }
-            let mut source = vertex;
-            if vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
-                source = without_shadows(vertex, &vertices)?;
-            }
+            let source = shadowless(vertex, &vertices)?;
+            let geometry = match geometry {
+                Some(geometry) => Some(shadowless(geometry, &geometries)?),
+                None => None,
+            };
             let keywords = vertex.keywords.iter().map(String::as_str);
             let mut wanted: BTreeSet<_> = keywords.chain(extra.iter().copied()).collect();
             if wanted.remove(SCREEN_SHADOWS) {
@@ -332,9 +351,14 @@ impl Output<'_> {
             } else {
                 None
             };
+            let stages = Stages {
+                vertex: source,
+                patch,
+                geometry,
+                fragment,
+            };
             for multiview in [false, true] {
-                let (mut program, notes) =
-                    self.translate(source, fragment, patch, from_instanced, multiview)?;
+                let (mut program, notes) = self.translate(stages, from_instanced, multiview)?;
                 program.keywords.clone_from(&vertex.program.keywords);
                 if !extra.is_empty() {
                     add_words(&mut program.keywords, &donor.program.keywords, &extra);
@@ -356,41 +380,53 @@ impl Output<'_> {
                 )?;
             }
         }
-        for fragment in &fragments {
-            for multiview in [false, true] {
-                let mut empty = fragment
-                    .program
-                    .with_code(gles_kind(&fragment.program), Vec::new());
-                set_multiview(&mut empty, multiview);
-                self.push_variant(
-                    &mut fragment_records,
-                    (&fragment.parsed, fragment.group),
-                    empty,
-                    &mut names,
-                    &old_names,
-                    keyword,
-                )?;
+        let mut written = vec![("progVertex", vertex_records)];
+        // Their code is in the vertex programs. Unity 2021 has no entries for
+        // hull, domain and geometry programs, and 2019 is taken to have empty
+        // ones, as it has for pixel programs.
+        let mut others = vec![("progFragment", &fragments)];
+        if has_geometry && keyword.is_none() {
+            others.extend([
+                ("progHull", &hulls),
+                ("progDomain", &domains),
+                ("progGeometry", &geometries),
+            ]);
+            others.retain(|(_, variants)| !variants.is_empty());
+        }
+        for (stage, variants) in others {
+            let mut records = Records::default();
+            for variant in variants {
+                let kind = match has_geometry {
+                    true => GLES31_EXTENDED_PROGRAM,
+                    false => gles_kind(&variant.program),
+                };
+                for multiview in [false, true] {
+                    let mut empty = variant.program.with_code(kind, Vec::new());
+                    set_multiview(&mut empty, multiview);
+                    self.push_variant(
+                        &mut records,
+                        (&variant.parsed, variant.group),
+                        empty,
+                        &mut names,
+                        &old_names,
+                        keyword,
+                    )?;
+                }
             }
+            written.push((stage, records));
         }
-        for (stage, records) in [
-            ("progVertex", vertex_records),
-            ("progFragment", fragment_records),
-        ] {
-            records.write(pass.field_mut(stage)?, tessellated)?;
+        let loses_tessellation = tessellated && !has_geometry;
+        for (stage, records) in written {
+            records.write(pass.field_mut(stage)?, loses_tessellation)?;
         }
-        if tessellated {
+        if loses_tessellation {
             let mask = pass.field_mut("m_ProgramMask")?;
             set_integer(mask, mask.as_i64().unwrap_or_default() & !PATCH_PROGRAMS)?;
-            for stage in ["progHull", "progDomain"] {
-                let stage = pass.field_mut(stage)?;
-                for field in [
-                    "m_SubPrograms",
-                    "m_PlayerSubPrograms",
-                    "m_ParameterBlobIndices",
-                ] {
-                    if let Some(array) = stage.get_mut(field) {
-                        array_mut(array)?.clear();
-                    }
+        }
+        if loses_tessellation || has_geometry && keyword.is_some() {
+            for stage in ["progHull", "progDomain", "progGeometry"] {
+                if let Some(stage) = pass.get_mut(stage) {
+                    clear_stage(stage)?;
                 }
             }
         }
@@ -490,27 +526,57 @@ impl Output<'_> {
 
     fn translate(
         &self,
-        vertex: &Variant,
-        fragment: &Variant,
-        patch: Option<(&Variant, &Variant)>,
+        stages: Stages,
         from_instanced: bool,
         multiview: bool,
     ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
+        let Stages {
+            vertex,
+            patch,
+            geometry,
+            fragment,
+        } = stages;
         let mut notes = BTreeSet::new();
         let mut sources = vec![&vertex.program, &fragment.program];
-        let vertex_module = match patch {
-            Some((hull, domain)) => {
+        let mut translated = match (geometry, patch) {
+            (Some(geometry), _) => {
+                sources.extend(
+                    patch
+                        .iter()
+                        .flat_map(|(hull, domain)| [&hull.program, &domain.program]),
+                );
+                sources.push(&geometry.program);
+                let patch = match patch {
+                    Some((hull, domain)) => {
+                        Some((stage_input(&hull.program)?, stage_input(&domain.program)?))
+                    }
+                    None => None,
+                };
+                Translated::Pipeline(Box::new(ir::lower_pipeline(
+                    &stage_input(&vertex.program)?,
+                    patch.as_ref().map(|(hull, domain)| (hull, domain)),
+                    &stage_input(&geometry.program)?,
+                )?))
+            }
+            (None, Some((hull, domain))) => {
                 sources.push(&domain.program);
-                ir::lower_tessellation(
+                Translated::Vertex(Box::new(ir::lower_tessellation(
                     &stage_input(&vertex.program)?,
                     &stage_input(&hull.program)?,
                     &stage_input(&domain.program)?,
-                )?
+                )?))
             }
-            None => ir::lower(&stage_input(&vertex.program)?)?,
+            (None, None) => {
+                Translated::Vertex(Box::new(ir::lower(&stage_input(&vertex.program)?)?))
+            }
         };
         let is_screen = |name: &str| is_screen_texture(name, self.grabbed, false);
-        let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
+        let mut fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
+        let mut modules = match &mut translated {
+            Translated::Vertex(module) => vec![module.as_mut()],
+            Translated::Pipeline(pipeline) => pipeline.modules().collect(),
+        };
+        modules.push(&mut fragment_module);
         for module in &mut modules {
             if from_instanced {
                 check_eye_independent(module)?;
@@ -529,20 +595,22 @@ impl Output<'_> {
                 ir::multiview(module, &CAMERA, is_screen)?;
             }
         }
-        let [vertex_module, fragment_module] = &modules;
-        let kind = patch.is_some()
-            || sources
-                .iter()
-                .any(|program| SM5_PROGRAMS.contains(&program.kind));
-        let options = Options {
-            es31: kind,
-            multiview,
+        let (kind, linked) = match &translated {
+            Translated::Vertex(module) => {
+                let mut sources = sources.iter();
+                let es31 =
+                    patch.is_some() || sources.any(|program| SM5_PROGRAMS.contains(&program.kind));
+                let options = Options { es31, multiview };
+                let kind = if es31 { GLES31_PROGRAM } else { GLES3_PROGRAM };
+                (kind, glsl::write(module, &fragment_module, options)?)
+            }
+            Translated::Pipeline(pipeline) => (
+                GLES31_EXTENDED_PROGRAM,
+                glsl::write_pipeline(pipeline, &fragment_module, multiview)?,
+            ),
         };
-        let linked = glsl::write(vertex_module, fragment_module, options)?;
-        let mut output = vertex.program.with_code(
-            if kind { GLES31_PROGRAM } else { GLES3_PROGRAM },
-            linked.source.clone().into_bytes(),
-        );
+        let code = linked.source.clone().into_bytes();
+        let mut output = vertex.program.with_code(kind, code);
         // Unity's own value for Direct3D has extra bits, so work it out.
         output.source_map = vertex
             .program
@@ -553,6 +621,22 @@ impl Output<'_> {
         describe(&mut output, &linked, &sources)?;
         Ok((output, notes))
     }
+}
+
+/// The variants that go into one program.
+#[derive(Clone, Copy)]
+struct Stages<'a> {
+    vertex: &'a Variant,
+    /// The hull and domain ones.
+    patch: Option<(&'a Variant, &'a Variant)>,
+    geometry: Option<&'a Variant>,
+    fragment: &'a Variant,
+}
+
+/// What runs before the fragment stage.
+enum Translated {
+    Vertex(Box<ir::Module>),
+    Pipeline(Box<ir::Pipeline>),
 }
 
 #[derive(Default)]
@@ -596,21 +680,43 @@ impl Records {
         *stage.field_mut("m_ParameterBlobIndices")? =
             Value::Array(indices.into_iter().map(Value::Array).collect());
         // All generated bindings are variant-specific, including loose uniforms.
-        let common = stage.field_mut("m_CommonParameters")?;
-        for field in [
-            "m_VectorParams",
-            "m_MatrixParams",
-            "m_TextureParams",
-            "m_BufferParams",
-            "m_ConstantBuffers",
-            "m_ConstantBufferBindings",
-            "m_UAVParams",
-            "m_Samplers",
-        ] {
-            array_mut(common.field_mut(field)?)?.clear();
-        }
-        Ok(())
+        clear_common(stage)
     }
+}
+
+/// Empties a stage whose code is in the vertex programs.
+fn clear_stage(stage: &mut Value) -> Result<()> {
+    for field in [
+        "m_SubPrograms",
+        "m_PlayerSubPrograms",
+        "m_ParameterBlobIndices",
+    ] {
+        if let Some(array) = stage.get_mut(field) {
+            array_mut(array)?.clear();
+        }
+    }
+    match stage.get("m_CommonParameters") {
+        Some(_) => clear_common(stage),
+        None => Ok(()),
+    }
+}
+
+/// Removes what all variants of a stage share. It uses the pass's old names.
+fn clear_common(stage: &mut Value) -> Result<()> {
+    let common = stage.field_mut("m_CommonParameters")?;
+    for field in [
+        "m_VectorParams",
+        "m_MatrixParams",
+        "m_TextureParams",
+        "m_BufferParams",
+        "m_ConstantBuffers",
+        "m_ConstantBufferBindings",
+        "m_UAVParams",
+        "m_Samplers",
+    ] {
+        array_mut(common.field_mut(field)?)?.clear();
+    }
+    Ok(())
 }
 
 fn drop_patch_requirements(record: &mut Value) -> Result<()> {
@@ -742,6 +848,14 @@ pub fn names_by_index(pass: &Value) -> Result<BTreeMap<i64, String>> {
         .ok_or_else(|| Error::Malformed("shader name table".into()))
 }
 
+/// The variant itself, or the one like it without shadows from the main light.
+fn shadowless<'a>(variant: &'a Variant, variants: &'a [Variant]) -> Result<&'a Variant> {
+    match variant.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
+        true => without_shadows(variant, variants),
+        false => Ok(variant),
+    }
+}
+
 /// The variant that differs only in not having shadows from the main light.
 pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<&'a Variant> {
     let wanted = || {
@@ -832,6 +946,50 @@ fn links<'a, T>(
         Some(fragment) => Err(refuse("vertex", fragment)),
         None => Ok(links),
     }
+}
+
+/// The geometry variant of each link, out of the vertex, fragment and geometry
+/// variants.
+///
+/// Links are only made for what the vertex and fragment stages tell apart. If a
+/// geometry stage tells more apart, something would be lost.
+fn geometry_variants<'a, T>(
+    links: &[Link<T>],
+    [vertices, fragments, geometries]: [&'a [T]; 3],
+    words: fn(&T) -> &[String],
+) -> Result<Vec<&'a T>> {
+    let all = vertices.len() + fragments.len() + geometries.len();
+    let pairs = links.len().saturating_mul(geometries.len());
+    if pairs.saturating_mul(all) > MAX_COMPARISONS {
+        return Err(Error::Unsupported("too many shader variants".into()));
+    }
+    let find = |link: &Link<T>| {
+        let both = words(link.vertex).iter().chain(words(link.donor));
+        let both: BTreeSet<_> = both.map(String::as_str).collect();
+        let mut found = None;
+        for geometry in geometries {
+            let mut wanted = both.clone();
+            wanted.extend(words(geometry).iter().map(String::as_str));
+            if !is_used(geometry, &wanted, geometries, words)
+                || !is_used(link.vertex, &wanted, vertices, words)
+                || !is_used(link.donor, &wanted, fragments, words)
+            {
+                continue;
+            }
+            if wanted.len() > both.len() {
+                return Err(Error::Unsupported(
+                    "keywords that only geometry programs tell apart".into(),
+                ));
+            }
+            found = Some(geometry);
+        }
+        found.ok_or_else(|| {
+            let keywords: Vec<_> = both.iter().copied().collect();
+            let keywords = keywords.join(" ");
+            Error::Unsupported(format!("no geometry variant for [{keywords}]"))
+        })
+    };
+    links.iter().map(find).collect()
 }
 
 /// Whether Direct3D would use this variant for `wanted`, which has all of its
@@ -988,7 +1146,9 @@ fn describe(
     linked: &Linked,
     sources: &[&ShaderProgram],
 ) -> Result<()> {
-    for uniforms in [&linked.fragment_uniforms, &linked.vertex_uniforms] {
+    // Unity's order.
+    let first = [&linked.fragment_uniforms, &linked.vertex_uniforms];
+    for uniforms in first.into_iter().chain(&linked.other_uniforms) {
         if !uniforms.is_empty() {
             program.buffers.push(loose_uniforms(uniforms)?);
         }
@@ -1292,6 +1452,8 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod passes;
 
     /// Links variants given as keywords, and shows each program as
     /// `vertex+extra>fragment`.

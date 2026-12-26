@@ -21,10 +21,6 @@ license = "custom"
 md5 = "16495d3eebedab5dbf483bf6642a58a9"
 url = "https://beatmods.com/files/3940/Indianapolis.avatar"
 
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
-
 [[asset]]
 id = 3942
 name = "Magic Wands"
@@ -1273,8 +1269,8 @@ md5 = "245db78772b8a6f11954f736af10e2d9"
 url = "https://beatmods.com/files/6781/Kwangya Portal.plat"
 
 [asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
+quest-birp-multiview = "texture format 28"
+quest-urp-multiview = "texture format 28"
 
 [[asset]]
 id = 6786
@@ -1951,8 +1947,8 @@ map = "43999"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
+quest-birp-multiview = "texture of class 117"
+quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 1446668609
@@ -1967,8 +1963,8 @@ map = "43999"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
+quest-birp-multiview = "texture of class 117"
+quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 2158164444
@@ -2084,10 +2080,6 @@ md5 = "2f4f07c03f58dd64d15840f528265843"
 url = "https://cdn.repo.totalbs.dev/3360852256.vivify"
 map = "43a4b"
 
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
-
 [[asset]]
 id = 2608972127
 name = "[Extra Sensory II] Asatsumei - Yoi Okashi to Warui Okashi (Windows 2021)"
@@ -2098,10 +2090,6 @@ license = "none stated"
 md5 = "e8385ed3733cbe8a64a2382cfb420fed"
 url = "https://cdn.repo.totalbs.dev/2608972127.vivify"
 map = "43a4b"
-
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
 
 [[asset]]
 id = 2815762046
@@ -2201,10 +2189,6 @@ url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
 inside = "bundleWindows2019.vivify"
 map = "538b8"
 
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
-
 [[asset]]
 id = 2783364766
 name = "Worlds A Fuck (Windows 2021)"
@@ -2216,10 +2200,6 @@ md5 = "383f952f0d959b9b66a44b3d4c9d7c93"
 url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
 inside = "bundleWindows2021.vivify"
 map = "538b8"
-
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
 
 [[asset]]
 id = 1537606531
@@ -2253,8 +2233,8 @@ map = "512ea"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
+quest-birp-multiview = "texture format 27"
+quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 2703028256
@@ -2270,8 +2250,8 @@ map = "512ea"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
+quest-birp-multiview = "texture format 27"
+quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 2625965631
@@ -2303,10 +2283,6 @@ url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
 inside = "bundleWindows2019.vivify"
 map = "50158"
 
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
-
 [[asset]]
 id = 3450104893
 name = "[Vivify] acloudyskye - Algae (Windows 2021)"
@@ -2318,10 +2294,6 @@ md5 = "9f59b770709c82cb5ae9e634b5559424"
 url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
 inside = "bundleWindows2021.vivify"
 map = "50158"
-
-[asset.refused]
-quest-birp-multiview = "geometry shaders on Quest"
-quest-urp-multiview = "geometry shaders on Quest"
 
 [[asset]]
 id = 3819234534
