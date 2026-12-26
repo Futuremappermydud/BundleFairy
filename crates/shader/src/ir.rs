@@ -11,11 +11,14 @@ mod opengl;
 #[cfg(test)]
 mod tests;
 
-pub use lower::{BufferLayout, MemberLayout, StageInput, lower, lower_tessellation};
+pub use lower::{
+    BufferLayout, MemberLayout, StageInput, check_geometry_link, lower, lower_geometry,
+    lower_tessellation,
+};
 pub use multiview::{CameraNames, direct3d_clip_space, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};
 
-use crate::sm5::Stage;
+use crate::sm5::{InputPrimitive, OutputTopology, Stage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scalar {
@@ -156,6 +159,13 @@ pub enum Place {
     /// A row of the immediate constant buffer, as unsigned integers.
     Immediates(Box<Expr>),
     Input(usize),
+    /// One corner of the preceding stage's output. None selects SV_Position.
+    GeometryInput {
+        input: Option<usize>,
+        corner: Box<Expr>,
+    },
+    PrimitiveId,
+    GsInstanceId,
     Output(usize),
     Position,
     FragCoord,
@@ -217,6 +227,10 @@ pub enum Statement {
     Break,
     Continue,
     Discard,
+    /// Snapshot the current geometry output registers into the strip.
+    Emit,
+    /// Start a new strip without emitting a vertex.
+    Cut,
     Return,
 }
 
@@ -288,6 +302,16 @@ pub struct Module {
     pub uses_clip_space: bool,
     /// The position is for Direct3D's clip space and has to be converted.
     pub is_direct3d_position: bool,
+}
+
+/// A single-stream geometry program and its per-invocation output bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Geometry {
+    pub module: Module,
+    pub input: InputPrimitive,
+    pub output: OutputTopology,
+    pub max_vertices: u32,
+    pub invocations: u32,
 }
 
 impl Type {
@@ -450,7 +474,8 @@ impl Expr {
 impl Place {
     fn walk_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         match self {
-            Self::Indexable { row, .. }
+            Self::GeometryInput { corner: row, .. }
+            | Self::Indexable { row, .. }
             | Self::Immediates(row)
             | Self::Block { row, .. }
             | Self::StereoMatrix { row, .. }

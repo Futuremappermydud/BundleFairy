@@ -1,6 +1,8 @@
 //! Lowering is tested from bytecode, and the passes through the GLSL they lead
 //! to. That the images are right is checked by `cargo xtask render quest`.
 
+mod geometry;
+
 use bundle_fairy_core::Error;
 
 use super::*;

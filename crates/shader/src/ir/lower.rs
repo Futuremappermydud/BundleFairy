@@ -1,5 +1,9 @@
 //! Bytecode to IR.
 
+mod geometry;
+
+pub use geometry::{check_geometry_link, lower_geometry};
+
 use bundle_fairy_core::{Error, Result};
 
 use super::{
@@ -91,26 +95,46 @@ struct Lower<'a> {
     scratch: u32,
     index: usize,
     temp_base: u32,
+    /// Number of corners in a geometry input primitive. Zero in other stages.
+    corners: u32,
 }
 
 type SignatureElements = Vec<SignatureElement>;
 
 fn decode(input: &StageInput) -> Result<(Program, SignatureElements, SignatureElements)> {
     let mut program = None;
-    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    let (mut inputs, mut outputs) = (None, None);
     for chunk in dxbc::chunks(input.container)? {
         match &chunk.tag {
-            b"SHDR" | b"SHEX" => program = Some(Program::decode(chunk.data)?),
-            b"ISGN" => inputs = Signature::decode(chunk.tag, chunk.data)?.elements,
-            b"OSGN" => outputs = Signature::decode(chunk.tag, chunk.data)?.elements,
-            b"ISG1" | b"OSG1" | b"OSG5" => {
+            b"SHDR" | b"SHEX" if program.is_none() => program = Some(Program::decode(chunk.data)?),
+            b"ISGN" if inputs.is_none() => inputs = Some(Signature::decode(chunk.tag, chunk.data)?),
+            b"OSGN" | b"OSG5" if outputs.is_none() => {
+                outputs = Some(Signature::decode(chunk.tag, chunk.data)?)
+            }
+            b"SHDR" | b"SHEX" | b"ISGN" | b"OSGN" | b"OSG5" => {
+                return Err(Error::Malformed(
+                    "duplicate shader program or signature".into(),
+                ));
+            }
+            b"ISG1" | b"OSG1" => {
                 return Err(unsupported("extended signature"));
             }
             _ => {}
         }
     }
     let program = program.ok_or_else(|| Error::Malformed("no shader program".into()))?;
-    Ok((program, inputs, outputs))
+    if program.stage != Stage::Geometry
+        && outputs
+            .as_ref()
+            .is_some_and(|s| s.layout == dxbc::SignatureLayout::Stream)
+    {
+        return Err(unsupported("stream signature outside geometry stage"));
+    }
+    Ok((
+        program,
+        inputs.map_or_else(Vec::new, |s| s.elements),
+        outputs.map_or_else(Vec::new, |s| s.elements),
+    ))
 }
 
 /// Translates a vertex or pixel program.
@@ -119,6 +143,16 @@ pub fn lower(input: &StageInput) -> Result<Module> {
     if !matches!(program.stage, Stage::Vertex | Stage::Pixel) {
         return Err(unsupported(format!("{} program", program.stage)));
     }
+    lower_module(input, &program, &inputs, &outputs, 0)
+}
+
+fn lower_module(
+    input: &StageInput,
+    program: &Program,
+    inputs: &[SignatureElement],
+    outputs: &[SignatureElement],
+    corners: u32,
+) -> Result<Module> {
     let module = Module {
         stage: program.stage,
         inputs: Vec::new(),
@@ -133,9 +167,10 @@ pub fn lower(input: &StageInput) -> Result<Module> {
         uses_clip_space: false,
         is_direct3d_position: false,
     };
-    let mut lower = Lower::new(&program, input, module)?;
-    lower.signature_inputs(&inputs)?;
-    lower.signature_outputs(&outputs)?;
+    let mut lower = Lower::new(program, input, module)?;
+    lower.corners = corners;
+    lower.signature_inputs(inputs)?;
+    lower.signature_outputs(outputs)?;
     lower.instructions()?;
     Ok(lower.module)
 }
@@ -163,6 +198,7 @@ impl<'a> Lower<'a> {
             scratch: 0,
             index: 0,
             temp_base: 0,
+            corners: 0,
         })
     }
 
@@ -581,15 +617,26 @@ impl Lower<'_> {
                     self.module.inputs.push(varying);
                     Place::Input(self.module.inputs.len() - 1)
                 }
-                SignatureSemantic::Position if !vertex => Place::FragCoord,
-                SignatureSemantic::IsFrontFace if !vertex => Place::FrontFacing,
+                SignatureSemantic::Position if self.corners != 0 => Place::Position,
+                SignatureSemantic::PrimitiveId
+                    if self.corners != 0 && element.register.is_none() =>
+                {
+                    // vPrim has its own register file.
+                    continue;
+                }
+                SignatureSemantic::Position if self.program.stage == Stage::Pixel => {
+                    Place::FragCoord
+                }
+                SignatureSemantic::IsFrontFace if self.program.stage == Stage::Pixel => {
+                    Place::FrontFacing
+                }
                 SignatureSemantic::InstanceId if vertex => Place::InstanceId,
                 SignatureSemantic::VertexId if vertex => Place::VertexId,
                 other => return Err(unsupported(format!("input {other}"))),
             };
             let scalar = match place {
                 Place::Input(_) => scalar(element.component)?,
-                Place::FragCoord => Scalar::Float,
+                Place::FragCoord | Place::Position => Scalar::Float,
                 _ => Scalar::Int,
             };
             self.inputs.push(slot(element, place, scalar)?);
@@ -598,19 +645,19 @@ impl Lower<'_> {
     }
 
     fn signature_outputs(&mut self, elements: &[SignatureElement]) -> Result<()> {
-        let vertex = self.program.stage == Stage::Vertex;
+        let pixel = self.program.stage == Stage::Pixel;
         for element in elements {
             let place = match element.system {
-                SignatureSemantic::Position if vertex => Place::Position,
+                SignatureSemantic::Position if !pixel => Place::Position,
                 // Pixel shaders name these but give no system value.
-                SignatureSemantic::Target => self.output(element)?,
+                SignatureSemantic::Target if pixel => self.output(element)?,
                 SignatureSemantic::None
-                    if !vertex && element.name.eq_ignore_ascii_case("SV_Depth") =>
+                    if pixel && element.name.eq_ignore_ascii_case("SV_Depth") =>
                 {
                     continue;
                 }
                 SignatureSemantic::None => self.output(element)?,
-                SignatureSemantic::Depth if !vertex => continue,
+                SignatureSemantic::Depth if pixel => continue,
                 other => return Err(unsupported(format!("output {other}"))),
             };
             let scalar = scalar(element.component)?;
@@ -711,6 +758,14 @@ impl Lower<'_> {
                 self.module.indexable.push((*register, *count));
             }
             Instruction::ImmediateConstantBuffer(rows) => self.module.immediates.clone_from(rows),
+            // Validated together before lowering the geometry body.
+            Instruction::Declaration(
+                Declaration::GsInputPrimitive(_)
+                | Declaration::GsOutputTopology(_)
+                | Declaration::GsMaxOutputVertices(_)
+                | Declaration::GsInstances(_)
+                | Declaration::Stream(_),
+            ) if self.corners != 0 => {}
             Instruction::Declaration(
                 Declaration::GlobalFlags(_)
                 | Declaration::ConstantBuffer { .. }
@@ -790,8 +845,27 @@ impl Lower<'_> {
                     Expr::read(place, Type::new(scalar, 4)).swizzle(&components)
                 })))
             }
-            (RegisterFile::Input, [Index::Immediate(register)]) => {
-                self.input_components(*register, components)
+            (RegisterFile::Input, [Index::Immediate(register)]) if self.corners == 0 => {
+                self.input_components(*register, components, None)
+            }
+            (RegisterFile::Input, [corner, Index::Immediate(register)]) if self.corners != 0 => {
+                if matches!(corner, Index::Immediate(n) if *n >= self.corners) {
+                    return Err(Error::Malformed(
+                        "geometry corner outside input primitive".into(),
+                    ));
+                }
+                let corner = self.index_value(corner)?;
+                self.input_components(*register, components, Some(&corner))
+            }
+            (RegisterFile::InputPrimitiveId | RegisterFile::GsInstanceId, [])
+                if self.corners != 0 =>
+            {
+                let place = if file == RegisterFile::InputPrimitiveId {
+                    Place::PrimitiveId
+                } else {
+                    Place::GsInstanceId
+                };
+                Ok(Expr::read(place, Type::new(Scalar::Int, 1)).splat(components.len()))
             }
             (RegisterFile::IndexableTemp, [Index::Immediate(register), row]) => {
                 let row = Box::new(self.index_value(row)?);
@@ -812,7 +886,12 @@ impl Lower<'_> {
         }
     }
 
-    fn input_components(&self, register: u32, components: &[u8]) -> Result<Expr> {
+    fn input_components(
+        &self,
+        register: u32,
+        components: &[u8],
+        corner: Option<&Expr>,
+    ) -> Result<Expr> {
         let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
         for component in components {
             let (index, slot) = find_slot(&self.inputs, register, *component)
@@ -825,7 +904,17 @@ impl Lower<'_> {
         }
         Ok(join(parts.into_iter().filter_map(|(index, components)| {
             let slot = self.inputs.get(index)?;
-            Some(Expr::read(slot.place.clone(), slot.ty).swizzle(&components))
+            let place = match corner {
+                Some(corner) => Place::GeometryInput {
+                    input: match slot.place {
+                        Place::Input(input) => Some(input),
+                        _ => None,
+                    },
+                    corner: Box::new(corner.clone()),
+                },
+                None => slot.place.clone(),
+            };
+            Some(Expr::read(place, slot.ty).swizzle(&components))
         })))
     }
 
@@ -1047,6 +1136,22 @@ impl Lower<'_> {
         let opcode = operation.opcode;
         match opcode {
             O::Nop => return Ok(()),
+            O::Emit
+            | O::Cut
+            | O::Emitthencut
+            | O::EmitStream
+            | O::CutStream
+            | O::EmitthencutStream => {
+                if self.corners == 0 {
+                    return Err(unsupported("geometry instruction outside geometry stage"));
+                }
+                if !matches!(opcode, O::Cut | O::CutStream) {
+                    self.push(Statement::Emit);
+                }
+                if !matches!(opcode, O::Emit | O::EmitStream) {
+                    self.push(Statement::Cut);
+                }
+            }
             O::Ret => self.push(Statement::Return),
             O::Else => self.push(Statement::Else),
             O::Endif => self.push(Statement::EndIf),

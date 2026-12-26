@@ -20,6 +20,8 @@ use bundle_fairy_unity::{
 
 use crate::shader_object::*;
 
+mod geometry;
+
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
 /// Program types.
@@ -237,14 +239,18 @@ impl Output<'_> {
         if let Some(platforms) = pass.get_mut("m_Platforms") {
             *platforms = Value::Bytes(vec![GLES3 as u8]);
         }
-        if !stage_variants(pass, "progGeometry")?.is_empty() {
-            return Err(Error::Unsupported("geometry shaders on Quest".into()));
-        }
         if !stage_variants(pass, "progRayTracing")?.is_empty() {
             return Err(Error::Unsupported("ray tracing shaders on Quest".into()));
         }
         let tessellated = !stage_variants(pass, "progHull")?.is_empty()
             || !stage_variants(pass, "progDomain")?.is_empty();
+        if !stage_variants(pass, "progGeometry")?.is_empty() {
+            if tessellated {
+                // Corner-only tessellation would feed the wrong primitives to the GS.
+                return Err(Error::Unsupported("geometry after tessellation".into()));
+            }
+            return self.geometry_pass(pass, player);
+        }
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
         let form = player.map_or(&empty, |(form, _)| form);
@@ -536,15 +542,18 @@ impl Output<'_> {
             linked.source.clone().into_bytes(),
         );
         // Unity's own value for Direct3D has extra bits, so work it out.
-        output.source_map = vertex
-            .program
-            .channels
-            .iter()
-            .filter_map(|[source, _]| 1i32.checked_shl(u32::try_from(*source).ok()?))
-            .fold(0, |map, bit| map | bit);
+        output.source_map = channel_map(&vertex.program);
         describe(&mut output, &linked, &sources)?;
         Ok((output, notes))
     }
+}
+
+fn channel_map(program: &ShaderProgram) -> i32 {
+    program
+        .channels
+        .iter()
+        .filter_map(|[source, _]| 1i32.checked_shl(u32::try_from(*source).ok()?))
+        .fold(0, |map, bit| map | bit)
 }
 
 /// Match by name because Unity can swap the resource slots between mono and
@@ -615,9 +624,17 @@ impl Records {
         if self.player.is_empty() {
             return Ok(());
         }
+        Self::write_player(self.player, stage, tessellated)
+    }
+
+    fn write_player(
+        player: Vec<(usize, Value, usize, usize)>,
+        stage: &mut Value,
+        tessellated: bool,
+    ) -> Result<()> {
         let count = array_mut(stage.field_mut("m_PlayerSubPrograms")?)?.len();
         let (mut records, mut indices) = (vec![Vec::new(); count], vec![Vec::new(); count]);
-        for (group, mut record, index, params) in self.player {
+        for (group, mut record, index, params) in player {
             if tessellated {
                 drop_patch_requirements(&mut record)?;
             }
@@ -954,7 +971,11 @@ fn describe(
     linked: &Linked,
     sources: &[&ShaderProgram],
 ) -> Result<()> {
-    for uniforms in [&linked.fragment_uniforms, &linked.vertex_uniforms] {
+    for uniforms in [
+        &linked.fragment_uniforms,
+        &linked.vertex_uniforms,
+        &linked.geometry_uniforms,
+    ] {
         if !uniforms.is_empty() {
             program.buffers.push(loose_uniforms(uniforms)?);
         }
@@ -1287,6 +1308,24 @@ mod tests {
             parsed: fields(vec![("m_ShaderHardwareTier", Value::I32(3))]),
             group: 0,
         }
+    }
+
+    #[test]
+    fn geometry_keywords_follow_stage_coverage_within_one_group() {
+        let vertex = |words: &[&str]| variant(words, &[]);
+        let vertices = [
+            vertex(&[]),
+            vertex(&["FOG"]),
+            vertex(&["FOG", "VERTEXLIGHT_ON"]),
+            vertex(&["VERTEXLIGHT_ON"]),
+        ];
+        let mut stages = [vertex(&["FOG"]), vertex(&[])];
+        assert_eq!(geometry::pair(&vertices, &stages).unwrap(), [1, 0, 0, 1]);
+        assert!(geometry::pair(&vertices[..1], &stages).is_err());
+        stages[0].group = 1;
+        assert!(geometry::pair(&vertices, &stages).is_err());
+        assert!(geometry::pair(&vertices, &[vertex(&[]), vertex(&[])]).is_err());
+        assert!(geometry::pair(&vertices, &[vertex(&["FOG"])]).is_err());
     }
 
     #[test]

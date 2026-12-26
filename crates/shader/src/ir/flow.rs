@@ -98,7 +98,11 @@ pub(super) fn shape(operation: &Operation) -> Result<Shape> {
         O::If | O::Breakc | O::Continuec | O::Retc | O::Discard | O::Switch | O::Case => {
             (None, &[Int], false)
         }
-        O::Else
+        O::EmitStream | O::CutStream | O::EmitthencutStream => (None, &[None], false),
+        O::Emit
+        | O::Cut
+        | O::Emitthencut
+        | O::Else
         | O::Endif
         | O::Loop
         | O::Endloop

@@ -7,7 +7,9 @@
 
 use std::{collections::BTreeSet, fmt::Write as _};
 
+mod geometry;
 pub mod parse;
+pub use geometry::write_geometry;
 
 use bundle_fairy_core::{Error, Result};
 
@@ -30,6 +32,7 @@ pub struct Linked {
     pub source: String,
     pub fragment_uniforms: Vec<Uniform>,
     pub vertex_uniforms: Vec<Uniform>,
+    pub geometry_uniforms: Vec<Uniform>,
     /// In binding order.
     pub textures: Vec<Texture>,
     /// Uniform blocks in binding order. `None` is `UnityStereoGlobals`.
@@ -84,13 +87,29 @@ vec4 bf_toDirect3d(vec4 row)
 
 /// Links two stages. Interfaces are matched by semantic, as Direct3D does.
 pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
-    let mut outputs = vertex.outputs.clone();
+    write_stages(vertex, None, fragment, options)
+}
+
+fn write_stages(
+    vertex: &Module,
+    geometry: Option<&crate::ir::Geometry>,
+    fragment: &Module,
+    options: Options,
+) -> Result<Linked> {
+    let producer = geometry.map_or(vertex, |g| &g.module);
+    let mut outputs = producer.outputs.clone();
     let mut inputs = Vec::new();
     for input in &fragment.inputs {
         let mut candidates = outputs.iter_mut().enumerate();
         let found = candidates
             .find(|(_, output)| (&output.name, output.index) == (&input.name, input.index));
         let Some((location, output)) = found else {
+            if geometry.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "geometry output missing for {}",
+                    input.name
+                )));
+            }
             // Direct3D leaves this undefined. Zero is at least stable.
             inputs.push((None, input.clone()));
             continue;
@@ -115,13 +134,23 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
     let mut blocks: Vec<Option<Block>> = Vec::new();
     let mut buffers: Vec<(u32, String)> = Vec::new();
     let mut vertex_writer = Writer::new(vertex, options, &[]);
+    vertex_writer.corner_helper = geometry.is_some();
     let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
-    vertex_writer.body();
-    fragment_writer.body();
-    if vertex_writer.stereo || fragment_writer.stereo {
+    vertex_writer.body()?;
+    fragment_writer.body()?;
+    let geometry_writer = geometry
+        .map(|g| geometry::writer(vertex, g, options))
+        .transpose()?;
+    if vertex_writer.stereo
+        || fragment_writer.stereo
+        || geometry_writer.as_ref().is_some_and(|w| w.stereo)
+    {
         blocks.push(None);
     }
-    for module in [fragment, vertex] {
+    for module in [fragment, vertex]
+        .into_iter()
+        .chain(geometry.map(|g| &g.module))
+    {
         for texture in &module.textures {
             match textures.iter_mut().find(|known| known.name == texture.name) {
                 Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,
@@ -136,6 +165,17 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
             }
         }
         for block in &module.blocks {
+            if geometry.is_some()
+                && blocks
+                    .iter()
+                    .flatten()
+                    .any(|b| b.name == block.name && b != block)
+            {
+                return Err(Error::Unsupported(format!(
+                    "incompatible layouts of {}",
+                    block.name
+                )));
+            }
             if !blocks.contains(&Some(block.clone())) {
                 blocks.push(Some(block.clone()));
             }
@@ -144,7 +184,10 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
             if buffers.contains(buffer) {
                 continue;
             }
-            if buffers.iter().any(|(slot, _)| *slot == buffer.0) {
+            if buffers
+                .iter()
+                .any(|(slot, name)| *slot == buffer.0 || (geometry.is_some() && *name == buffer.1))
+            {
                 return Err(Error::Unsupported("two buffers in one slot".into()));
             }
             buffers.push(buffer.clone());
@@ -172,11 +215,24 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
         let (ty, name) = (type_name(input.ty), attribute(input));
         line(&mut source, format_args!("in highp {ty} {name};"));
     }
-    for (location, output) in outputs.iter().enumerate() {
-        shared.varying(&mut source, "out", location, output);
+    let mut geometry_source = String::new();
+    if let (Some(g), Some(writer)) = (geometry, geometry_writer) {
+        geometry::stages(
+            &mut source,
+            &mut geometry_source,
+            g,
+            &writer,
+            &vertex_writer,
+            &outputs,
+            &shared,
+        )?;
+    } else {
+        for (location, output) in outputs.iter().enumerate() {
+            shared.varying(&mut source, "out", location, output);
+        }
+        shared.eye(&mut source, "out");
+        vertex_writer.finish(&mut source, &shared);
     }
-    shared.eye(&mut source, "out");
-    vertex_writer.finish(&mut source, &shared);
     source.push_str("\n#endif\n#ifdef FRAGMENT\n");
 
     shared.header(&mut source, fragment);
@@ -200,11 +256,15 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
     }
     fragment_writer.finish(&mut source, &shared);
     source.push_str("\n#endif\n");
+    source.push_str(&geometry_source);
 
     Ok(Linked {
         source,
         fragment_uniforms: fragment.uniforms.clone(),
         vertex_uniforms: vertex.uniforms.clone(),
+        geometry_uniforms: geometry
+            .map(|g| g.module.uniforms.clone())
+            .unwrap_or_default(),
         textures,
         blocks,
         buffers,
@@ -227,6 +287,9 @@ impl Shared<'_> {
         let vertex = module.stage == crate::sm5::Stage::Vertex;
         if vertex && self.options.multiview {
             out.push_str("#extension GL_OVR_multiview2 : require\n");
+        }
+        if module.stage == crate::sm5::Stage::Geometry {
+            out.push_str("#extension GL_EXT_geometry_shader : require\n");
         }
         if !module.blocks.is_empty() {
             out.push_str(INSTANCING_SIZE);
@@ -279,6 +342,11 @@ struct Writer<'a> {
     /// Reads the eye itself.
     eye: bool,
     converts: bool,
+    corner_helper: bool,
+    vertex_id: bool,
+    instance_id: bool,
+    geometry_inputs: Vec<(usize, &'static str)>,
+    invalid_geometry_io: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -292,6 +360,11 @@ impl<'a> Writer<'a> {
             stereo: false,
             eye: false,
             converts: false,
+            corner_helper: false,
+            vertex_id: false,
+            instance_id: false,
+            geometry_inputs: Vec::new(),
+            invalid_geometry_io: false,
         }
     }
 
@@ -299,22 +372,34 @@ impl<'a> Writer<'a> {
         self.module.stage == crate::sm5::Stage::Vertex
     }
 
-    fn body(&mut self) {
+    fn body(&mut self) -> Result<()> {
         let module = self.module;
         for statement in &module.body {
             let text = self.statement(statement);
             self.body.push_str(&text);
         }
+        if self.invalid_geometry_io {
+            return Err(Error::Unsupported(
+                "invalid geometry stage input or output".into(),
+            ));
+        }
+        Ok(())
     }
 
-    fn finish(self, out: &mut String, shared: &Shared) {
+    fn declarations(&self, out: &mut String, shared: &Shared, prior: Option<&Module>) {
         for uniform in &self.module.uniforms {
+            if prior.is_some_and(|m| m.uniforms.contains(uniform)) {
+                continue;
+            }
             declare_uniform(out, uniform);
         }
-        if self.stereo {
+        if self.stereo && prior.is_none() {
             declare_stereo(out);
         }
         for block in &self.module.blocks {
+            if prior.is_some_and(|m| m.blocks.contains(block)) {
+                continue;
+            }
             let known = shared.blocks.iter();
             let binding = known
                 .take_while(|item| item.as_ref() != Some(block))
@@ -330,6 +415,9 @@ impl<'a> Writer<'a> {
             block_end(out);
         }
         for texture in &self.module.textures {
+            if prior.is_some_and(|m| m.textures.contains(texture)) {
+                continue;
+            }
             let known = shared.textures.iter();
             let index = known.take_while(|item| item.name != texture.name).count();
             let shape = match texture.shape {
@@ -356,6 +444,9 @@ impl<'a> Writer<'a> {
             }
         }
         for (slot, name) in &self.module.buffers {
+            if prior.is_some_and(|m| m.buffers.iter().any(|(s, _)| s == slot)) {
+                continue;
+            }
             line(
                 out,
                 format_args!(
@@ -363,6 +454,9 @@ impl<'a> Writer<'a> {
                 ),
             );
         }
+    }
+
+    fn locals(&self, out: &mut String) {
         if !self.module.immediates.is_empty() {
             let count = self.module.immediates.len();
             let rows: Vec<String> = self
@@ -386,6 +480,11 @@ impl<'a> Writer<'a> {
                 false => line(out, format_args!("vec4 bf_r{register};")),
             }
         }
+    }
+
+    fn finish(self, out: &mut String, shared: &Shared) {
+        self.declarations(out, shared, None);
+        self.locals(out);
         if self.module.is_direct3d_position {
             out.push_str("vec4 bf_position;\n");
         }
@@ -441,10 +540,22 @@ impl<'a> Writer<'a> {
             Statement::Break => "    break;\n".into(),
             Statement::Continue => "    continue;\n".into(),
             Statement::Discard => "    discard;\n".into(),
-            Statement::Return if self.module.is_direct3d_position => "    \
+            Statement::Emit | Statement::Cut => {
+                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
+                if matches!(statement, Statement::Emit) {
+                    "    bf_emit();\n".into()
+                } else {
+                    "    EndPrimitive();\n".into()
+                }
+            }
+            Statement::Return
+                if self.is_vertex() && !self.corner_helper && self.module.is_direct3d_position =>
+            {
+                "    \
                 gl_Position = vec4(bf_position.x, -bf_position.y, \
                 bf_position.w - 2.0 * bf_position.z, bf_position.w);\n    return;\n"
-                .into(),
+                    .into()
+            }
             Statement::Return => "    return;\n".into(),
         }
     }
@@ -629,6 +740,31 @@ impl<'a> Writer<'a> {
             Place::Scratch(id) => format!("bf_s{id}"),
             Place::Indexable { register, row } => format!("bf_x{register}[{}]", self.expr(row)),
             Place::Immediates(row) => format!("bf_icb[{}]", self.expr(row)),
+            Place::GeometryInput { input, corner } => {
+                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
+                let corner = self.expr(corner);
+                match input {
+                    None => format!("bf_cornerPosition[{corner}]"),
+                    Some(index) => match self.geometry_inputs.get(*index) {
+                        Some((binding, suffix)) => {
+                            format!("bf_cornerOut{binding}[{corner}]{suffix}")
+                        }
+                        None => {
+                            self.invalid_geometry_io = true;
+                            String::new()
+                        }
+                    },
+                }
+            }
+            Place::PrimitiveId | Place::GsInstanceId => {
+                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
+                match place {
+                    Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
+                    _ if self.options.multiview => "(gl_InvocationID >> 1)".into(),
+                    _ => "gl_InvocationID".into(),
+                }
+            }
+            Place::Input(index) if self.corner_helper => format!("bf_input{index}[bf_corner]"),
             Place::Input(index) => match self.module.inputs.get(*index) {
                 Some(input) if self.is_vertex() => attribute(input),
                 Some(input) => {
@@ -652,12 +788,22 @@ impl<'a> Writer<'a> {
                 }
                 None => String::new(),
             },
+            Place::Output(index) if self.corner_helper => format!("bf_cornerOut{index}[bf_corner]"),
+            Place::Output(index) if self.module.stage == crate::sm5::Stage::Geometry => {
+                format!("bf_output{index}")
+            }
             Place::Output(index) => match self.module.outputs.get(*index) {
                 Some(output) if self.is_vertex() => passed(output),
                 Some(output) => target(output),
                 None => String::new(),
             },
-            Place::Position if self.module.is_direct3d_position => "bf_position".into(),
+            Place::Position if self.corner_helper => "bf_cornerPosition[bf_corner]".into(),
+            Place::Position
+                if self.module.is_direct3d_position
+                    || self.module.stage == crate::sm5::Stage::Geometry =>
+            {
+                "bf_position".into()
+            }
             Place::Position => "gl_Position".into(),
             // Depth as Direct3D measures it, and w before the division.
             Place::FragCoord => {
@@ -666,6 +812,14 @@ impl<'a> Writer<'a> {
             Place::GlFragCoord => "gl_FragCoord".into(),
             Place::FragDepth => "gl_FragDepth".into(),
             Place::FrontFacing => "(gl_FrontFacing ? -1 : 0)".into(),
+            Place::VertexId if self.corner_helper => {
+                self.vertex_id = true;
+                "bf_vertexID[bf_corner]".into()
+            }
+            Place::InstanceId if self.corner_helper => {
+                self.instance_id = true;
+                "bf_instanceID[bf_corner]".into()
+            }
             Place::VertexId => "gl_VertexID".into(),
             Place::InstanceId => "gl_InstanceID".into(),
             Place::Eye => {
@@ -708,6 +862,9 @@ impl<'a> Writer<'a> {
     }
 
     fn eye_text(&self) -> String {
+        if self.corner_helper || self.module.stage == crate::sm5::Stage::Geometry {
+            return "bf_targetEye".into();
+        }
         match (self.options.multiview, self.is_vertex()) {
             (false, _) => "0".into(),
             (true, true) => "int(gl_ViewID_OVR)".into(),
