@@ -75,19 +75,16 @@ fn pair(range: &[Value], material: i64) -> Option<(i64, Export)> {
     found.then_some((shader?, Export { material, fallback }))
 }
 
-fn exports(bundle: &Value) -> Option<BTreeMap<i64, Export>> {
+fn exports(bundle: &Value) -> Option<BTreeMap<i64, Vec<Export>>> {
     if !bundle.get("m_Dependencies")?.as_array()?.is_empty()
         || local_path(bundle.get("m_MainAsset")?.get("asset")?)? != 0
     {
         return None;
     }
     let table = bundle.get("m_PreloadTable")?.as_array()?;
-    let mut used = BTreeSet::new();
-    let mut shared = BTreeSet::new();
+    let mut uses = BTreeMap::new();
     for id in table.iter().filter_map(local_path) {
-        if !used.insert(id) {
-            shared.insert(id);
-        }
+        *uses.entry(id).or_insert(0usize) += 1;
     }
     let mut ranges = Vec::new();
     for (_, v) in bundle.get("m_Container")?.as_map()? {
@@ -110,12 +107,19 @@ fn exports(bundle: &Value) -> Option<BTreeMap<i64, Export>> {
             continue;
         }
         if let Some((shader, export)) = pair(table.get(i..end)?, asset)
-            && !shared.contains(&asset)
-            && !shared.contains(&shader)
+            && uses.get(&asset) == Some(&1)
         {
-            result.insert(shader, export);
+            result.entry(shader).or_insert_with(Vec::new).push(export);
         }
     }
+    // Several standalone materials may use the same shader. Every reference
+    // must be accounted for by a disjoint export with the same fallback.
+    result.retain(|id, group| {
+        uses.get(id) == Some(&group.len())
+            && group
+                .first()
+                .is_some_and(|first| group.iter().all(|e| e.fallback == first.fallback))
+    });
     Some(result)
 }
 
@@ -147,8 +151,8 @@ pub(super) fn inspect(
                 if let Some(id) = local_path(mat.get("m_Shader")?).filter(|id| *id != 0) {
                     owners
                         .entry(id)
-                        .and_modify(|v| *v = None)
-                        .or_insert_with(|| (unbound(&mat) == Some(true)).then_some(obj.path_id));
+                        .or_insert_with(BTreeMap::new)
+                        .insert(obj.path_id, unbound(&mat) == Some(true));
                 }
             }
             _ => {}
@@ -157,10 +161,16 @@ pub(super) fn inspect(
     Some(
         exposed?
             .into_iter()
-            .filter_map(|(id, export)| {
-                if owners.get(&id) != Some(&Some(export.material)) {
+            .filter_map(|(id, group)| {
+                let materials = owners.get(&id)?;
+                if materials.len() != group.len()
+                    || !group
+                        .iter()
+                        .all(|e| materials.get(&e.material) == Some(&true))
+                {
                     return None;
                 }
+                let export = group.first()?;
                 if let Some(dep) = export.fallback {
                     let index = usize::try_from(dep.file).ok()?.checked_sub(1)?;
                     let ext = file.externals.get(index)?;
@@ -267,16 +277,49 @@ pub(super) fn eligible(shader: &Value, dep: Option<Dependency>) -> Option<Mode> 
     let mode = [Mode::Replace, Mode::AlphaOne]
         .into_iter()
         .find(|&mode| state(pass_state, mode))?;
+    let mut family = None;
     for stage in ["progVertex", "progFragment"] {
         let variants = stage_variants(p, stage).ok()?;
-        let [entry] = variants.as_slice() else {
+        let keys = variants
+            .iter()
+            .map(|v| variant_keywords(form, p, v.record))
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        let instanced = instance_family(&keys)?;
+        let first = variants.first()?;
+        if instanced
+            && (mode != Mode::Replace
+                || variants.get(1)?.group != first.group
+                || (stage == "progFragment"
+                    && (first.parameter_index.is_none()
+                        || first.parameter_index != variants.get(1)?.parameter_index)))
+        {
             return None;
-        };
-        if !variant_keywords(form, p, entry.record).ok()?.is_empty() {
+        }
+        let current = (instanced, first.group);
+        if family
+            .replace(current)
+            .is_some_and(|prior| prior != current)
+        {
             return None;
         }
     }
     Some(mode)
+}
+
+// GPU instancing is independent of eye layout. Reject any other keywords,
+// including authored stereo, and require a matching plain variant.
+fn instance_family(keys: &[Vec<String>]) -> Option<bool> {
+    match keys {
+        [a] if a.is_empty() => Some(false),
+        [a, b]
+            if (a.is_empty() && b == &["INSTANCING_ON"])
+                || (b.is_empty() && a == &["INSTANCING_ON"]) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
 }
 
 // A single straight-line return with one write per channel makes the
@@ -336,7 +379,8 @@ pub(super) fn source(vertex: &ShaderProgram, fragment: &ShaderProgram) -> bool {
         .bindings
         .iter()
         .filter(|b| !matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)));
-    // Exactly position and UV0. The only fragment texture must be the source.
+    // The exposed source is the only inferred screen texture. Preserve
+    // independent dimensions on a second, non-material 2D sampler.
     let Some(input) = textures.next() else {
         return false;
     };
@@ -355,7 +399,19 @@ pub(super) fn source(vertex: &ShaderProgram, fragment: &ShaderProgram) -> bool {
                 ..
             }
         )
-        && textures.next().is_none()
+        && textures.next().is_none_or(|other| {
+            other.name != SOURCE
+                && other.register != input.register
+                && matches!(
+                    other.kind,
+                    ShaderBindingKind::Texture {
+                        dimension: TEXTURE_2D,
+                        multisampled: false,
+                        ..
+                    }
+                )
+                && textures.next().is_none()
+        })
 }
 
 #[cfg(test)]
@@ -412,10 +468,10 @@ mod tests {
                 exports(&bundle(ids)),
                 Some(BTreeMap::from([(
                     1,
-                    Export {
+                    vec![Export {
                         material: 2,
                         fallback: None
-                    }
+                    }]
                 )]))
             );
         }
@@ -432,7 +488,55 @@ mod tests {
         }
     }
     #[test]
-    fn requires_position_uv_and_exactly_one_ordinary_2d_source() {
+    fn accepts_only_plain_and_ordinary_instance_siblings() {
+        let plain = Vec::<String>::new();
+        let instance = vec!["INSTANCING_ON".to_owned()];
+        assert_eq!(
+            instance_family(&[plain.clone(), instance.clone()]),
+            Some(true)
+        );
+        assert_eq!(
+            instance_family(&[instance.clone(), plain.clone()]),
+            Some(true)
+        );
+        assert_eq!(instance_family(&[instance]), None);
+        assert_eq!(instance_family(&[plain.clone(), plain.clone()]), None);
+        for other in [INSTANCED, "UNITY_SINGLE_PASS_STEREO", "DIRECTIONAL"] {
+            assert_eq!(instance_family(&[plain.clone(), vec![other.into()]]), None);
+        }
+    }
+
+    #[test]
+    fn shared_shader_requires_disjoint_complete_export_ranges() {
+        let entry = |mat, i| {
+            (
+                Value::String(format!("effect{mat}").into()),
+                fields(vec![
+                    ("asset", ptr(mat)),
+                    ("preloadIndex", Value::I32(i)),
+                    ("preloadSize", Value::I32(2)),
+                ]),
+            )
+        };
+        let bundle = |ids: Vec<i64>, i| {
+            fields(vec![
+                ("m_MainAsset", fields(vec![("asset", ptr(0))])),
+                ("m_Dependencies", Value::Array(vec![])),
+                ("m_Container", Value::Map(vec![entry(2, 0), entry(3, i)])),
+                (
+                    "m_PreloadTable",
+                    Value::Array(ids.into_iter().map(ptr).collect()),
+                ),
+            ])
+        };
+        assert_eq!(exports(&bundle(vec![2, 1, 1, 3], 2)).unwrap()[&1].len(), 2);
+        for ids in [vec![2, 1, 1, 3, 1], vec![2, 1, 1, 3, 2], vec![2, 1, 2, 3]] {
+            assert!(exports(&bundle(ids, 2)).unwrap().is_empty());
+        }
+        assert!(exports(&bundle(vec![2, 1, 3], 1)).unwrap().is_empty());
+    }
+    #[test]
+    fn requires_position_uv_and_one_unambiguous_2d_source() {
         let mut header = [0; 40];
         header[..4].copy_from_slice(&bundle_fairy_unity::PLAYER_BLOB_VERSION.to_le_bytes());
         let mut vs = ShaderProgram::parse(&header).unwrap();
