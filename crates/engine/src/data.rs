@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
+use bundle_fairy_core::{Error, Fidelity, Limits, Pipeline, Platform, ReportEntry, Result};
 use bundle_fairy_texture::{
     Layout, Source, Target, bc6h_to_rgba_half, rgba_half_size, to_bc, to_etc2, to_rgba, to_rgba8,
     unpack_bgr565_volume,
@@ -103,9 +103,19 @@ pub fn check(
 pub struct Resources {
     pub files: BTreeMap<String, Vec<u8>>,
     total: u64,
+    dxt_budget: usize,
 }
 
 impl Resources {
+    pub fn for_android(pipeline: Pipeline) -> Self {
+        let mut resources = Self::default();
+        if pipeline == Pipeline::BuiltIn {
+            // Shared by inline and streamed textures across all serialized files.
+            resources.dxt_budget = 16 << 20;
+        }
+        resources
+    }
+
     /// Returns the offset of the data in the new file.
     fn push(&mut self, path: &str, data: &[u8], limits: &Limits) -> Result<u64> {
         let file = self.files.entry(path.to_owned()).or_default();
@@ -231,7 +241,14 @@ pub fn convert(
                     )),
                 )
             } else {
-                converted = convert_texture(&value, class, data, target, limits)?;
+                converted = convert_texture(
+                    &value,
+                    class,
+                    data,
+                    target,
+                    limits,
+                    &mut resources.dxt_budget,
+                )?;
                 let fidelity = if converted.is_some() {
                     Fidelity::Translated
                 } else {
@@ -574,6 +591,32 @@ fn texture_layout(value: &Value) -> Result<Layout> {
     })
 }
 
+/// A single level of error in a displacement map can move a dependent
+/// texture read by several texels. Avoid a second lossy encode where cheap.
+fn preserve_dxt(class: i32, images: u32, format: i64, bytes: usize, budget: &mut usize) -> bool {
+    let block = match format {
+        DXT1 => 8,
+        DXT5 => 16,
+        _ => return false,
+    };
+    // Keep the original guarantee for tiny lookup tables and bitmap fonts.
+    if bytes <= 1024 {
+        return true;
+    }
+    if class != TEXTURE_2D || images != 1 {
+        return false;
+    }
+    // Each block covers at most 16 RGBA pixels, replacing at least eight
+    // bytes of ETC2. Include all mips and conservatively count edge padding.
+    let blocks = bytes.div_ceil(block);
+    let extra = blocks.saturating_mul(64 - 8);
+    if blocks > (2 << 20) / 64 || extra > *budget {
+        return false;
+    }
+    *budget -= extra;
+    true
+}
+
 /// Returns `None` for a format that `platform` has too.
 fn convert_texture(
     value: &Value,
@@ -581,6 +624,7 @@ fn convert_texture(
     data: &[u8],
     platform: Platform,
     limits: &Limits,
+    dxt_budget: &mut usize,
 ) -> Result<Option<Texture>> {
     let format = integer(value, "m_TextureFormat")?;
     let is_native = match platform {
@@ -631,10 +675,12 @@ fn convert_texture(
     let output = match platform {
         // Preserve both decoded channels of normal/data maps exactly.
         Platform::Android if matches!(format, BC4 | BC5) => to_rgba8(data, source, layout, limits)?,
-        // Small lookup tables and bitmap fonts can use a single dark texel as
-        // a mask. A second lossy encode can flip its threshold at a lower mip.
-        // One KiB of DXT blocks expands to at most eight KiB of RGBA.
-        Platform::Android if matches!(format, DXT1 | DXT5) && data.len() <= 1024 => {
+        Platform::Android if preserve_dxt(class, images, format, data.len(), dxt_budget) => {
+            let source = if format == DXT1 && data.len() > 1024 {
+                Source::Bc1Pc
+            } else {
+                source
+            };
             to_rgba8(data, source, layout, limits)?
         }
         Platform::Android => to_etc2(data, source, layout, limits)?,
@@ -647,6 +693,10 @@ fn convert_texture(
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
         (Target::Rgba8, BC4 | BC5) => (RGBA32, "decoded BC4/BC5 data channels to RGBA32"),
+        (Target::Rgba8, DXT1) if data.len() > 1024 => (
+            RGBA32,
+            "decoded DXT1 mips to RGBA32 with reference PC palette interpolation",
+        ),
         (Target::Rgba8, DXT1 | DXT5) => (RGBA32, "preserved small DXT texture mips as RGBA32"),
         (Target::Rgba8, _) => (RGBA32, "from ETC to RGBA32, because of its size"),
     };
@@ -674,7 +724,74 @@ mod tests {
 
     fn converted(format: i64, size: [i32; 2], data: &[u8], platform: Platform) -> Option<Texture> {
         let value = texture(format, size[0], size[1]);
-        convert_texture(&value, TEXTURE_2D, data, platform, &Limits::default()).unwrap()
+        convert_texture(
+            &value,
+            TEXTURE_2D,
+            data,
+            platform,
+            &Limits::default(),
+            &mut 0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn birp_preserves_mips_until_the_shared_budget_runs_out() {
+        let mut value = texture(DXT1, 64, 64);
+        set_integer(value.field_mut("m_MipCount").unwrap(), 2).unwrap();
+        let mut input = [0u8; 2048 + 512];
+        input[2048..2056].copy_from_slice(&[0, 0, 255, 255, 0b11100100, 0, 0, 0]);
+        let convert = |budget: &mut usize| {
+            convert_texture(
+                &value,
+                TEXTURE_2D,
+                &input,
+                Platform::Android,
+                &Limits::default(),
+                budget,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut budget = 7 * input.len();
+        let out = convert(&mut budget);
+        assert_eq!(out.format, RGBA32);
+        assert_eq!(out.image_size, (64 * 64 + 32 * 32) * 4);
+        assert_eq!(&out.data[16384..16392], &[0, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(&out.data[16396..16400], &[0; 4]);
+        assert_eq!(budget, 0);
+        let fallback = convert(&mut budget);
+        assert_eq!(fallback.format, ETC2_RGBA8);
+        assert_eq!(
+            fallback.data,
+            convert(&mut Resources::for_android(Pipeline::Universal).dxt_budget).data
+        );
+    }
+
+    #[test]
+    fn dxt_expansion_is_bounded_and_only_for_single_2d_images() {
+        let mut budget = Resources::for_android(Pipeline::BuiltIn).dxt_budget;
+        let initial = budget;
+        assert!(!preserve_dxt(TEXTURE_2D, 1, DXT1, 262144 + 8, &mut budget));
+        assert!(!preserve_dxt(TEXTURE_2D, 2, DXT1, 4096, &mut budget));
+        assert!(!preserve_dxt(CUBEMAP, 6, DXT1, 4096, &mut budget));
+        assert!(!preserve_dxt(TEXTURE_2D, 1, BC7, 4096, &mut budget));
+        assert_eq!(budget, initial);
+        let bytes = [255, 0, 1, 0, 0, 0, 0, 0, 0, 248, 0, 0, 0, 0, 0, 0].repeat(256);
+        let out = convert_texture(
+            &texture(DXT5, 64, 64),
+            TEXTURE_2D,
+            &bytes,
+            Platform::Android,
+            &Limits::default(),
+            &mut budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.format, RGBA32);
+        assert_eq!(&out.data[..8], &[255, 0, 0, 0, 255, 0, 0, 255]);
+        assert_eq!(initial - budget, 256 * 56);
+        assert!(preserve_dxt(TEXTURE_2D, 1, DXT1, 1024, &mut 0));
     }
 
     #[test]
@@ -691,6 +808,7 @@ mod tests {
             &bytes,
             Platform::Android,
             &Limits::default(),
+            &mut 0,
         )
         .unwrap()
         .unwrap();
@@ -944,7 +1062,7 @@ mod tests {
         let input = [0; 48 * 6];
         let limits = Limits::default();
         let convert = |v: &Value, class, data: &[u8]| {
-            convert_texture(v, class, data, Platform::Android, &limits)
+            convert_texture(v, class, data, Platform::Android, &limits, &mut 0)
         };
         assert!(convert(&value, TEXTURE_2D, &input).is_err());
         assert!(convert(&value, CUBEMAP, &input[1..]).is_err());

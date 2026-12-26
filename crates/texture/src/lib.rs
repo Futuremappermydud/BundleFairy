@@ -14,6 +14,8 @@ pub use hdr::{bc6h_to_rgba_half, rgba_half_size};
 pub enum Source {
     /// DXT1.
     Bc1,
+    /// DXT1 with the reference PC's fixed-point palette interpolation.
+    Bc1Pc,
     /// DXT5.
     Bc3,
     Bc4,
@@ -58,7 +60,7 @@ const TEXEL: usize = 4;
 impl Source {
     fn block_bytes(self) -> usize {
         match self {
-            Self::Bc1 | Self::Bc4 | Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba1 => 8,
+            Self::Bc1 | Self::Bc1Pc | Self::Bc4 | Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba1 => 8,
             Self::Bc3 | Self::Bc5 | Self::Bc6h | Self::Bc7 | Self::Etc2Rgba8 => 16,
         }
     }
@@ -67,6 +69,7 @@ impl Source {
     fn decode(self, data: &[u8], width: usize, height: usize) -> Result<Vec<[u8; TEXEL]>> {
         let mut pixels = vec![0u32; width * height];
         let result = match self {
+            Self::Bc1Pc => bc::decode_pc(data, width, height, &mut pixels),
             Self::Bc1 => texture2ddecoder::decode_bc1a(data, width, height, &mut pixels),
             Self::Bc3 => texture2ddecoder::decode_bc3(data, width, height, &mut pixels),
             Self::Bc4 => texture2ddecoder::decode_bc4(data, width, height, &mut pixels),

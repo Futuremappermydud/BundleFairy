@@ -1,4 +1,4 @@
-//! Encodes 4x4 blocks as BC1 colour and BC4-style alpha, which together make BC3.
+//! BC1 colour and BC4-style alpha, which together make BC3.
 //!
 //! Integer arithmetic only, so output is the same on every platform.
 
@@ -179,9 +179,80 @@ fn unpack(color: u16) -> Color {
     [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
 }
 
+/// BC1 interpolation is implementation dependent. These integer weights
+/// reproduce D3D11 Texture2D.Load on the reference RTX 3070 Ti, including
+/// the asymmetric rounding of green. Interpolate before sRGB conversion.
+fn pc_palette(a: u16, b: u16) -> [u32; 4] {
+    let pack = |[r, g, b]: Color| u32::from_le_bytes([b as u8, g as u8, r as u8, 255]);
+    let mixed = |[r, g, b]: Color, [x, y, z]: Color, half: bool| {
+        let rb = |i: i32, j: i32| {
+            let (i, j) = (i >> 3, j >> 3);
+            if half {
+                ((i + j) * 33) >> 3
+            } else {
+                ((2 * i + j) * 22) >> 3
+            }
+        };
+        let weight = if half { 513 } else { 321 };
+        pack([rb(r, x), g + ((weight * (y - g) + 512) >> 10), rb(b, z)])
+    };
+    let (first, second) = (unpack(a), unpack(b));
+    let last = if a > b {
+        mixed(second, first, false)
+    } else {
+        0
+    };
+    [
+        pack(first),
+        pack(second),
+        mixed(first, second, a <= b),
+        last,
+    ]
+}
+
+/// Write the same BGRA layout as the other block decoders, clipping partial
+/// blocks at the edge of each mip.
+pub fn decode_pc(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+) -> Result<(), &'static str> {
+    let mut blocks = data.as_chunks::<8>().0.iter();
+    for top in (0..height).step_by(4) {
+        for left in (0..width).step_by(4) {
+            let &[a, b, c, d, rows @ ..] = blocks.next().ok_or("truncated BC1 block")?;
+            let colors = pc_palette(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+            for (y, row) in rows.into_iter().take(height - top).enumerate() {
+                let offset = (top + y) * width + left;
+                let dst = pixels
+                    .get_mut(offset..offset + 4.min(width - left))
+                    .ok_or("truncated BC1 output")?;
+                for (x, pixel) in dst.iter_mut().enumerate() {
+                    let index = usize::from((row >> (2 * x)) & 3);
+                    *pixel = *colors.get(index).ok_or("invalid BC1 index")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pc_palette_handles_both_orders_transparency_and_clipped_blocks() {
+        let mut pixels = [0u32; 5];
+        let black_first = [0, 0, 255, 255, 0b11100100, 0, 0, 0];
+        let white_first = [255, 255, 0, 0, 0b1110, 0, 0, 0];
+        decode_pc(&[black_first, white_first].concat(), 5, 1, &mut pixels).unwrap();
+        assert_eq!(pixels, [0xff000000, 0xffffffff, 0xff7f807f, 0, 0xffaaafaa]);
+        decode_pc(&white_first, 2, 1, &mut pixels).unwrap();
+        assert_eq!(&pixels[..2], &[0xffaaafaa, 0xff555055]);
+        assert!(decode_pc(&white_first, 5, 1, &mut pixels).is_err());
+    }
 
     fn decode(block: [u8; 8]) -> [[u8; 3]; 16] {
         let mut out = [0u32; 16];

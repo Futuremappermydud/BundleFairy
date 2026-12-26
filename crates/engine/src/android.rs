@@ -24,7 +24,7 @@ pub fn convert_bundle(
 ) -> Result<Vec<u8>> {
     let mut bundle = Bundle::parse(input, limits)?;
     let mut rebuilt = Vec::new();
-    let mut resources = Resources::default();
+    let mut resources = Resources::for_android(pipeline);
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
             continue;
