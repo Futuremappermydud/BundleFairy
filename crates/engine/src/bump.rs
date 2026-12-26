@@ -4,10 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bundle_fairy_core::{Fidelity, Limits, ReportEntry, Result};
-use bundle_fairy_unity::{SerializedFile, Value};
+use bundle_fairy_core::{Fidelity, ReportEntry};
+use bundle_fairy_unity::Value;
 
-const MATERIAL: i32 = 21;
 const TEXTURE: i64 = 4;
 const TEX_2D: i64 = 2;
 const PER_RENDERER: u64 = 0x02;
@@ -40,7 +39,7 @@ fn candidate(prop: &Value) -> Option<&str> {
         .then_some(name)
 }
 
-fn local_path(ptr: &Value) -> Option<i64> {
+pub(crate) fn local_path(ptr: &Value) -> Option<i64> {
     if ptr.get("m_FileID")?.as_i64()? != 0 {
         return None;
     }
@@ -135,37 +134,30 @@ impl BumpDefaults {
         (cleared || !slots.is_empty()).then_some(slots)
     }
 
-    pub(crate) fn mark_materials(
+    pub(crate) fn mark_material(
         &self,
-        file: &mut SerializedFile,
-        limits: &Limits,
+        material: &mut Value,
         entries: &mut Vec<ReportEntry>,
-    ) -> Result<()> {
-        for object in file.objects.clone() {
-            if file.object_type(&object)?.class_id != MATERIAL {
-                continue;
-            }
-            let mut material = file.read_object(&object, limits)?;
-            if let Some(slots) = self.mark(&mut material) {
-                file.replace_object(object.path_id, &material)?;
-                if !slots.is_empty() {
-                    entries.push(ReportEntry {
-                        kind: "material".into(),
-                        name: material
-                            .get("m_Name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .into(),
-                        fidelity: Fidelity::Translated,
-                        note: Some(format!(
-                            "unbound Windows bump defaults for the loader: {}",
-                            slots.join(", ")
-                        )),
-                    });
-                }
-            }
+    ) -> bool {
+        let Some(slots) = self.mark(material) else {
+            return false;
+        };
+        if !slots.is_empty() {
+            entries.push(ReportEntry {
+                kind: "material".into(),
+                name: material
+                    .get("m_Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .into(),
+                fidelity: Fidelity::Translated,
+                note: Some(format!(
+                    "unbound Windows bump defaults for the loader: {}",
+                    slots.join(", ")
+                )),
+            });
         }
-        Ok(())
+        true
     }
 }
 

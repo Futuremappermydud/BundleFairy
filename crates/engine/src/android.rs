@@ -11,6 +11,7 @@ use crate::{
 };
 
 const GLES3: u64 = 9;
+const MATERIAL: i32 = 21;
 
 /// Converts a whole bundle. `name` replaces the name that the bundle gives
 /// itself.
@@ -35,9 +36,22 @@ pub fn convert_bundle(
         // Path IDs are local to one serialized file. The host supplies the
         // actual D3D11 default texture when loading a converted BiRP material.
         let mut defaults = (pipeline == Pipeline::BuiltIn).then(BumpDefaults::default);
-        multiview::convert_shaders(&mut file, limits, &mut report.entries, defaults.as_mut())?;
+        let ordinary =
+            multiview::convert_shaders(&mut file, limits, &mut report.entries, defaults.as_mut())?;
         if let Some(defaults) = defaults {
-            defaults.mark_materials(&mut file, limits, &mut report.entries)?;
+            // Apply both changes to the same material before serializing it.
+            for object in file.objects.clone() {
+                if file.object_type(&object)?.class_id != MATERIAL {
+                    continue;
+                }
+                let mut material = file.read_object(&object, limits)?;
+                let marked = defaults.mark_material(&mut material, &mut report.entries);
+                let changed =
+                    multiview::instancing::apply(&ordinary, &mut material, &mut report.entries);
+                if marked || changed {
+                    file.replace_object(object.path_id, &material)?;
+                }
+            }
         }
         if pipeline == Pipeline::Universal {
             urp::convert_shaders(&mut file, GLES3, limits, &mut report.entries)?;

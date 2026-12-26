@@ -21,6 +21,7 @@ use bundle_fairy_unity::{
 use crate::shader_object::*;
 
 mod geometry;
+pub(crate) mod instancing;
 
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
@@ -72,13 +73,15 @@ const CAMERA: CameraNames = CameraNames {
 /// `unity_CameraProjection` pair always follows OpenGL.
 const PROJECTIONS: [&str; 2] = ["glstate_matrix_projection", "unity_MatrixVP"];
 
-/// Converts every D3D11 shader in `file`.
+/// Converts every D3D11 shader in `file`. Returns the local shader paths
+/// with a verified alternative to automatic material instancing on BiRP.
 pub fn convert_shaders(
     file: &mut SerializedFile,
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
     mut defaults: Option<&mut crate::bump::BumpDefaults>,
-) -> Result<()> {
+) -> Result<BTreeSet<i64>> {
+    let mut ordinary = BTreeSet::new();
     for object in file.objects.clone() {
         if file.object_type(&object)?.class_id != SHADER_CLASS {
             continue;
@@ -90,8 +93,11 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (fidelity, note) =
-            convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
+        let (fidelity, note, paired) = convert_shader(&mut shader, limits, defaults.is_some())
+            .map_err(|error| in_shader(&name, error))?;
+        if paired {
+            ordinary.insert(object.path_id);
+        }
         if let Some(defaults) = defaults.as_deref_mut() {
             defaults.record_shader(object.path_id, shader.field_mut("m_ParsedForm")?);
         }
@@ -103,7 +109,7 @@ pub fn convert_shaders(
             note: Some(note),
         });
     }
-    Ok(())
+    Ok(ordinary)
 }
 
 /// Checks that every shader in a finished file is for GLES3 and can be read.
@@ -141,7 +147,11 @@ fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, 
     (fidelity, note)
 }
 
-fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<(Fidelity, String)> {
+fn convert_shader(
+    shader: &mut Value,
+    limits: &Limits,
+    birp: bool,
+) -> Result<(Fidelity, String, bool)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
     for pass in passes(form)? {
@@ -192,15 +202,16 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<(Fidelity, Stri
     let Output {
         programs, notes, ..
     } = output;
-    let report = shader_report(&programs, notes);
+    let (fidelity, note) = shader_report(&programs, notes);
     let segmented = source.programs.segmented;
     let mut blob = source;
     blob.programs = ShaderPrograms {
         programs,
         segmented,
     };
+    let paired = birp && instancing::eligible(form, &blob.programs);
     blob.write_only(shader, GLES3)?;
-    Ok(report)
+    Ok((fidelity, note, paired))
 }
 
 /// The legacy parsed form interleaves records from all APIs, each indexing its
