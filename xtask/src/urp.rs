@@ -468,7 +468,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = cb
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let size = cb.get("m_Size").and_then(|v| v.as_i64()).unwrap_or(0);
             let mut params = Vec::new();
@@ -478,7 +478,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
                         let pname = p
                             .get("m_NameIndex")
                             .and_then(|v| v.as_i64())
-                            .map(&resolve)
+                            .map(resolve)
                             .unwrap_or_default();
                         let off = p.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
                         params.push(format!("{pname}@{off}"));
@@ -496,7 +496,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = b
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let idx = b.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
             println!("        common bind cbuf {name:?} -> cb{idx}");
@@ -507,7 +507,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = t
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let idx = t.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
             let dim = t.get("m_Dim").and_then(|v| v.as_i64()).unwrap_or(0);

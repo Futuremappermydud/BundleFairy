@@ -261,18 +261,16 @@ pub fn pixels(value: &Value, bundle: &Bundle, limits: &Limits) -> Result<(Vec<[u
     limits.check_unpacked(count.saturating_mul(4))?;
     let pixels = match integer(value, "m_TextureFormat")? {
         RGB24 => {
-            let pixels = data.chunks_exact(3).take(count as usize);
-            let pixels = pixels.filter_map(|pixel| <[u8; 3]>::try_from(pixel).ok());
-            pixels.map(|[r, g, b]| [r, g, b, 255]).collect()
+            let pixels = data.as_chunks::<3>().0.iter().take(count as usize);
+            pixels.map(|&[r, g, b]| [r, g, b, 255]).collect()
         }
         RGBA32 => {
-            let pixels = data.chunks_exact(4).take(count as usize);
-            pixels.filter_map(|pixel| pixel.try_into().ok()).collect()
+            let pixels = data.as_chunks::<4>().0.iter().take(count as usize);
+            pixels.copied().collect()
         }
         ARGB32 => {
-            let pixels = data.chunks_exact(4).take(count as usize);
-            let pixels = pixels.filter_map(|pixel| <[u8; 4]>::try_from(pixel).ok());
-            pixels.map(|[a, r, g, b]| [r, g, b, a]).collect()
+            let pixels = data.as_chunks::<4>().0.iter().take(count as usize);
+            pixels.map(|&[a, r, g, b]| [r, g, b, a]).collect()
         }
         format => match compressed(format) {
             Some(source) => to_rgba(data, source, width, height, limits)?,
@@ -347,7 +345,7 @@ fn convert_texture(
     };
     if format == ARGB32 {
         let mut data = data.to_vec();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_left(1);
         }
         return one_image(data, RGBA32, "from ARGB32 to RGBA32");
@@ -435,6 +433,42 @@ mod tests {
         }
         assert!(converted(ETC2_RGB, [4, 4], &[7; 8], Platform::Android).is_none());
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
+    }
+
+    /// A bundle without files.
+    fn empty_bundle() -> Bundle {
+        let mut bytes = [Bundle::MAGIC, &[0, 0, 0, 6], b"5.x.x\0", b"2019.3.15f1\0"].concat();
+        let size = bytes.len() as u64 + 44;
+        bytes.extend(size.to_be_bytes());
+        // The packed and unpacked size of the lists of blocks and files, and the
+        // flag that both are there.
+        bytes.extend([24u32, 24, 0x40].into_iter().flat_map(u32::to_be_bytes));
+        bytes.extend([0; 24]);
+        Bundle::parse(&bytes, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn reads_pixels_without_compression() {
+        let bundle = empty_bundle();
+        let read = |format, data: &[u8]| {
+            let mut value = texture(format, 2, 1);
+            if let Value::Struct(fields) = &mut value {
+                fields.push(("image data".into(), Value::Bytes(data.to_vec())));
+            }
+            pixels(&value, &bundle, &Limits::default())
+        };
+        // Smaller levels can follow the first one.
+        let (rgb, width, height) = read(RGB24, &[1, 2, 3, 5, 6, 7, 9, 9, 9, 9]).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgb, [[1, 2, 3, 255], [5, 6, 7, 255]]);
+        let colors = [[1, 2, 3, 4], [5, 6, 7, 8]];
+        let rgba = read(RGBA32, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9]);
+        assert_eq!(rgba.unwrap().0, colors);
+        let argb = read(ARGB32, &[4, 1, 2, 3, 8, 5, 6, 7, 9, 9, 9, 9, 9]);
+        assert_eq!(argb.unwrap().0, colors);
+        for format in [RGB24, RGBA32, ARGB32] {
+            assert!(read(format, &[0; 5]).is_err(), "the second pixel is cut");
+        }
     }
 
     #[test]

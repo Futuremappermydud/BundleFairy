@@ -258,14 +258,14 @@ pub fn pixels(bundle: &Bundle, value: &Value) -> Result<Vec<u32>> {
     let mut out = vec![0; width * height];
     let decoded = match number(value, "m_TextureFormat")? {
         3 => {
-            for (out, pixel) in out.iter_mut().zip(data.chunks_exact(3)) {
-                *out = u32::from_le_bytes([pixel[2], pixel[1], pixel[0], 255]);
+            for (out, &[r, g, b]) in out.iter_mut().zip(data.as_chunks::<3>().0) {
+                *out = u32::from_le_bytes([b, g, r, 255]);
             }
             Ok(())
         }
         4 => {
-            for (out, pixel) in out.iter_mut().zip(data.chunks_exact(4)) {
-                *out = u32::from_le_bytes([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            for (out, &[r, g, b, a]) in out.iter_mut().zip(data.as_chunks::<4>().0) {
+                *out = u32::from_le_bytes([b, g, r, a]);
             }
             Ok(())
         }

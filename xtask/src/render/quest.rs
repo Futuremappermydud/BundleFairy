@@ -712,7 +712,9 @@ fn read_image(path: &Path, eyes: usize) -> Result<Vec<[f32; 4]>> {
         "image has the wrong size"
     );
     let pixels: Vec<[f32; 4]> = bytes
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|pixel| {
             std::array::from_fn(|c| {
                 f32::from_le_bytes([
@@ -1001,8 +1003,8 @@ fn draw_text(
                 elements * rows
             )?;
             for element in 0..elements {
-                for word in values(item, element as usize, scene).chunks_exact(4) {
-                    let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                for word in values(item, element as usize, scene).as_chunks::<4>().0 {
+                    let word = u32::from_le_bytes(*word);
                     write!(out, " {word:08x}")?;
                 }
             }
@@ -1159,11 +1161,12 @@ mod tests {
     #[test]
     fn a_missing_image_is_explained_by_the_log_of_its_own_draw() {
         let dir = Path::new("/nowhere");
-        let draws = "draw\noutput \"/nowhere/7-ours.0\"\nend\ndraw\noutput \"/nowhere/7-ours.1\"\n\
-                     end\ndraw\noutput \"/nowhere/8-ours\"\nend\n";
+        let draw = |name| format!("draw\noutput \"{}\"\nend\n", dir.join(name).display());
+        let draws = ["7-ours.0", "7-ours.1", "8-ours"].map(draw).concat();
         let log =
             "draw 1 mode=single_eye\ndraw 1: no link\ndraw 3 mode=emulated\ndraw 3: no buffer\n";
-        let error = |name: &str, kind| gles_image(&dir.join(name), kind, (draws, log)).unwrap_err();
+        let error =
+            |name: &str, kind| gles_image(&dir.join(name), kind, (&draws, log)).unwrap_err();
         assert_eq!(error("7-ours", Kind::Mono), "no link");
         assert_eq!(error("8-ours", Kind::Eyes), "no buffer");
         assert_eq!(error("9-ours", Kind::Eyes), "no image");
