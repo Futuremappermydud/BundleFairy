@@ -15,12 +15,15 @@ use crate::shader_object::{integer, set_integer};
 pub(crate) mod layers;
 
 const TEXTURE_2D: i32 = 28;
+const RENDER_TEXTURE: i32 = 84;
 const CUBEMAP: i32 = 89;
 const TEXTURE_3D: i32 = 117;
 const TEXTURE_ARRAY: i32 = 187;
 const CUBEMAP_ARRAY: i32 = 188;
 const B5G6R5_UNORM_PACK16: i64 = 69;
 const RGBA32_SFLOAT: i64 = 52;
+const RGBA8_SNORM: i64 = 12;
+const RGBA16_SFLOAT: i64 = 48;
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;
 
@@ -106,12 +109,14 @@ pub struct Resources {
     pub files: BTreeMap<String, Vec<u8>>,
     total: u64,
     dxt_budget: usize,
+    quest_birp: bool,
 }
 
 impl Resources {
     pub fn for_android(pipeline: Pipeline) -> Self {
         let mut resources = Self::default();
         if pipeline == Pipeline::BuiltIn {
+            resources.quest_birp = true;
             // Shared by inline and streamed textures across all serialized files.
             resources.dxt_budget = 16 << 20;
         }
@@ -199,6 +204,31 @@ impl Stream {
     }
 }
 
+/// GLES may support sampling signed normalized textures without supporting
+/// them as color attachments. Unity can fail to allocate RGBA8 SNorm before
+/// generating the first mip. Half floats keep all four channels and the sign.
+fn adapt_render_texture(value: &mut Value, entries: &mut Vec<ReportEntry>) -> Result<bool> {
+    // Older layouts use RenderTextureFormat instead of GraphicsFormat.
+    // The same numeric value can represent an unrelated format there.
+    if value.get("m_DepthFormat").is_none()
+        || value.get("m_ColorFormat").is_none()
+        || integer(value, "m_ColorFormat")? != RGBA8_SNORM
+    {
+        return Ok(false);
+    }
+    set_integer(value.field_mut("m_ColorFormat")?, RGBA16_SFLOAT)?;
+    entries.push(ReportEntry {
+        kind: "render_texture".into(),
+        name: value.field("m_Name")?.as_str().unwrap_or_default().to_owned(),
+        fidelity: Fidelity::Translated,
+        note: Some(
+            "RGBA8 SNorm to RGBA16 SFloat for GLES rendering. Signed values are preserved, but writes no longer clamp to [-1, 1]."
+                .into(),
+        ),
+    });
+    Ok(true)
+}
+
 /// Converts textures for `target`, and moves everything else that is in the
 /// same files. `name` replaces the name that the bundle gives itself.
 pub fn convert(
@@ -214,6 +244,9 @@ pub fn convert(
         let class = file.object_type(&object)?.class_id;
         let mut value = file.read_object(&object, limits)?;
         let mut changed = false;
+        if class == RENDER_TEXTURE && target == Platform::Android && resources.quest_birp {
+            changed = adapt_render_texture(&mut value, entries)?;
+        }
         if class == ASSET_BUNDLE
             && let Some(name) = name
         {
@@ -712,6 +745,35 @@ mod tests {
     fn fields(fields: Vec<(&str, Value)>) -> Value {
         let fields = fields.into_iter();
         Value::Struct(fields.map(|(name, value)| (name.into(), value)).collect())
+    }
+
+    #[test]
+    fn signed_render_targets_retain_layout_and_mips() {
+        let target = |format| {
+            fields(vec![
+                ("m_Name", Value::String(b"target".to_vec())),
+                ("m_ColorFormat", Value::U32(format)),
+                ("m_DepthFormat", Value::U32(2)),
+                ("m_MipMap", Value::U8(1)),
+                ("m_GenerateMips", Value::U8(1)),
+            ])
+        };
+        let mut log = Vec::new();
+        let mut color = target(12);
+        assert!(adapt_render_texture(&mut color, &mut log).unwrap());
+        assert_eq!(color, target(48));
+        assert!(!adapt_render_texture(&mut color, &mut log).unwrap());
+        for format in [0, 8, 28, 52] {
+            let mut other = target(format);
+            assert!(!adapt_render_texture(&mut other, &mut log).unwrap());
+            assert_eq!(other, target(format));
+        }
+        let mut old = fields(vec![("m_ColorFormat", Value::I32(12))]);
+        assert!(!adapt_render_texture(&mut old, &mut log).unwrap());
+        assert_eq!(integer(&old, "m_ColorFormat").unwrap(), 12);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].fidelity, Fidelity::Translated);
+        assert_eq!(log[0].name, "target");
     }
 
     fn texture(format: i64, width: i32, height: i32) -> Value {
