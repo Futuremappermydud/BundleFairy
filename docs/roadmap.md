@@ -7,27 +7,27 @@ Each milestone ends with something people can use. Sabers come first.
       corpus bundle is rewritten, reads back equal, and loads in Unity.
 - [ ] **2. SP to SPI on PC, and back.** DXBC decoder, stereo pass, DXBC writer. First because
       almost the whole catalogue is SP. *Done when* corpus sabers render correctly in
-      both eyes on an SPI build. *So far:* the corpus converts both ways, except what has
-      geometry shaders and two sabers from Unity 2017.2. D3D11 image tests find no difference
-      that rounding or Unity's own SPI version does not explain, but patterns that depend on
-      screen positions can become twice as wide. Left: check both in the game.
+      both eyes on an SPI build. *So far:* the corpus converts both ways, geometry and
+      tessellation shaders included, except two sabers from Unity 2017.2. D3D11 image tests find
+      no difference that rounding or Unity's own SPI version does not explain, but patterns that
+      depend on screen positions can become twice as wide. Left: check both in the game.
 - [ ] **3. PC to Quest, and back.** Shader IR, GLSL ES reader and writer, DXBC from IR, ETC2 and
       DXT textures, `.whacker` output. *Done when* the PC half of each pair, once converted,
-      matches its Quest half. *So far:* 183 of the 197 PC assets in the corpus convert to Quest.
+      matches its Quest half. *So far:* 183 of the 205 PC assets in the corpus convert to Quest.
       In all 14 pairs, the render state is equal, and so is every object but shaders and
       textures. No shader variant that Unity gets right in image tests differs in ours, though
       main light shadows are left out. All 14 Quest halves convert to PC. Left: check it on a
-      headset, convert Quest shaders from Unity 2021 or later to PC (five map bundles hold
+      headset, convert Quest shaders from Unity 2021 or later to PC (seven map bundles hold
       some), and settle the two ways in which our Quest shaders for those versions are stored
       differently from Unity's. See [corpus findings](corpus.md).
 - [ ] **4. BeatMods.** Generated translations stored, refreshed and toggleable.
 - [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity 6000.4.7f1
-      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` converts 184
+      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` converts 191
       corpus assets and `quest-urp-multiview` 178, and both convert the demo bundles. All of them
       load in Unity 6000.4.7f1. Left: draw them, and check against a real Beat Saber URP build
       and on a headset.
 - [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the
-      corpus has all of these but walls, and 178 of its 202 assets convert to every target.
+      corpus has all of these but walls, and 178 of its 212 assets convert to every target.
       Left: Quest packages for notes (`.cyoob`) and walls (`.box`), which need examples in the
       corpus first; what some maps need on Quest: `bfi`, texture arrays, 3D textures and
       geometry shaders; and crunched DXT5 and BC4 textures, which two notes and a platform have.

@@ -159,18 +159,26 @@ keyword becomes `STEREO_INSTANCING_ON`. Reads of `UnityStereoEyeIndex` become th
 
 In both cases:
 
-- Programs that use instancing get `id >> 1` as their instance id.
-- Pixel shaders read the eye from `SV_RenderTargetArrayIndex`.
-- With tessellation, the eye passes through the hull shader as an ordinary value.
+- Programs that use instancing get `id >> 1` as their instance id. With more stages than a vertex and
+  a pixel shader, the raw id goes from stage to stage as an ordinary value, as in Unity's own SPI
+  variants, and each stage takes the eye and the instance from it.
+- Pixel shaders read the eye from `SV_RenderTargetArrayIndex`, which the last stage before them
+  writes: the geometry shader, else the domain shader, else the vertex shader.
+- A geometry shader writes it again before every vertex it emits, because Direct3D leaves all outputs
+  undefined after an emit. Every vertex then goes to the eye of the first vertex that came in.
+- The new input comes before inputs without a register, such as `SV_PrimitiveID`. Otherwise Game
+  Porting Toolkit crashes on large geometry shaders.
 - Grab-pass, camera depth and screen-space shadow textures become arrays. They are
   recognised by name, so a grab texture set up by another shader is missed.
 - `unity_StereoScaleOffset` becomes the identity, as in Unity's own SPI variants. Screen-space
   patterns and distortion are then up to twice as wide as in SP. The report says so for
-  every shader that uses this value, 293 of them in the corpus.
+  every shader that uses this value, 419 of them in the corpus.
 
-These are `Unsupported`: geometry shaders, hull control point phases, computed indices
-near a camera value, and passes with no free register for the eye. Of these the corpus only has
-geometry shaders, in six assets.
+These are `Unsupported`: geometry shaders with several output streams or instances of their own
+(`dcl_gsinstances`), or with more output values than Direct3D allows once the slice is added, hull
+control point phases, computed indices near a camera value, and passes with no free register for the
+eye. So are shaders that pick an output slice themselves, or pass on something else as the instance
+id. The corpus has none of these.
 
 ### SPI to SP
 
@@ -181,7 +189,8 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 - `SV_InstanceID` eye reads become `UnityStereoEyeIndex`, including `and dst, id, 1`,
   `ishl dst, id, k; and dst, dst, 1 << k`, and `bfi dst, 1, k, id, 0`. `id >> 1` becomes `id`.
 - `SV_RenderTargetArrayIndex` and the interstage eye are removed, and single-component bitwise
-  or move writes directly to the output eye are dropped.
+  or move writes directly to the output eye are dropped. Between stages, the raw instance id becomes
+  the plain one, so that every stage still finds its own settings with GPU instancing.
 - Screen textures become 2D again with UVs mapped by `unity_StereoScaleOffset`.
 - Feature bit `0x2000` in `SFI0` is cleared when no viewport array index remains.
 - Shaders with SP variants already come back unchanged. Shaders with single-eye variants only
@@ -189,9 +198,10 @@ rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and 
 - In Unity 2021+ shaders (`m_KeywordNames` / blob version 202012090), new program entries and
   parameter-blob deltas are appended and `m_SerializedKeywordStateMask` is updated.
 
-These are `Unsupported`: geometry shaders, screen textures in hull shaders, multisampled stereo
-screen textures, combined reads/writes of the stereo eye, and unrecognised uses of the raw
-instance id (such as unshifted `iadd`).
+These are `Unsupported`: screen textures in hull shaders, hull control point phases, computing with
+the instance id in a hull shader, multisampled stereo screen textures, combined reads/writes of the
+stereo eye, and unrecognised uses of the raw instance id (such as unshifted `iadd`). So are geometry
+shaders with several output streams or instances of their own.
 
 ### D3D11 to GLSL ES
 

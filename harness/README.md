@@ -50,7 +50,7 @@ Hashes depend on the GPU and driver, so compare results from one machine.
 
 ```sh
 cargo xtask corpus convert   # writes target/convert
-cargo xtask render           # about a minute
+cargo xtask render           # about two minutes
 cargo xtask render only NAME # just the variants whose printed name contains this
 cargo xtask render packed
 ```
@@ -63,15 +63,19 @@ It needs the .NET 9 SDK or later, and Game Porting Toolkit in `/Applications` (o
 `WINE64`). It keeps its own Wine prefix in `target/render`.
 
 Matrices, camera positions, textures and settings are made up, and the same on both
-sides. Any single-eye camera value left in a translation gets a third eye's value, so
+sides. With GPU instancing, each instance has settings and a place of its own, so a shader that mixes
+them up differs. Any single-eye camera value left in a translation gets a third eye's value, so
 reading it by mistake shows up as a difference. If neither version draws anything into an
 eye, both are drawn again with other settings.
 
 The bundles come from `target/convert`. A full run fails if one is missing there, or if its
 conversion is and the manifest does not say that it cannot be converted.
 
-No pixel may differ by more than 0.001, with two exceptions. Both allow at most 0.1% of pixels, are
-counted apart, and print each variant with its numbers:
+A renderer that shows no result for a minute is stopped and started again, up to three times, and
+that is printed. Game Porting Toolkit sometimes never finishes compiling a geometry shader.
+
+No pixel may differ by more than 0.001, with four exceptions. They are counted apart, and print each
+variant with its numbers. The first two allow at most 0.1% of pixels:
 
 - **Rounding.** The original is also drawn with its settings and positions moved by 0.0002%, and the
   results of its arithmetic by about as much as GPUs may round them. If that changes at least half
@@ -79,11 +83,21 @@ counted apart, and print each variant with its numbers:
 - **Unity's own version.** Some maps have a bundle for SP and one for SPI. If ours differs from the
   original, it is also compared with the version that Unity made for the same stereo mode, and must
   match that in every pixel.
+- **The other half.** SP keeps both eyes' screen textures side by side, so reading past an eye's edge
+  gets the other eye's image. With separate textures every pixel must match. At most 5% may differ
+  before that.
+- **Listed.** Three shaders are listed in the code, with the most pixels that may differ. Ours must
+  match Unity's own version in every pixel.
 
 Two deliberate mistakes were tried on one variant in eight. Making one result in the pixel shader 1%
 larger failed 167 of 499 variants, and reading one constant for the wrong eye failed 338 of 523. In
 the others the mistake was not visible, except for one where a single pixel changed and passed as
 rounding. So a match does not cover what the made-up inputs do not show.
+
+Two more were tried on the geometry shaders of 3360852256 and 3940. Without any write of the output
+slice, all seven variants with one failed. Leaving out only the write before the last vertex went
+unnoticed: Direct3D leaves outputs undefined after a vertex, but Game Porting Toolkit keeps them. Unit
+tests check that there is a write before every vertex.
 
 By default each eye of the original has its own screen and grab textures. With `packed`
 they sit side by side as in SP. Some shaders that work with screen positions
@@ -139,10 +153,10 @@ may differ, except in a few shaders that magnify rounding. Where Unity made the 
 only informs: Unity's Quest shaders often differ from its PC ones, and that can hide a mistake of
 ours.
 
-`cargo xtask render single-pass` checks `pc-birp-sp` by the strict rule of `render`, in about a
-minute and a half. It draws SP originals against themselves after SPI and back, and Unity's own SPI
-shaders against their SP conversion. A few of Unity's never say which eye they draw, so they draw
-both into the left one's image. Those are listed and left out.
+`cargo xtask render single-pass` checks `pc-birp-sp` by the strict rule of `render`, in about
+two minutes and a half. It draws SP originals against themselves after SPI and back, and Unity's own
+SPI shaders against their SP conversion. A few of Unity's never say which eye they draw, or always say
+the left one, so they draw both into the left one's image. Those are listed and left out.
 
 ### The shader code alone
 
