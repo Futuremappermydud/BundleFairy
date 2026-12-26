@@ -11,6 +11,8 @@ pub mod parse;
 
 use bundle_fairy_core::{Error, Result};
 
+use crate::sm5::Stage;
+
 use crate::ir::{
     Binary, Block, Comparison, Expr, ExprKind, Function, Module, Place, Sample, SampleMode, Scalar,
     Statement, Texture, TextureShape, Type, Unary, Uniform, Varying,
@@ -84,6 +86,9 @@ vec4 bf_toDirect3d(vec4 row)
 
 /// Links two stages. Interfaces are matched by semantic, as Direct3D does.
 pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
+    if vertex.stage != Stage::Vertex || fragment.stage != Stage::Pixel {
+        return Err(Error::Unsupported("stages other than two".into()));
+    }
     let mut outputs = vertex.outputs.clone();
     let mut inputs = Vec::new();
     for input in &fragment.inputs {
@@ -224,7 +229,7 @@ impl Shared<'_> {
     fn header(&self, out: &mut String, module: &Module) {
         let version = if self.options.es31 { "310" } else { "300" };
         line(out, format_args!("#version {version} es"));
-        let vertex = module.stage == crate::sm5::Stage::Vertex;
+        let vertex = module.stage == Stage::Vertex;
         if vertex && self.options.multiview {
             out.push_str("#extension GL_OVR_multiview2 : require\n");
         }
@@ -296,7 +301,7 @@ impl<'a> Writer<'a> {
     }
 
     fn is_vertex(&self) -> bool {
-        self.module.stage == crate::sm5::Stage::Vertex
+        self.module.stage == Stage::Vertex
     }
 
     fn body(&mut self) {
@@ -446,6 +451,7 @@ impl<'a> Writer<'a> {
                 bf_position.w - 2.0 * bf_position.z, bf_position.w);\n    return;\n"
                 .into(),
             Statement::Return => "    return;\n".into(),
+            Statement::Emit | Statement::EndPrimitive => String::new(),
         }
     }
 
@@ -704,6 +710,10 @@ impl<'a> Writer<'a> {
                 let name = buffer.map_or("", |(_, name)| name.as_str());
                 format!("{name}_buf[{}]", self.expr(index))
             }
+            Place::VertexInput { .. }
+            | Place::PrimitiveId
+            | Place::DomainPoint
+            | Place::Patch(_) => String::new(),
         }
     }
 

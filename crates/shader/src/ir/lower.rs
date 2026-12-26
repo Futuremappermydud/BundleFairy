@@ -1,5 +1,9 @@
 //! Bytecode to IR.
 
+mod stages;
+
+pub use stages::{Pipeline, lower_pipeline};
+
 use bundle_fairy_core::{Error, Result};
 
 use super::{
@@ -91,25 +95,38 @@ struct Lower<'a> {
     scratch: u32,
     index: usize,
     temp_base: u32,
+    /// A later stage gets the position, so it is a value like any other.
+    passes_position: bool,
+    /// The number of this instance of a hull phase.
+    phase_instance: Option<u32>,
 }
 
 type SignatureElements = Vec<SignatureElement>;
 
 fn decode(input: &StageInput) -> Result<(Program, SignatureElements, SignatureElements)> {
     let mut program = None;
+    let mut has_streams = false;
     let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
     for chunk in dxbc::chunks(input.container)? {
         match &chunk.tag {
             b"SHDR" | b"SHEX" => program = Some(Program::decode(chunk.data)?),
             b"ISGN" => inputs = Signature::decode(chunk.tag, chunk.data)?.elements,
             b"OSGN" => outputs = Signature::decode(chunk.tag, chunk.data)?.elements,
-            b"ISG1" | b"OSG1" | b"OSG5" => {
-                return Err(unsupported("extended signature"));
+            b"OSG5" => {
+                outputs = Signature::decode(chunk.tag, chunk.data)?.elements;
+                has_streams = true;
             }
+            b"ISG1" | b"OSG1" => return Err(unsupported("extended signature")),
             _ => {}
         }
     }
     let program = program.ok_or_else(|| Error::Malformed("no shader program".into()))?;
+    if has_streams && program.stage != Stage::Geometry {
+        return Err(unsupported("extended signature"));
+    }
+    if outputs.iter().any(|element| element.stream != 0) {
+        return Err(unsupported("several output streams"));
+    }
     Ok((program, inputs, outputs))
 }
 
@@ -119,21 +136,7 @@ pub fn lower(input: &StageInput) -> Result<Module> {
     if !matches!(program.stage, Stage::Vertex | Stage::Pixel) {
         return Err(unsupported(format!("{} program", program.stage)));
     }
-    let module = Module {
-        stage: program.stage,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
-        body: Vec::new(),
-        uses_clip_space: false,
-        is_direct3d_position: false,
-    };
-    let mut lower = Lower::new(&program, input, module)?;
+    let mut lower = Lower::new(&program, input, Module::new(program.stage), false)?;
     lower.signature_inputs(&inputs)?;
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
@@ -141,15 +144,13 @@ pub fn lower(input: &StageInput) -> Result<Module> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(program: &'a Program, input: &'a StageInput, mut module: Module) -> Result<Self> {
-        let clip_axis = |operand: &Operand, lane: u8| clip_axis(input, operand, lane);
-        let storage = flow::analyze(
-            program,
-            Outside {
-                clip_axis: &clip_axis,
-                position: flow::position_register(program),
-            },
-        )?;
+    fn new(
+        program: &'a Program,
+        input: &'a StageInput,
+        mut module: Module,
+        passes_position: bool,
+    ) -> Result<Self> {
+        let storage = storage(program, input, passes_position)?;
         module.uses_clip_space |= storage.uses_clip_space;
         Ok(Self {
             program,
@@ -163,6 +164,8 @@ impl<'a> Lower<'a> {
             scratch: 0,
             index: 0,
             temp_base: 0,
+            passes_position,
+            phase_instance: None,
         })
     }
 
@@ -178,6 +181,19 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+fn storage(program: &Program, input: &StageInput, passes_position: bool) -> Result<Storage> {
+    let position = flow::position_register(program).filter(|_| !passes_position);
+    let clip_axis = |operand: &Operand, lane: u8| clip_axis(input, operand, lane);
+    let clip_axis = &clip_axis;
+    flow::analyze(
+        program,
+        Outside {
+            clip_axis,
+            position,
+        },
+    )
 }
 
 /// Collapses a triangular hull/domain pair to its exact control-point values.
@@ -264,7 +280,7 @@ pub fn lower_tessellation(
         }
     }
 
-    let mut lower = Lower::new(&domain, domain_input, module)?;
+    let mut lower = Lower::new(&domain, domain_input, module, false)?;
     lower.temp_base = writable(controls.len())?;
     lower.scratch = scratch;
     // Control-point signatures use semantics to link stages. The register
@@ -314,7 +330,8 @@ pub fn lower_tessellation(
     Ok(lower.module)
 }
 
-fn check_hull(hull: &Program) -> Result<()> {
+/// Refuses a hull program that divides anything other than triangles.
+fn check_patches(hull: &Program) -> Result<()> {
     use Declaration as D;
     let has = |decl| hull.instructions.contains(&Instruction::Declaration(decl));
     if hull.stage != Stage::Hull
@@ -327,6 +344,12 @@ fn check_hull(hull: &Program) -> Result<()> {
             "a hull stage without clockwise triangular patches",
         ));
     }
+    Ok(())
+}
+
+fn check_hull(hull: &Program) -> Result<()> {
+    use Declaration as D;
+    check_patches(hull)?;
     // Without a control-point phase the hull stage forwards the inputs. The
     // patch phase may only write tessellation factors or private temporaries.
     let mut factors = Vec::new();
@@ -371,7 +394,8 @@ fn check_hull(hull: &Program) -> Result<()> {
     Ok(())
 }
 
-fn specialize_domain(program: &mut Program) -> Result<()> {
+/// Refuses a domain program for anything other than triangles.
+fn check_domain(program: &Program) -> Result<()> {
     use Declaration as D;
     let has = |decl| {
         program
@@ -384,6 +408,12 @@ fn specialize_domain(program: &mut Program) -> Result<()> {
     {
         return Err(unsupported("a domain stage without triangular patches"));
     }
+    Ok(())
+}
+
+fn specialize_domain(program: &mut Program) -> Result<()> {
+    use Declaration as D;
+    check_domain(program)?;
     let mut result = Vec::new();
     let mut code = program.instructions.as_slice();
     while let Some((instruction, rest)) = code.split_first() {
@@ -568,11 +598,23 @@ impl Lower<'_> {
 
     // Interfaces
 
+    /// Whether this is the vertex stage, and whether it is the pixel stage.
+    fn ends(&self) -> (bool, bool) {
+        let stage = self.program.stage;
+        (stage == Stage::Vertex, stage == Stage::Pixel)
+    }
+
     fn signature_inputs(&mut self, elements: &[SignatureElement]) -> Result<()> {
-        let vertex = self.program.stage == Stage::Vertex;
+        let (vertex, pixel) = self.ends();
         for element in elements {
             let place = match element.system {
-                SignatureSemantic::None => {
+                SignatureSemantic::PrimitiveId if self.program.stage == Stage::Geometry => {
+                    // It is read without a register.
+                    continue;
+                }
+                SignatureSemantic::Position if pixel => Place::FragCoord,
+                SignatureSemantic::Position if vertex => return Err(unsupported("input POS")),
+                SignatureSemantic::None | SignatureSemantic::Position => {
                     let (flat, centroid) = self.interpolation(element)?;
                     let varying = varying(element, flat, centroid)?;
                     if vertex && varying.ty.scalar != Scalar::Float {
@@ -581,8 +623,7 @@ impl Lower<'_> {
                     self.module.inputs.push(varying);
                     Place::Input(self.module.inputs.len() - 1)
                 }
-                SignatureSemantic::Position if !vertex => Place::FragCoord,
-                SignatureSemantic::IsFrontFace if !vertex => Place::FrontFacing,
+                SignatureSemantic::IsFrontFace if pixel => Place::FrontFacing,
                 SignatureSemantic::InstanceId if vertex => Place::InstanceId,
                 SignatureSemantic::VertexId if vertex => Place::VertexId,
                 other => return Err(unsupported(format!("input {other}"))),
@@ -598,19 +639,20 @@ impl Lower<'_> {
     }
 
     fn signature_outputs(&mut self, elements: &[SignatureElement]) -> Result<()> {
-        let vertex = self.program.stage == Stage::Vertex;
+        let (_, pixel) = self.ends();
         for element in elements {
             let place = match element.system {
-                SignatureSemantic::Position if vertex => Place::Position,
+                SignatureSemantic::Position if self.passes_position => self.output(element)?,
+                SignatureSemantic::Position if !pixel => Place::Position,
                 // Pixel shaders name these but give no system value.
                 SignatureSemantic::Target => self.output(element)?,
                 SignatureSemantic::None
-                    if !vertex && element.name.eq_ignore_ascii_case("SV_Depth") =>
+                    if pixel && element.name.eq_ignore_ascii_case("SV_Depth") =>
                 {
                     continue;
                 }
                 SignatureSemantic::None => self.output(element)?,
-                SignatureSemantic::Depth if !vertex => continue,
+                SignatureSemantic::Depth if pixel => continue,
                 other => return Err(unsupported(format!("output {other}"))),
             };
             let scalar = scalar(element.component)?;
@@ -694,6 +736,13 @@ impl Lower<'_> {
                 self.texture_slots.push(slot);
             }
             Instruction::Declaration(Declaration::ResourceStructured { register, stride }) => {
+                // OpenGL ES guarantees none there.
+                if self.ends() == (false, false) {
+                    return Err(unsupported(format!(
+                        "a structured buffer in a {} program",
+                        self.program.stage
+                    )));
+                }
                 let slot = register_number(register)?;
                 if stride % 4 != 0 {
                     return Err(unsupported(format!("buffer stride {stride}")));
@@ -705,6 +754,9 @@ impl Lower<'_> {
             Instruction::Declaration(Declaration::IndexableTemp {
                 register, count, ..
             }) => {
+                if self.program.stage == Stage::Hull {
+                    return Err(unsupported("indexable temporaries in a hull program"));
+                }
                 if *count > 4096 {
                     return Err(unsupported("large indexable temporary"));
                 }
@@ -721,6 +773,7 @@ impl Lower<'_> {
             )
             | Instruction::CustomData { .. }
             | Instruction::Operation(_) => {}
+            Instruction::Declaration(other) if self.is_layout(other)? => {}
             Instruction::Declaration(other) => {
                 return Err(unsupported(format!("declaration {other:?}")));
             }
@@ -790,8 +843,10 @@ impl Lower<'_> {
                     Expr::read(place, Type::new(scalar, 4)).swizzle(&components)
                 })))
             }
-            (RegisterFile::Input, [Index::Immediate(register)]) => {
-                self.input_components(*register, components)
+            (RegisterFile::Input, [Index::Immediate(register)])
+                if self.ends() != (false, false) =>
+            {
+                self.input_components(*register, components, None)
             }
             (RegisterFile::IndexableTemp, [Index::Immediate(register), row]) => {
                 let row = Box::new(self.index_value(row)?);
@@ -808,11 +863,17 @@ impl Lower<'_> {
             (RegisterFile::ConstantBuffer, [Index::Immediate(slot), row]) => {
                 self.constant(*slot, row, components)
             }
-            _ => Err(unsupported(format!("reading {file} operands"))),
+            _ => self.stage_components(file, indices, components),
         }
     }
 
-    fn input_components(&self, register: u32, components: &[u8]) -> Result<Expr> {
+    /// `vertex` says which one the value belongs to, if there are several.
+    fn input_components(
+        &self,
+        register: u32,
+        components: &[u8],
+        vertex: Option<&Expr>,
+    ) -> Result<Expr> {
         let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
         for component in components {
             let (index, slot) = find_slot(&self.inputs, register, *component)
@@ -825,7 +886,14 @@ impl Lower<'_> {
         }
         Ok(join(parts.into_iter().filter_map(|(index, components)| {
             let slot = self.inputs.get(index)?;
-            Some(Expr::read(slot.place.clone(), slot.ty).swizzle(&components))
+            let place = match (vertex, &slot.place) {
+                (Some(vertex), Place::Input(input)) => Place::VertexInput {
+                    vertex: Box::new(vertex.clone()),
+                    input: *input,
+                },
+                (_, place) => place.clone(),
+            };
+            Some(Expr::read(place, slot.ty).swizzle(&components))
         })))
     }
 
@@ -999,6 +1067,11 @@ impl Lower<'_> {
                 self.assign(place, lanes, value.bits(Scalar::Int));
                 Ok(())
             }
+            (RegisterFile::Output, [row]) if self.program.stage == Stage::Hull => {
+                let row = self.patch_row(row)?;
+                self.assign(row, lanes, value.bits(Scalar::Float));
+                Ok(())
+            }
             (RegisterFile::Output, [Index::Immediate(register)]) => {
                 let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
                 for lane in &lanes {
@@ -1101,6 +1174,12 @@ impl Lower<'_> {
                 }
             }
             O::Imul | O::Umul | O::Udiv => self.wide(operation)?,
+            O::Emit
+            | O::Cut
+            | O::Emitthencut
+            | O::EmitStream
+            | O::CutStream
+            | O::EmitthencutStream => self.emit(operation)?,
             _ => {
                 let target = destination(operation, 0)?;
                 let lanes = flow::written(target);

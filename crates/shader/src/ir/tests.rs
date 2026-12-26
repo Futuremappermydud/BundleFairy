@@ -4,6 +4,9 @@
 use bundle_fairy_core::Error;
 
 use super::*;
+
+mod stages;
+
 use crate::{
     dxbc::{
         self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout, SignatureSemantic,
@@ -305,7 +308,12 @@ fn vertex(code: Vec<Instruction>) -> Vec<u8> {
 }
 
 fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
-    lower(&StageInput {
+    lower(&described(container))
+}
+
+/// Names the matrix that [`vertex`] multiplies by.
+fn described(container: &[u8]) -> StageInput<'_> {
+    StageInput {
         container,
         buffers: vec![BufferLayout {
             slot: 0,
@@ -322,7 +330,7 @@ fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
         }],
         resources: Vec::new(),
         projections: &["unity_MatrixVP"],
-    })
+    }
 }
 
 /// Copies `r0` to the second output. `component` picks what it repeats.
@@ -338,18 +346,10 @@ fn export(component: Component) -> Instruction {
 
 fn fragment() -> Module {
     Module {
-        stage: Stage::Pixel,
         inputs: vec![varying("TEXCOORD")],
         outputs: vec![varying("SV_TARGET")],
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
         body: vec![assign(Expr::read(Place::Input(0), FLOAT4))],
-        uses_clip_space: false,
-        is_direct3d_position: false,
+        ..Module::new(Stage::Pixel)
     }
 }
 

@@ -106,7 +106,11 @@ pub(super) fn shape(operation: &Operation) -> Result<Shape> {
         | O::Break
         | O::Continue
         | O::Ret
-        | O::Nop => (None, &[], false),
+        | O::Nop
+        | O::Emit
+        | O::Cut
+        | O::Emitthencut => (None, &[], false),
+        O::EmitStream | O::CutStream | O::EmitthencutStream => (None, &[None], false),
         other => return Err(Error::Unsupported(format!("translating {other} to GLSL"))),
     };
     Ok(Shape {

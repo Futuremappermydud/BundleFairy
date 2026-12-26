@@ -209,5 +209,6 @@ pub fn direct3d_clip_space(module: &mut Module, projections: &[&str], projection
             }
         });
     }
-    module.is_direct3d_position = uses_clip_space && module.stage == Stage::Vertex;
+    module.is_direct3d_position =
+        uses_clip_space && matches!(module.stage, Stage::Vertex | Stage::Geometry);
 }
