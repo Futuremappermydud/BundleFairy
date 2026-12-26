@@ -1249,11 +1249,13 @@ fn buffer(program: &ShaderProgram, slot: i32, scene: Scene) -> Result<Vec<u8>> {
 
 fn contents(info: &ConstantBufferInfo, scene: Scene) -> Result<Vec<u8>> {
     let mut data = vec![0; (info.size as usize).next_multiple_of(16)];
-    let mut put = |item: &ShaderParameter, base: i32| -> Result<()> {
+    // An instancing buffer holds a struct for each instance, all with other values.
+    let mut put = |item: &ShaderParameter, base: i32, instance: i32| -> Result<()> {
         let is_matrix = item.is_matrix != 0;
         let stride = if is_matrix { 64 } else { 16 };
-        for element in 0..item.array_size.max(1) {
-            let values = values(item, element as usize, scene);
+        let count = item.array_size.max(1);
+        for element in 0..count {
+            let values = values(item, (instance * count + element) as usize, scene);
             let start = (base + item.offset + element * stride) as usize;
             let target = data.get_mut(start..start + values.len());
             target
@@ -1263,12 +1265,12 @@ fn contents(info: &ConstantBufferInfo, scene: Scene) -> Result<Vec<u8>> {
         Ok(())
     };
     for item in &info.parameters {
-        put(item, 0)?;
+        put(item, 0, 0)?;
     }
     for group in &info.structs {
         for element in 0..group.array_size.max(1) {
             for member in &group.members {
-                put(member, group.offset + element * group.size)?;
+                put(member, group.offset + element * group.size, element)?;
             }
         }
     }
@@ -1459,6 +1461,7 @@ fn base64(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use bundle_fairy_shader::sm5::Stage;
+    use bundle_fairy_unity::StructParameter;
 
     #[test]
     fn vertex_data_is_found_by_its_name_in_any_case() {
@@ -1561,8 +1564,8 @@ mod tests {
         let save = |kind: &str, name: &str| fs::write(dir.join(kind).join(name), b"").unwrap();
         save("original", "7041-0.bundle");
         save("converted", "7041-0.bundle");
-        // Its geometry shader cannot be made instanced.
-        save("original", "3940-0.bundle");
+        // It has several graphics APIs.
+        save("original", "5033-0.bundle");
         assert_eq!(converted_pairs(&dir, "converted").unwrap().len(), 1);
         let missing = converted_pairs(&dir, "single-pass");
         fs::remove_dir_all(&dir).unwrap();
@@ -1587,6 +1590,40 @@ mod tests {
             error.contains("corpus quest` on the whole corpus"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn instances_have_settings_of_their_own() {
+        let member = |name: &str, columns, offset| ShaderParameter {
+            name: name.into(),
+            component: 0,
+            rows: 1,
+            columns,
+            is_matrix: 0,
+            array_size: 0,
+            offset,
+        };
+        let info = ConstantBufferInfo {
+            name: "UnityInstancing_Props".into(),
+            size: 64,
+            parameters: Vec::new(),
+            structs: vec![StructParameter {
+                name: "PropsArray".into(),
+                offset: 0,
+                array_size: 2,
+                size: 32,
+                members: vec![member("_Color", 4, 0), member("_Glow", 1, 16)],
+            }],
+        };
+        let scene = Scene {
+            view: View::Both,
+            seed: 0,
+            depth: Depth::Forward,
+            nudge: Nudge::Nothing,
+        };
+        let data = contents(&info, scene).unwrap();
+        assert_ne!(data[..16], data[32..48], "_Color");
+        assert_ne!(data[16..20], data[48..52], "_Glow");
     }
 
     #[test]
