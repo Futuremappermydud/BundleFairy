@@ -352,7 +352,7 @@ enum Excuse {
 /// Shaders whose SPI and SP versions by Unity differ in more pixels than usual,
 /// with the most that may differ in both eyes and the reason. Ours has to equal
 /// the one that Unity made for the same stereo mode in every pixel.
-const LISTED: [(&str, u32, &str); 4] = [
+const LISTED: [(&str, u32, &str); 3] = [
     (
         "Chaim/fogSphere",
         350,
@@ -361,11 +361,6 @@ const LISTED: [(&str, u32, &str); 4] = [
     (
         "Poiyomi Pro/51e32f5bc32f0674695fbdabb5ba768f",
         19,
-        "cause unknown",
-    ),
-    (
-        "Poiyomi Pro/08bd841bcee486f43831e9733355b3ec",
-        16,
         "cause unknown",
     ),
     (
@@ -832,10 +827,12 @@ fn stage_cases(
     Ok(StageCases { mono, pairs })
 }
 
-pub(crate) fn shaders(bundle: &[u8]) -> Result<HashMap<i64, Value>> {
+/// The shaders of a bundle by path id. Of variants with the same programs only the
+/// first is drawn, so a fixed order keeps the names in the results the same.
+pub(crate) fn shaders(bundle: &[u8]) -> Result<BTreeMap<i64, Value>> {
     let limits = Limits::default();
     let bundle = Bundle::parse(bundle, &limits)?;
-    let mut found = HashMap::new();
+    let mut found = BTreeMap::new();
     for entry in &bundle.files {
         if entry.flags & crate::serialized::IS_SERIALIZED == 0 {
             continue;

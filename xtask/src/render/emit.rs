@@ -105,7 +105,7 @@ fn collect(
     failures: &mut Vec<String>,
 ) -> Result<()> {
     let limits = Limits::default();
-    let shaders = BTreeMap::from_iter(shaders(bundle)?);
+    let shaders = shaders(bundle)?;
     for shader in shaders.values() {
         let platform = shader.field("platforms")?.as_array().unwrap_or_default();
         if !platform.iter().any(|platform| platform.as_u64() == Some(4)) {

@@ -28,7 +28,7 @@ pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {
         let Some(bytes) = half(&asset.read()?, Platform::Android)? else {
             continue;
         };
-        let shaders: BTreeMap<_, _> = render::shaders(&bytes)?.into_iter().collect();
+        let shaders = render::shaders(&bytes)?;
         for shader in shaders.values() {
             let name = shader.field("m_ParsedForm")?.field("m_Name")?;
             let name = format!("{} {}", asset.id, name.as_str().unwrap_or_default());

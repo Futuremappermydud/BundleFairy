@@ -125,7 +125,7 @@ fn converted(target: &str) -> Result<Vec<(String, PathBuf)>> {
 
 /// The shaders in the PC version of an asset, and whether its Quest version is
 /// Unity's.
-fn pc_version(id: &str) -> Result<(HashMap<i64, Value>, bool)> {
+fn pc_version(id: &str) -> Result<(BTreeMap<i64, Value>, bool)> {
     let path = |kind: &str| crate::pc::dir().join(format!("{id}-{kind}.bundle"));
     let unity = path("unity");
     let is_unitys = unity.exists();
@@ -135,13 +135,13 @@ fn pc_version(id: &str) -> Result<(HashMap<i64, Value>, bool)> {
 
 fn collect(
     id: &str,
-    original: &HashMap<i64, Value>,
+    original: &BTreeMap<i64, Value>,
     ours: &[u8],
     seen: &mut HashSet<Vec<u8>>,
     cases: &mut Vec<Case>,
 ) -> Result<()> {
     let limits = Limits::default();
-    let ours = BTreeMap::from_iter(shaders(ours)?);
+    let ours = shaders(ours)?;
     for (path_id, new) in &ours {
         let old = original.get(path_id).context("shader is missing")?;
         let name = old.field("m_ParsedForm")?.field("m_Name")?;
@@ -270,13 +270,13 @@ pub fn run(only: &str) -> Result<()> {
 
 fn collect_sources(
     id: &str,
-    (quest, original, ours): (&HashMap<i64, Value>, &HashMap<i64, Value>, &[u8]),
+    (quest, original, ours): (&BTreeMap<i64, Value>, &BTreeMap<i64, Value>, &[u8]),
     keyword: &str,
     seen: &mut HashSet<Vec<u8>>,
     cases: &mut Vec<QuestCase>,
 ) -> Result<()> {
     let limits = Limits::default();
-    let ours = BTreeMap::from_iter(shaders(ours)?);
+    let ours = shaders(ours)?;
     for (path_id, new) in &ours {
         let old = quest.get(path_id).context("shader is missing")?;
         let original = original.get(path_id).context("shader is missing")?;

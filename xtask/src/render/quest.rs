@@ -243,7 +243,7 @@ fn collect_quest(
     let after = shaders(&fs::read(ours)?)?;
     let unity = match fs::read(other("unity")) {
         Ok(bytes) => shaders(&bytes)?,
-        Err(_) => HashMap::new(),
+        Err(_) => BTreeMap::new(),
     };
     for (path_id, old) in &before {
         let new = after.get(path_id).context("shader is missing")?;
