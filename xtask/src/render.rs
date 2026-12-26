@@ -1362,7 +1362,14 @@ fn buffer(program: &ShaderProgram, slot: i32, scene: Scene) -> Result<Vec<u8>> {
 }
 
 fn contents(info: &ConstantBufferInfo, scene: Scene) -> Result<Vec<u8>> {
-    let mut data = vec![0; (info.size as usize).next_multiple_of(16)];
+    // An array element always starts on a new row, whatever size Unity gives.
+    let stride = |size: i32| (size as u32).next_multiple_of(16) as i32;
+    let ends = info.structs.iter().map(|group| {
+        let elements = group.array_size.max(1);
+        group.offset + elements * stride(group.size)
+    });
+    let size = ends.fold(info.size, i32::max);
+    let mut data = vec![0; (size as usize).next_multiple_of(16)];
     // An instancing buffer holds a struct for each instance, all with other values.
     let mut put = |item: &ShaderParameter, base: i32, instance: i32| -> Result<()> {
         let is_matrix = item.is_matrix != 0;
@@ -1384,7 +1391,7 @@ fn contents(info: &ConstantBufferInfo, scene: Scene) -> Result<Vec<u8>> {
     for group in &info.structs {
         for element in 0..group.array_size.max(1) {
             for member in &group.members {
-                put(member, group.offset + element * group.size, element)?;
+                put(member, group.offset + element * stride(group.size), element)?;
             }
         }
     }
@@ -1815,6 +1822,42 @@ mod tests {
         let data = contents(&info, scene).unwrap();
         assert_ne!(data[..16], data[32..48], "_Color");
         assert_ne!(data[16..20], data[48..52], "_Glow");
+    }
+
+    #[test]
+    fn each_instance_starts_on_a_row_of_its_own() {
+        let glow = ShaderParameter {
+            name: "_Glow".into(),
+            component: 0,
+            rows: 1,
+            columns: 1,
+            is_matrix: 0,
+            array_size: 0,
+            offset: 0,
+        };
+        // As Unity 2021 describes a struct of one number on Quest.
+        let info = ConstantBufferInfo {
+            name: "UnityInstancing_Props".into(),
+            size: 8,
+            parameters: Vec::new(),
+            structs: vec![StructParameter {
+                name: "PropsArray".into(),
+                offset: 0,
+                array_size: 2,
+                size: 4,
+                members: vec![glow],
+            }],
+        };
+        let scene = Scene {
+            view: View::Both,
+            seed: 0,
+            depth: Depth::Forward,
+            nudge: Nudge::Nothing,
+        };
+        let data = contents(&info, scene).unwrap();
+        assert_eq!(data.len(), 32);
+        assert_eq!(data[4..16], [0; 12]);
+        assert_ne!(data[16..20], [0; 4]);
     }
 
     #[test]
