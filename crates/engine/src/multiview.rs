@@ -21,6 +21,7 @@ use bundle_fairy_unity::{
 use crate::shader_object::*;
 
 mod arrays;
+mod fullscreen;
 mod geometry;
 pub(crate) mod instancing;
 mod layers;
@@ -87,6 +88,9 @@ pub fn convert_shaders(
     closed: Option<&bundle_fairy_unity::Bundle>,
 ) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
     let mut ordinary = BTreeSet::new();
+    let fullscreen = closed
+        .and_then(|_| fullscreen::inspect(file, limits))
+        .unwrap_or_default();
     let unbound = closed
         .and_then(|_| samplers::inspect(file, limits))
         .unwrap_or_default();
@@ -104,10 +108,13 @@ pub fn convert_shaders(
             .to_owned();
         let white = samplers::eligible(shader.field("m_ParsedForm")?, unbound.get(&object.path_id))
             .unwrap_or_default();
+        let blit = fullscreen.contains(&object.path_id)
+            && fullscreen::eligible(shader.field("m_ParsedForm")?).is_some();
         let mut converted = convert_shader(
             &mut shader,
             limits,
             defaults.is_some(),
+            blit,
             &white,
             &BTreeMap::new(),
         )
@@ -118,7 +125,7 @@ pub fn convert_shaders(
             && converted.2.need.save > 0
             && let Some((packed, groups, mut candidate)) =
                 arrays::pack(bundle, file, object.path_id, &converted.2.need, limits)
-            && let Ok(retry) = convert_shader(&mut candidate, limits, true, &white, &groups)
+            && let Ok(retry) = convert_shader(&mut candidate, limits, true, false, &white, &groups)
             && retry.2.need.save == 0
         {
             *file = packed;
@@ -195,6 +202,7 @@ fn convert_shader(
     shader: &mut Value,
     limits: &Limits,
     birp: bool,
+    blit: bool,
     white: &BTreeSet<String>,
     groups: &BTreeMap<String, Vec<String>>,
 ) -> Result<(Fidelity, String, Draws)> {
@@ -224,6 +232,7 @@ fn convert_shader(
         None => None,
     };
     let mut output = Output {
+        blit: birp && blit,
         white: birp.then_some(white),
         groups,
         need: arrays::Need::default(),
@@ -313,6 +322,7 @@ pub struct Variant {
 }
 
 struct Output<'a> {
+    blit: bool,
     white: Option<&'a BTreeSet<String>>,
     groups: &'a BTreeMap<String, Vec<String>>,
     need: arrays::Need,
@@ -594,8 +604,15 @@ impl Output<'_> {
             }
             None => ir::lower(&stage_input(&vertex.program)?)?,
         };
-        let is_screen =
-            |name: &str| is_screen_texture(name, self.grabbed, false) || screens.contains(name);
+        let blit = multiview && self.blit && fullscreen::source(&vertex.program, &fragment.program);
+        if blit {
+            notes.insert("inferred stereo screen source for a standalone fullscreen material");
+        }
+        let is_screen = |name: &str| {
+            is_screen_texture(name, self.grabbed, false)
+                || screens.contains(name)
+                || (blit && name == fullscreen::SOURCE)
+        };
         let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
         for module in &mut modules {
             if from_instanced {
