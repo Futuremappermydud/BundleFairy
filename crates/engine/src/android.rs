@@ -4,6 +4,7 @@ use bundle_fairy_core::{Error, Limits, Pipeline, Platform, Report, Result};
 use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
 
 use crate::{
+    bump::BumpDefaults,
     convert::IS_SERIALIZED,
     data::{self, Resources},
     multiview, urp,
@@ -31,7 +32,13 @@ pub fn convert_bundle(
         if file.target() != BuildTarget::Windows {
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
-        multiview::convert_shaders(&mut file, limits, &mut report.entries)?;
+        // Path IDs are local to one serialized file. The host supplies the
+        // actual D3D11 default texture when loading a converted BiRP material.
+        let mut defaults = (pipeline == Pipeline::BuiltIn).then(BumpDefaults::default);
+        multiview::convert_shaders(&mut file, limits, &mut report.entries, defaults.as_mut())?;
+        if let Some(defaults) = defaults {
+            defaults.mark_materials(&mut file, limits, &mut report.entries)?;
+        }
         if pipeline == Pipeline::Universal {
             urp::convert_shaders(&mut file, GLES3, limits, &mut report.entries)?;
         }

@@ -75,6 +75,7 @@ pub fn convert_shaders(
     file: &mut SerializedFile,
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
+    mut defaults: Option<&mut crate::bump::BumpDefaults>,
 ) -> Result<()> {
     for object in file.objects.clone() {
         if file.object_type(&object)?.class_id != SHADER_CLASS {
@@ -88,6 +89,9 @@ pub fn convert_shaders(
             .unwrap_or_default()
             .to_owned();
         let notes = convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
+        if let Some(defaults) = defaults.as_deref_mut() {
+            defaults.record_shader(object.path_id, shader.field_mut("m_ParsedForm")?);
+        }
         file.replace_object(object.path_id, &shader)?;
         let mut note = String::from("from its Direct3D 11 variants");
         let fidelity = if notes.contains(TESSELLATION_NOTE) {
