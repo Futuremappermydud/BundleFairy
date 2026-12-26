@@ -26,7 +26,7 @@ use crate::ir::{
 pub struct Options {
     /// Write GLSL ES 3.10, which structured buffers need, instead of 3.00.
     pub es31: bool,
-    /// Draw both eyes at once through `GL_OVR_multiview2`.
+    /// Draw both eyes with OVR multiview and explicit layers on geometry passes.
     pub multiview: bool,
 }
 
@@ -146,20 +146,25 @@ fn write_stages(
     vertex_writer.corner_helper = geometry.is_some() && tessellation.is_none();
     vertex_writer.patch_output = tessellation.map(|_| tessellation::VERTEX_OUT);
     let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
-    vertex_writer.body()?;
-    fragment_writer.body()?;
+    vertex_writer.body(None)?;
+    fragment_writer.body(None)?;
+    let passes_eye = fragment_writer.eye || fragment_writer.stereo;
     let patch = tessellation
         .map(|t| tessellation::Writers::new(&vertex_writer, t, options))
         .transpose()?;
     let upstream = patch.as_ref().map_or(&vertex_writer, |p| &p.domain);
     let geometry_writer = geometry
         .map(|g| {
+            let inline_emit = options
+                .multiview
+                .then(|| geometry::emit(&g.module, passes_eye, true));
             geometry::writer(
                 upstream.module,
                 &g.module,
                 options,
                 upstream.patch_output,
                 None,
+                inline_emit.as_deref(),
             )
         })
         .transpose()?;
@@ -229,11 +234,12 @@ fn write_stages(
         textures: &textures,
         blocks: &blocks,
         array_blocks: &array_blocks,
-        passes_eye: fragment_writer.eye || fragment_writer.stereo,
+        passes_eye,
         eye_location: outputs.len(),
     };
     let mut source = String::from("#ifdef VERTEX\n");
     shared.header(&mut source, vertex);
+    // A layered GS still draws into Unity's two-view OVR framebuffer.
     if options.multiview {
         source.push_str("layout(num_views = 2) in;\n");
     }
@@ -440,9 +446,13 @@ impl<'a> Writer<'a> {
         self.module.stage == crate::sm5::Stage::Vertex
     }
 
-    fn body(&mut self) -> Result<()> {
+    fn body(&mut self, inline_emit: Option<&str>) -> Result<()> {
         let module = self.module;
         for statement in &module.body {
+            if let (Statement::Emit, Some(block)) = (statement, inline_emit) {
+                self.body.push_str(block);
+                continue;
+            }
             let text = self.statement(statement);
             self.body.push_str(&text);
         }
@@ -848,6 +858,10 @@ impl<'a> Writer<'a> {
                 self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
                 match place {
                     Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
+                    // The low bit selects the layer. Preserve the source SV_GSInstanceID.
+                    Place::GsInstanceId if self.options.multiview => {
+                        "(gl_InvocationID >> 1)".into()
+                    }
                     _ => "gl_InvocationID".into(),
                 }
             }

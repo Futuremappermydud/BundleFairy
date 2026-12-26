@@ -1,4 +1,4 @@
-//! Quest multiview rendering for D3D11 geometry programs.
+//! Quest layered stereo rendering for D3D11 geometry programs.
 //! A passthrough vertex stage forwards the original attributes. Each geometry
 //! invocation evaluates the original vertex math for its own eye and corners.
 
@@ -34,6 +34,7 @@ pub(super) fn link(
         geometry.input,
         InputPrimitive::Triangle | InputPrimitive::Point
     ) || geometry.output != OutputTopology::TriangleStrip
+        // One invocation per eye must fit the GLES minimum of 32.
         || !(1..=16).contains(&geometry.invocations)
         || geometry.max_vertices == 0
     {
@@ -88,6 +89,7 @@ pub(super) fn writer<'a>(
     options: Options,
     patch_input: Option<&'static str>,
     patch_output: Option<&'static str>,
+    inline_emit: Option<&str>,
 ) -> Result<Writer<'a>> {
     let mut writer = Writer::new(consumer, options, &[]);
     writer.patch_input = patch_input;
@@ -120,8 +122,32 @@ pub(super) fn writer<'a>(
         };
         writer.geometry_inputs.push((index, suffix));
     }
-    writer.body()?;
+    writer.body(inline_emit)?;
     Ok(writer)
+}
+
+/// Adreno can fail to link a layered GS when the layer write and EmitVertex
+/// live in a helper. Emit this block at each IR emit site in stereo. Mono
+/// keeps the same body in its shared helper.
+pub(super) fn emit(module: &Module, passes_eye: bool, layered: bool) -> String {
+    let mut out = String::from("\n{\n");
+    for (i, v) in module.outputs.iter().enumerate() {
+        line(&mut out, format_args!("    {} = bf_output{i};", passed(v)));
+    }
+    if passes_eye {
+        out.push_str("    bf_Eye = bf_targetEye;\n");
+    }
+    if module.is_direct3d_position {
+        out.push_str("    gl_Position = vec4(bf_position.x, -bf_position.y, bf_position.w - 2.0 * bf_position.z, bf_position.w);\n");
+    } else {
+        out.push_str("    gl_Position = bf_position;\n");
+    }
+    // EmitVertex invalidates gl_Layer too. Mono targets have no layer selector.
+    if layered {
+        out.push_str("    gl_Layer = bf_targetEye;\n");
+    }
+    out.push_str("    EmitVertex();\n}\n");
+    out
 }
 
 fn corner_vertex(
@@ -142,11 +168,6 @@ fn corner_vertex(
     for (used, name, builtin) in [
         (vertex.vertex_id, "bf_vertexID", "gl_VertexID"),
         (vertex.instance_id, "bf_instanceID", "gl_InstanceID"),
-        (
-            shared.options.multiview,
-            "bf_geometryEye",
-            "int(gl_ViewID_OVR)",
-        ),
     ] {
         if used {
             signals.push((name.into(), builtin.into(), Type::new(Scalar::Int, 1)));
@@ -210,12 +231,15 @@ pub(super) fn stages(
         InputPrimitive::Point => ("points", 1),
         _ => return Err(Error::Unsupported("geometry input primitive".into())),
     };
-    let multiview = shared.options.multiview;
-    // OVR multiview already runs the pipeline for each view. Keep the source
-    // invocation count and SV_GSInstanceID independent of the view index.
-    let invocations = geometry.invocations;
+    // Quest can execute a multiview GS for only the first eye. Run two
+    // invocations per authored instance and route each to its own layer.
+    let layered = shared.options.multiview;
+    let invocations = geometry.invocations * if layered { 2 } else { 1 };
     gs.push_str("\n#ifdef GEOMETRY\n");
     shared.header(gs, writer.module);
+    if layered {
+        gs.push_str("// BundleFairy: layered stereo geometry\n");
+    }
     if upstream.is_vertex() && writer.module.blocks.is_empty() && !upstream.module.blocks.is_empty()
     {
         gs.push_str(INSTANCING_SIZE);
@@ -234,7 +258,7 @@ pub(super) fn stages(
     if upstream.is_vertex() {
         corner_vertex(vs, gs, upstream, writer, shared, count);
     } else {
-        tessellation::domain_inputs(gs, upstream.module, multiview);
+        tessellation::domain_inputs(gs, upstream.module);
         writer.declarations(gs, shared, None);
         if writer.converts {
             gs.push_str(TO_DIRECT3D);
@@ -249,30 +273,13 @@ pub(super) fn stages(
         line(gs, format_args!("{} bf_output{i};", type_name(v.ty)));
     }
     shared.eye(gs, "out");
-    gs.push_str("void bf_emit()\n{\n");
-    for (i, v) in outputs.iter().enumerate() {
-        line(gs, format_args!("    {} = bf_output{i};", passed(v)));
+    if !layered {
+        gs.push_str("void bf_emit()");
+        gs.push_str(&emit(writer.module, shared.passes_eye, false));
     }
-    if shared.passes_eye {
-        gs.push_str("    bf_Eye = bf_targetEye;\n");
-    }
-    if writer.module.is_direct3d_position {
-        gs.push_str("    gl_Position = vec4(bf_position.x, -bf_position.y, bf_position.w - 2.0 * bf_position.z, bf_position.w);\n");
-    } else {
-        gs.push_str("    gl_Position = bf_position;\n");
-    }
-    // A mono target has no layer selector. OVR multiview supplies its own.
-    // Adreno can reject the entire mono program even for a constant layer 0.
-    gs.push_str("    EmitVertex();\n}\n");
     gs.push_str("void main()\n{\n");
     writer.locals(gs);
-    // Read gl_ViewID_OVR in the vertex stage where it is available. All
-    // corners of this primitive share the same view, including point input.
-    let eye = match (multiview, upstream.is_vertex()) {
-        (false, _) => "0",
-        (true, true) => "bf_geometryEye[0]",
-        (true, false) => "bf_domainEye[0]",
-    };
+    let eye = if layered { "gl_InvocationID & 1" } else { "0" };
     line(gs, format_args!("    bf_targetEye = {eye};"));
     if upstream.is_vertex() {
         for corner in 0..count {
@@ -382,6 +389,50 @@ mod tests {
         (vertex, geometry, fragment)
     }
 
+    fn assert_layered(source: &str) {
+        let (vs, downstream) = source.split_once("#ifdef FRAGMENT").unwrap();
+        assert!(vs.contains("#version 310 es\n#extension GL_OVR_multiview2 : require\n"));
+        assert!(vs.contains("layout(num_views = 2) in;"));
+        assert!(!downstream.contains("GL_OVR_multiview"));
+        assert!(!downstream.contains("num_views"));
+        assert!(!source.contains("gl_ViewID_OVR"));
+        let (before, gs) = source.split_once("#ifdef GEOMETRY").unwrap();
+        assert!(!before.contains("gl_Layer"));
+        assert!(gs.contains("// BundleFairy: layered stereo geometry"));
+        assert!(gs.contains("bf_targetEye = gl_InvocationID & 1;"));
+        assert!(gs.contains("int bf_s1 = (gl_InvocationID >> 1);"));
+        assert!(!gs.contains("bf_emit"));
+        let (_, main) = gs.split_once("void main()").unwrap();
+        assert_eq!(
+            main.matches("gl_Layer = bf_targetEye;\n    EmitVertex();")
+                .count(),
+            3
+        );
+        assert_eq!(gs.matches("EmitVertex();").count(), 3);
+        assert_eq!(main.matches("bf_position.w - 2.0").count(), 3);
+        assert_eq!(main.matches(" = bf_output0;").count(), 3);
+    }
+
+    #[test]
+    fn ordinary_vertex_fragment_programs_keep_ovr_multiview() {
+        let (vertex, _, fragment) = stages();
+        let source = write(
+            &vertex,
+            &fragment,
+            Options {
+                es31: true,
+                multiview: true,
+            },
+        )
+        .unwrap()
+        .source;
+        assert!(source.contains("#extension GL_OVR_multiview2 : require"));
+        assert!(source.contains("layout(num_views = 2) in;"));
+        assert!(source.contains("bf_Eye = int(gl_ViewID_OVR);"));
+        assert!(!source.contains("layered stereo geometry"));
+        assert!(!source.contains("gl_Layer"));
+    }
+
     #[test]
     fn geometry_preserves_ids_raw_positions_and_emit_boundaries() {
         let (vertex, geometry, fragment) = stages();
@@ -399,33 +450,26 @@ mod tests {
         assert_eq!(linked.textures.len(), 1);
         let source = linked.source;
         assert_eq!(source.matches("#version 310 es").count(), 3);
-        assert!(source.contains("layout(num_views = 2) in;"));
+        assert_layered(&source);
         assert!(source.contains("bf_vertexID = gl_VertexID;"));
         assert!(source.contains("bf_instanceID = gl_InstanceID;"));
         let (before_gs, gs) = source.split_once("#ifdef GEOMETRY").unwrap();
-        assert!(before_gs.contains("layout(location = 3) flat out highp int bf_geometryEye;"));
-        assert!(before_gs.contains("bf_geometryEye = int(gl_ViewID_OVR);"));
-        assert!(gs.contains("layout(location = 3) flat in highp int bf_geometryEye[];"));
+        assert!(!source.contains("bf_geometryEye"));
+        assert!(before_gs.contains("flat in highp int bf_Eye;"));
         assert_eq!(gs.matches("sampler2D _Surface;").count(), 1);
         assert_eq!(gs.matches("vec4 _Tint;").count(), 1);
-        assert!(gs.contains("layout(triangles, invocations = 2) in;"));
-        assert!(gs.contains("int bf_s1 = gl_InvocationID;"));
+        assert!(gs.contains("layout(triangles, invocations = 4) in;"));
         assert!(gs.contains("gl_PrimitiveIDIn"));
-        assert!(gs.contains("bf_targetEye = bf_geometryEye[0];"));
-        assert!(gs.contains("bf_Eye = bf_targetEye;"));
+        assert!(gs.contains("int bf_s2 = bf_targetEye;"));
+        assert_eq!(gs.matches("bf_Eye = bf_targetEye;").count(), 3);
         assert!(gs.contains("bf_cornerPosition[bf_corner] = bf_input0[bf_corner];"));
         assert!(gs.contains("bf_output0 = bf_cornerOut0[bf_s1];"));
-        assert_eq!(gs.matches("bf_position.w - 2.0").count(), 1);
-        assert!(!gs.contains("gl_Layer"));
-        assert!(gs.contains("    EmitVertex();"));
-        assert_eq!(gs.matches("bf_emit();").count(), 3);
         assert_eq!(gs.matches("EndPrimitive();").count(), 1);
         assert!(gs.contains("bf_vertex(2);"));
-        assert!(!gs.contains("gl_ViewID_OVR"));
     }
 
     #[test]
-    fn multiview_point_geometry_selects_one_eye_without_a_fragment_eye_input() {
+    fn layered_point_geometry_selects_both_layers_without_a_fragment_eye_input() {
         let (mut vertex, mut geometry, mut fragment) = stages();
         vertex.body = vec![
             assign(Place::Position, Place::Input(0)),
@@ -442,12 +486,18 @@ mod tests {
         let source = write_geometry(&vertex, &geometry, &fragment, options)
             .unwrap()
             .source;
-        assert!(source.contains("layout(points, invocations = 1) in;"));
-        assert!(source.contains("layout(location = 1) flat out highp int bf_geometryEye;"));
-        assert!(source.contains("layout(location = 1) flat in highp int bf_geometryEye[];"));
-        assert!(source.contains("bf_targetEye = bf_geometryEye[0];"));
+        assert_layered(&source);
+        assert!(source.contains("layout(points, invocations = 2) in;"));
         assert!(!source.contains("bf_Eye"));
-        assert!(!source.contains("gl_Layer"));
+        geometry.invocations = 16;
+        let limit = write_geometry(&vertex, &geometry, &fragment, options).unwrap();
+        assert!(
+            limit
+                .source
+                .contains("layout(points, invocations = 32) in;")
+        );
+        geometry.invocations = 17;
+        assert!(write_geometry(&vertex, &geometry, &fragment, options).is_err());
     }
 
     #[test]
@@ -466,8 +516,15 @@ mod tests {
                 .contains("layout(points, invocations = 1) in;")
         );
         assert!(result.source.contains("bf_targetEye = 0;"));
+        assert!(result.source.contains("int bf_s1 = gl_InvocationID;"));
+        assert!(!result.source.contains("layered stereo geometry"));
+        assert_eq!(result.source.matches("void bf_emit()").count(), 1);
+        assert_eq!(result.source.matches("EmitVertex();").count(), 1);
+        assert_eq!(result.source.matches("bf_emit();").count(), 3);
         assert!(!result.source.contains("bf_geometryEye"));
         assert!(!result.source.contains("gl_ViewID_OVR"));
+        assert!(!result.source.contains("GL_OVR_multiview"));
+        assert!(!result.source.contains("num_views"));
         assert!(!result.source.contains("gl_Layer"));
         assert!(!result.source.contains("bf_vertex(1);"));
         geometry.invocations = 17;
@@ -490,14 +547,14 @@ mod tests {
             domain.outputs.push(field);
         }
         let mut source = String::new();
-        tessellation::domain_inputs(&mut source, &domain, false);
+        tessellation::domain_inputs(&mut source, &domain);
         assert!(source.contains("layout(location = 0) in highp vec4 bf_domain0[];"));
         assert!(source.contains("layout(location = 1) flat in highp uint bf_domain1[];"));
         assert!(source.contains("layout(location = 2) flat in highp int bf_domain2[];"));
     }
 
     #[test]
-    fn tessellation_forwards_the_view_through_the_patch_to_geometry() {
+    fn tessellation_shares_view_independent_patches_between_geometry_layers() {
         use crate::ir::Tessellation;
         use crate::sm5::{TessOutput, TessPartitioning};
         let (mut vertex, mut geometry, fragment) = stages();
@@ -566,13 +623,12 @@ mod tests {
         assert!(source.contains("bf_domain0 = bf_patch0[2];"));
         assert!(source.contains("bf_output0 = bf_domain0[bf_s1];"));
         assert!(source.contains("bf_position = gl_in[0].gl_Position;"));
-        assert!(source.contains("bf_controlEye = int(gl_ViewID_OVR);"));
-        assert!(source.contains("bf_patchEye[gl_InvocationID] = bf_controlEye[gl_InvocationID];"));
-        assert!(source.contains("bf_domainEye = bf_patchEye[0];"));
-        assert!(source.contains("layout(location = 1) flat in highp int bf_domainEye[];"));
-        assert!(source.contains("bf_targetEye = bf_domainEye[0];"));
-        assert!(source.contains("layout(triangles, invocations = 2) in;"));
-        assert!(!source.contains("gl_Layer"));
+        assert_layered(&source);
+        assert!(!source.contains("bf_controlEye"));
+        assert!(!source.contains("bf_patchEye"));
+        assert!(!source.contains("bf_domainEye"));
+        assert!(source.contains("bf_Eye = bf_targetEye;"));
+        assert!(source.contains("layout(triangles, invocations = 4) in;"));
         let mono = write_tessellated_geometry(
             &vertex,
             &patch,
@@ -585,12 +641,25 @@ mod tests {
         )
         .unwrap();
         assert!(!mono.source.contains("gl_ViewID_OVR"));
+        assert!(!mono.source.contains("GL_OVR_multiview"));
+        assert!(!mono.source.contains("num_views"));
         assert!(!mono.source.contains("bf_controlEye"));
         assert!(!mono.source.contains("bf_patchEye"));
         assert!(!mono.source.contains("bf_domainEye"));
         assert!(mono.source.contains("bf_targetEye = 0;"));
+        assert!(
+            mono.source
+                .contains("layout(triangles, invocations = 2) in;")
+        );
+        assert!(mono.source.contains("int bf_s1 = gl_InvocationID;"));
+        assert!(!mono.source.contains("layered stereo geometry"));
         assert!(!mono.source.contains("gl_Layer"));
-        assert_eq!(source.matches("bf_position.w - 2.0").count(), 1);
+        let (dependent, _, _) = stages();
+        assert!(
+            write_tessellated_geometry(&dependent, &patch, &geometry, &fragment, options).is_err()
+        );
+        assert_eq!(mono.source.matches("bf_position.w - 2.0").count(), 1);
+        assert_eq!(mono.source.matches("bf_emit();").count(), 3);
         assert!(!source.contains("bf_vertex("));
         geometry.input = InputPrimitive::Line;
         assert!(
@@ -619,7 +688,7 @@ mod tests {
         assert!(
             result
                 .source
-                .contains("layout(points, invocations = 2) in;")
+                .contains("layout(points, invocations = 4) in;")
         );
         assert!(result.source.contains("unity_StereoWorldSpaceCameraPos[0]"));
         for eye in [
