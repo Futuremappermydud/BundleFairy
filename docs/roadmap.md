@@ -17,7 +17,11 @@ Each milestone ends with something people can use. Sabers come first.
       check Unity 2021+ output against a real Quest build, and read such shaders from Quest.
       See [corpus findings](corpus.md).
 - [ ] **4. BeatMods.** Generated translations stored, refreshed and toggleable.
-- [ ] **5. URP.** Needs reference bundles first.
+- [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity 6000.4.7f1
+      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` and
+      `quest-urp-multiview` convert all 68 corpus sabers and the demo bundles, and all converted
+      bundles load in Unity 6000.4.7f1 with 0 errors. Left: check against a real Beat Saber URP
+      build and on a headset.
 - [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles.
 
 **Test harness, alongside 1 to 3.** Start with a small Unity scene that renders a

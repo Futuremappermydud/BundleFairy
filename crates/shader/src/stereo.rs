@@ -27,6 +27,8 @@ pub const GLOBALS_ROWS: u32 = 68;
 const SCALE_OFFSET_ROW: u32 = 66;
 const IDENTITY_SCALE_OFFSET: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 
+/// Maximum number of temporary registers allowed in SM4/SM5 bytecode.
+const MAX_TEMPS: u32 = 4096;
 /// Set in `SFI0` by shaders that choose a slice outside a geometry shader.
 const ARRAY_INDEX_FROM_ANY_STAGE: u64 = 0x2000;
 /// Carries the eye between tessellation stages.
@@ -148,23 +150,65 @@ pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
     }
     pass.signatures(&mut signatures)?;
 
-    let selects_slice = pass.selects_slice();
+    let features = if pass.selects_slice() {
+        FeatureEdit::SetArrayIndex
+    } else {
+        FeatureEdit::Keep
+    };
+    Ok(StereoOutput {
+        container: rebuild_container(&chunks, &program, &signatures, features)?,
+        added_globals: pass.added_globals,
+    })
+}
+
+pub(crate) enum FeatureEdit {
+    /// Set `ARRAY_INDEX_FROM_ANY_STAGE`, creating `SFI0` if absent.
+    SetArrayIndex,
+    /// Clear `ARRAY_INDEX_FROM_ANY_STAGE`, dropping `SFI0` if it becomes empty.
+    ClearArrayIndex,
+    /// Leave `SFI0` unchanged.
+    Keep,
+}
+
+pub(crate) fn rebuild_container(
+    chunks: &[Chunk],
+    program: &Program,
+    signatures: &Signatures,
+    features: FeatureEdit,
+) -> Result<Vec<u8>> {
     let mut rebuilt = Vec::new();
     let mut has_features = false;
-    for chunk in &chunks {
+    for chunk in chunks {
         let data = if matches!(&chunk.tag, b"SHDR" | b"SHEX") {
             program.encode()?
         } else if let Some((_, _, signature)) = signatures.iter().find(|item| item.0 == chunk.tag) {
             signature.encode()?
-        } else if &chunk.tag == b"SFI0" && selects_slice {
+        } else if &chunk.tag == b"SFI0" && !matches!(features, FeatureEdit::Keep) {
             has_features = true;
             let flags = chunk
                 .data
                 .first_chunk()
                 .ok_or_else(|| Error::Malformed("short shader feature flags".into()))?;
-            (u64::from_le_bytes(*flags) | ARRAY_INDEX_FROM_ANY_STAGE)
-                .to_le_bytes()
-                .to_vec()
+            let flags = match features {
+                FeatureEdit::SetArrayIndex => {
+                    u64::from_le_bytes(*flags) | ARRAY_INDEX_FROM_ANY_STAGE
+                }
+                FeatureEdit::ClearArrayIndex => {
+                    u64::from_le_bytes(*flags) & !ARRAY_INDEX_FROM_ANY_STAGE
+                }
+                FeatureEdit::Keep => u64::from_le_bytes(*flags),
+            };
+            if matches!(features, FeatureEdit::ClearArrayIndex)
+                && flags == 0
+                && chunk.data.len() == 8
+            {
+                continue;
+            }
+            let mut bytes = chunk.data.to_vec();
+            if let Some(head) = bytes.first_chunk_mut() {
+                *head = flags.to_le_bytes();
+            }
+            bytes
         } else if matches!(&chunk.tag, b"RDEF" | b"STAT" | b"SDBG") {
             // Optional, and no longer true of this program.
             continue;
@@ -173,21 +217,18 @@ pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
         };
         rebuilt.push((chunk.tag, data));
     }
-    if selects_slice && !has_features {
+    if matches!(features, FeatureEdit::SetArrayIndex) && !has_features {
         rebuilt.push((*b"SFI0", ARRAY_INDEX_FROM_ANY_STAGE.to_le_bytes().to_vec()));
     }
     let rebuilt: Vec<Chunk> = rebuilt
         .iter()
         .map(|(tag, data)| Chunk { tag: *tag, data })
         .collect();
-    Ok(StereoOutput {
-        container: dxbc::build(&rebuilt)?,
-        added_globals: pass.added_globals,
-    })
+    dxbc::build(&rebuilt)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignatureDirection {
+pub(crate) enum SignatureDirection {
     Input,
     Output,
 }
@@ -204,7 +245,7 @@ impl SignatureDirection {
     }
 }
 
-type Signatures = Vec<([u8; 4], SignatureDirection, Signature)>;
+pub(crate) type Signatures = Vec<([u8; 4], SignatureDirection, Signature)>;
 
 struct Pass<'a> {
     input: &'a StereoInput,
@@ -378,7 +419,10 @@ impl Pass<'_> {
                 _ => None,
             })
             .unwrap_or(0);
-        let coordinates = temp + 1;
+        let coordinates = temp
+            .checked_add(1)
+            .filter(|count| *count <= MAX_TEMPS)
+            .ok_or_else(|| unsupported("no free temporary register for stereo"))?;
         let mut needs = Needs::default();
         let mut code = Vec::new();
         for mut instruction in body.drain(..) {
@@ -399,12 +443,12 @@ impl Pass<'_> {
             return Ok(needs.changed);
         }
         self.reads_eye |= needs.eye;
-        self.prologue(body, temp, &needs);
+        self.prologue(body, temp, &needs)?;
         Ok(true)
     }
 
     /// Declares what the body needs and computes it before the first operation.
-    fn prologue(&self, body: &mut Vec<Instruction>, temp: u32, needs: &Needs) {
+    fn prologue(&self, body: &mut Vec<Instruction>, temp: u32, needs: &Needs) -> Result<()> {
         let eye = self.input.eye_register;
         let mut declarations = Vec::new();
         let source = match (self.stage, self.vertex_input) {
@@ -488,7 +532,11 @@ impl Pass<'_> {
         }
 
         // One more temporary if texture coordinates are rebuilt.
-        let count = temp + 1 + u32::from(needs.eye_float);
+        let count = temp
+            .checked_add(1)
+            .and_then(|count| count.checked_add(u32::from(needs.eye_float)))
+            .filter(|count| *count <= MAX_TEMPS)
+            .ok_or_else(|| unsupported("no free temporary register for stereo"))?;
         let mut has_temps = false;
         for item in body.iter_mut() {
             if let Instruction::Declaration(Declaration::Temps(temps)) = item {
@@ -521,6 +569,7 @@ impl Pass<'_> {
             at..at,
             declarations.into_iter().map(Instruction::Declaration),
         );
+        Ok(())
     }
 
     /// Replaces reads of anything that depends on the eye or the instance.
@@ -1267,6 +1316,187 @@ mod tests {
                 "ret",
             ],
         );
+    }
+
+    #[test]
+    fn rejects_temp_count_overflow_and_over_limit() {
+        let input = StereoInput {
+            eye_register: 1,
+            ..Default::default()
+        };
+        for temps in [u32::MAX, MAX_TEMPS] {
+            let vertex = container(
+                Stage::Vertex,
+                vec![
+                    Instruction::Declaration(Declaration::Temps(temps)),
+                    operation(
+                        Opcode::Mov,
+                        vec![
+                            output(0),
+                            swizzle(RegisterFile::Input, vec![Index::Immediate(0)]),
+                        ],
+                    ),
+                ],
+            );
+            assert!(matches!(
+                instance(&vertex, &input),
+                Err(Error::Unsupported(_) | Error::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn synthesizes_instance_id_for_unshifted_spi_reads() {
+        let vertex = container(
+            Stage::Vertex,
+            vec![
+                Instruction::Declaration(Declaration::Input {
+                    interpolation: None,
+                    register: write(RegisterFile::Input, 1, Component::X),
+                    system: Some(SystemValue {
+                        system: System::Generated,
+                        name: SystemName::InstanceId,
+                    }),
+                }),
+                Instruction::Declaration(Declaration::Output {
+                    register: write(RegisterFile::Output, 1, Component::X),
+                    system: Some(SystemValue {
+                        system: System::Interpreted,
+                        name: SystemName::RenderTargetArrayIndex,
+                    }),
+                }),
+                Instruction::Declaration(Declaration::Temps(1)),
+                operation(
+                    Opcode::Iadd,
+                    vec![
+                        write(RegisterFile::Temp, 0, Component::X),
+                        read(RegisterFile::Input, 1, Component::X),
+                        scalar(3),
+                    ],
+                ),
+                operation(
+                    Opcode::And,
+                    vec![
+                        write(RegisterFile::Output, 1, Component::X),
+                        read(RegisterFile::Input, 1, Component::X),
+                        scalar(1),
+                    ],
+                ),
+                operation(
+                    Opcode::Mov,
+                    vec![output(0), read(RegisterFile::Temp, 0, Component::X)],
+                ),
+            ],
+        );
+        let chunks = dxbc::chunks(&vertex).unwrap();
+        let mut isgn = Signature::decode(
+            *b"ISGN",
+            chunks.iter().find(|c| c.tag == *b"ISGN").unwrap().data,
+        )
+        .unwrap();
+        isgn.elements.push(element(
+            "SV_InstanceID",
+            SignatureSemantic::InstanceId,
+            1,
+            0b0001,
+        ));
+        let mut osgn = Signature::decode(
+            *b"OSGN",
+            chunks.iter().find(|c| c.tag == *b"OSGN").unwrap().data,
+        )
+        .unwrap();
+        osgn.elements.push(element(
+            "SV_RenderTargetArrayIndex",
+            SignatureSemantic::RenderTargetArrayIndex,
+            1,
+            0b1110,
+        ));
+        let isgn = isgn.encode().unwrap();
+        let osgn = osgn.encode().unwrap();
+        let shdr = chunks.iter().find(|c| c.tag == *b"SHDR").unwrap().data;
+        let vertex = dxbc::build(&[
+            Chunk {
+                tag: *b"ISGN",
+                data: &isgn,
+            },
+            Chunk {
+                tag: *b"OSGN",
+                data: &osgn,
+            },
+            Chunk {
+                tag: *b"SHDR",
+                data: shdr,
+            },
+        ])
+        .unwrap();
+
+        let sp = single_pass(&vertex, &SinglePassInput::default()).unwrap();
+        assert_eq!(sp.added_eye, Some(0));
+        let assembly = text(&sp.container);
+        assert!(assembly.contains("dcl_temps 2"), "{assembly}");
+        assert!(assembly.contains("ishl r1.x, v1.x, l(1)"), "{assembly}");
+        assert!(assembly.contains("or r1.x, r1.x, cb0[0].x"), "{assembly}");
+        assert!(assembly.contains("iadd r0.x, r1.x, l(3)"), "{assembly}");
+        assert!(assembly.contains("instance_id"), "{assembly}");
+        assert!(!assembly.contains("rendertarget_array_index"), "{assembly}");
+
+        // Over-limit temps with unshifted instance ID must fail cleanly.
+        let full = container(
+            Stage::Vertex,
+            vec![
+                Instruction::Declaration(Declaration::Input {
+                    interpolation: None,
+                    register: write(RegisterFile::Input, 1, Component::X),
+                    system: Some(SystemValue {
+                        system: System::Generated,
+                        name: SystemName::InstanceId,
+                    }),
+                }),
+                Instruction::Declaration(Declaration::Temps(MAX_TEMPS)),
+                operation(
+                    Opcode::Iadd,
+                    vec![
+                        write(RegisterFile::Temp, 0, Component::X),
+                        read(RegisterFile::Input, 1, Component::X),
+                        scalar(3),
+                    ],
+                ),
+            ],
+        );
+        let chunks = dxbc::chunks(&full).unwrap();
+        let mut isgn = Signature::decode(
+            *b"ISGN",
+            chunks.iter().find(|c| c.tag == *b"ISGN").unwrap().data,
+        )
+        .unwrap();
+        isgn.elements.push(element(
+            "SV_InstanceID",
+            SignatureSemantic::InstanceId,
+            1,
+            0b0001,
+        ));
+        let isgn = isgn.encode().unwrap();
+        let osgn = chunks.iter().find(|c| c.tag == *b"OSGN").unwrap().data;
+        let shdr = chunks.iter().find(|c| c.tag == *b"SHDR").unwrap().data;
+        let full = dxbc::build(&[
+            Chunk {
+                tag: *b"ISGN",
+                data: &isgn,
+            },
+            Chunk {
+                tag: *b"OSGN",
+                data: osgn,
+            },
+            Chunk {
+                tag: *b"SHDR",
+                data: shdr,
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            single_pass(&full, &SinglePassInput::default()),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]

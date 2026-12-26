@@ -1,12 +1,14 @@
 //! Turns a Quest bundle into a Windows one, for assets that have no other.
 
-use bundle_fairy_core::{Error, Limits, Platform, Report, Result, StereoMode};
+use bundle_fairy_core::{Error, Limits, Pipeline, Platform, Report, Result, StereoMode};
 use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
 
 use crate::{
     convert::IS_SERIALIZED,
     d3d11,
     data::{self, Resources},
+    shader_object::D3D11,
+    urp,
 };
 
 /// Unity's number for 64-bit Windows, which every PC bundle in the corpus has.
@@ -18,6 +20,7 @@ pub fn convert_bundle(
     input: &[u8],
     name: Option<&str>,
     stereo: StereoMode,
+    pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
@@ -33,6 +36,9 @@ pub fn convert_bundle(
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
         d3d11::convert_shaders(&mut file, stereo, limits, &mut report.entries)?;
+        if pipeline == Pipeline::Universal {
+            urp::convert_shaders(&mut file, D3D11, limits, &mut report.entries)?;
+        }
         data::convert(
             &mut file,
             &bundle,
@@ -50,12 +56,12 @@ pub fn convert_bundle(
         bundle.replace(&path, bytes)?;
     }
     let output = bundle.write(Compression::Lz4)?;
-    check(&output, limits)?;
+    check(&output, pipeline, limits)?;
     Ok(output)
 }
 
 /// Reads a finished bundle back.
-fn check(output: &[u8], limits: &Limits) -> Result<()> {
+fn check(output: &[u8], pipeline: Pipeline, limits: &Limits) -> Result<()> {
     let bundle = Bundle::parse(output, limits)?;
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
@@ -66,6 +72,9 @@ fn check(output: &[u8], limits: &Limits) -> Result<()> {
             return Err(Error::Malformed("converted bundle did not verify".into()));
         }
         d3d11::check_shaders(&file, limits)?;
+        if pipeline == Pipeline::Universal {
+            urp::check_shaders(&file, D3D11, limits)?;
+        }
         data::check(&file, &bundle, Platform::Windows, limits)?;
     }
     Ok(())

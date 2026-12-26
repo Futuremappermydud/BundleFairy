@@ -237,7 +237,9 @@ pub fn lower_tessellation(
     let mut written = vec![0u8; controls.len()];
     for statement in &mut module.body {
         if let Statement::Assign {
-            place, components, ..
+            place,
+            components,
+            value,
         } = statement
             && let Place::Output(index) = *place
         {
@@ -251,6 +253,10 @@ pub fn lower_tessellation(
                 .get(index)
                 .ok_or_else(|| unsupported("control-point output"))?
                 .ty;
+            if ty.scalar == Scalar::Uint {
+                let original = std::mem::replace(value, Expr::int(0));
+                *value = original.bits(Scalar::Int);
+            }
             *place = Place::Temp {
                 register: writable(index)?,
                 int: ty.scalar != Scalar::Float,
@@ -294,7 +300,12 @@ pub fn lower_tessellation(
             register: writable(index)?,
             int: ty.scalar != Scalar::Float,
         };
-        let mut slot = slot(&element, place, ty.scalar)?;
+        let storage_scalar = if ty.scalar == Scalar::Float {
+            Scalar::Float
+        } else {
+            Scalar::Int
+        };
+        let mut slot = slot(&element, place, storage_scalar)?;
         slot.ty.width = 4;
         lower.inputs.push(slot);
     }

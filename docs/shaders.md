@@ -298,6 +298,30 @@ In the Quest original, rounding can make some pixels of the right eye use the le
 These are `Unsupported`: shaders from Unity 2021 or later, because no Quest reference shows
 what theirs hold, and stages other than vertex and pixel.
 
+### BiRP to URP
+
+`crates/engine/src/urp.rs` rewrites Built-in Render Pipeline shaders for URP (`pc-urp-spi`
+and `quest-urp-multiview`), running *after* stereo/multiview conversion so `GrabPass` screen
+textures are already promoted to texture arrays before the `GrabPass` is removed. Its rules
+come from paired BiRP/URP demo bundles built in `harness/urp` (Unity 6000.4.7f1, URP 17.4.0)
+for both D3D11 and GLES3:
+
+- Adds `RenderPipeline = UniversalPipeline` to every SubShader and kept Pass.
+- Maps `FORWARDBASE` / `ALWAYS` / untagged forward passes to `UniversalForward` (and a second
+  forward pass in the same SubShader to `SRPDefaultUnlit`), keeps `ShadowCaster`, and drops
+  BiRP-only passes (`FORWARDADD`, `DEFERRED`, `META`, `PREPASSBASE`, `PREPASSFINAL`, `VERTEX*`).
+- Compacts Unity 2021+ player blobs when passes are dropped so no orphaned `Parameters`
+  entries remain.
+- Drops `GrabPass` (`m_Type == 2`) and renames the grabbed texture (default `_GrabTexture` or
+  custom name such as `_SceneColor` / `_Refraction`) and its `_TexelSize`/`_ST` uniforms to
+  `_CameraOpaqueTexture`, noting in the report that `_CameraOpaqueTexture` captures opaques only.
+- Renames `_WorldSpaceLightPos0` → `_MainLightPosition`, `_LightColor0` → `_MainLightColor`,
+  and the `UnityLighting` cbuffer → `UnityUrpLighting` (so Unity populates `_MainLightPosition`
+  from URP's global shader property), updating both metadata and GLES3 GLSL identifiers.
+
+These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
+than two forward passes in one SubShader, and unknown `LightMode` tags.
+
 ## Order of preference
 
 1. **Reuse** a program in the asset that already suits the target.

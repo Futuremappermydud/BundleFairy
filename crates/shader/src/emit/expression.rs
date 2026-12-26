@@ -7,14 +7,14 @@ use crate::{
     },
     sm5::{
         Component, Components, Control, Dimension, Index, InfoReturn, Instruction, Opcode as O,
-        Operand, Operation, RegisterFile as R, ResourceShape, ReturnType, Stage,
+        Operand, OperandKind, Operation, RegisterFile as R, ResourceShape, ReturnType, Stage,
     },
 };
 
 use super::{
     Code, Stereo,
     bindings::{CAMERA_POSITION, SCALE_OFFSET, dimension, stereo_row},
-    float, imm, imm4, indexed, literal, lookup, mask, null, reg,
+    float, fold_operand_modifiers, imm, imm4, indexed, literal, lookup, mask, null, reg,
     scan::address,
     swizzle, temp_dest, temp_src, unsupported,
 };
@@ -39,7 +39,10 @@ impl Code<'_> {
                 }
                 return swizzle(self.eval(inner)?, lanes);
             }
-            E::Bits(inner) if inner.width() == expr.width() => return self.eval(inner),
+            E::Bits(inner) if inner.width() == expr.width() => {
+                let operand = self.eval(inner)?;
+                return self.materialize(operand, expr.ty.width);
+            }
             E::Convert(inner) if inner.ty == expr.ty => return self.eval(inner),
             E::Unary(Unary::Negate, inner) if expr.ty.scalar == S::Float => {
                 let mut source = self.eval(inner)?;
@@ -567,6 +570,20 @@ impl Code<'_> {
         })
     }
 
+    fn materialize(&mut self, mut operand: Operand, width: u8) -> Result<Operand> {
+        if !operand.negate && !operand.absolute {
+            return Ok(operand);
+        }
+        if matches!(operand.kind, OperandKind::Register { .. }) {
+            let temp = self.temporary()?;
+            self.op(O::Mov, [temp_dest(temp, mask(width)), operand]);
+            Ok(temp_src(temp, width))
+        } else {
+            fold_operand_modifiers(&mut operand);
+            Ok(operand)
+        }
+    }
+
     fn resource(&self, index: usize) -> Result<(Operand, TextureShape)> {
         let binding = self
             .bindings
@@ -607,6 +624,7 @@ impl Code<'_> {
             ));
         }
         let mut coord = self.eval(&sample.coordinates)?;
+        coord = self.materialize(coord, expected)?;
         let mut scale = None;
         if screen {
             let layer = swizzle(coord.clone(), &[2])?;
@@ -622,7 +640,8 @@ impl Code<'_> {
             let xy_zw = self.globals(row, Components::Swizzle(Component::ALL))?;
             scale = Some(xy_zw.clone());
             if let SampleMode::Fetch(level) = &sample.mode {
-                let level = self.eval(level)?;
+                let level_operand = self.eval(level)?;
+                let level = self.materialize(level_operand, level.ty.width)?;
                 let dims = self.temporary()?;
                 self.resinfo(
                     temp_dest(dims, mask(2)),
@@ -692,11 +711,13 @@ impl Code<'_> {
             }
             SampleMode::Implicit => O::Sample,
             SampleMode::Bias(bias) if !vs => {
-                more.push(self.eval(bias)?);
+                let operand = self.eval(bias)?;
+                more.push(self.materialize(operand, bias.ty.width)?);
                 O::SampleB
             }
             SampleMode::Level(level) => {
-                more.push(self.eval(level)?);
+                let operand = self.eval(level)?;
+                more.push(self.materialize(operand, level.ty.width)?);
                 O::SampleL
             }
             SampleMode::Gradient(x, y) => {
@@ -715,16 +736,18 @@ impl Code<'_> {
                         self.op(O::Mul, [temp_dest(temp, mask(width)), value, scale.clone()]);
                         value = temp_src(temp, width);
                     }
-                    more.push(value);
+                    more.push(self.materialize(value, width)?);
                 }
                 O::SampleD
             }
             SampleMode::Compare(value) if !vs => {
-                more.push(self.eval(value)?);
+                let operand = self.eval(value)?;
+                more.push(self.materialize(operand, value.ty.width)?);
                 O::SampleC
             }
             SampleMode::Compare(value) | SampleMode::CompareLevelZero(value) => {
-                more.push(self.eval(value)?);
+                let operand = self.eval(value)?;
+                more.push(self.materialize(operand, value.ty.width)?);
                 O::SampleCLz
             }
             _ => return Err(unsupported("texture bias outside the pixel stage")),

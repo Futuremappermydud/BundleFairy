@@ -304,14 +304,19 @@ impl Names {
             .ok_or_else(|| Error::Malformed(format!("no shader name {index}")))
     }
 
-    pub fn index(&mut self, name: &str) -> i32 {
+    pub fn index(&mut self, name: &str) -> Result<i32> {
         if let Some((_, index)) = self.entries.iter().find(|(known, _)| known == name) {
-            return *index;
+            return Ok(*index);
         }
         let highest = self.entries.iter().map(|(_, index)| *index).max();
-        let index = highest.map_or(0, |index| index.saturating_add(1));
+        let index = match highest {
+            Some(index) => index
+                .checked_add(1)
+                .ok_or_else(|| Error::Unsupported("too many shader names".into()))?,
+            None => 0,
+        };
         self.entries.push((name.to_owned(), index));
-        index
+        Ok(index)
     }
 
     /// Gives `new` the number that `old` had.
@@ -631,12 +636,16 @@ mod tests {
         let mut names = Names::new(&value).unwrap();
         assert_eq!(names.rename(SINGLE_PASS, INSTANCED).unwrap(), 2);
         assert!(names.rename("A", INSTANCED).is_err());
-        assert_eq!(names.index("A"), 4);
-        assert_eq!(names.index("UnityStereoGlobals"), 5);
+        assert_eq!(names.index("A").unwrap(), 4);
+        assert_eq!(names.index("UnityStereoGlobals").unwrap(), 5);
         names.write(&mut value).unwrap();
         assert_eq!(
             value,
             pass(&[("A", 4), (INSTANCED, 2), ("UnityStereoGlobals", 5)])
         );
+
+        let mut full = Names::new(&pass(&[("Max", i32::MAX)])).unwrap();
+        assert_eq!(full.index("Max").unwrap(), i32::MAX);
+        assert!(matches!(full.index("Overflow"), Err(Error::Unsupported(_))));
     }
 }

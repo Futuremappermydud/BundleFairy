@@ -955,7 +955,7 @@ fn parameter_record(item: &ShaderParameter, names: &mut Names) -> Result<Value> 
         ("m_Dim", item.columns)
     };
     Ok(fields(vec![
-        ("m_NameIndex", Value::I32(names.index(&item.name))),
+        ("m_NameIndex", Value::I32(names.index(&item.name)?)),
         ("m_Index", Value::I32(item.offset)),
         ("m_ArraySize", Value::I32(item.array_size)),
         ("m_Type", small(item.component)?),
@@ -992,10 +992,10 @@ pub fn record(
         for index in original.field(field)?.as_array().unwrap_or_default() {
             let name = index.as_i64().and_then(|index| old_names.get(&index));
             let name = name.ok_or_else(|| Error::Malformed("unknown shader keyword".into()))?;
-            indices.push(names.index(name));
+            indices.push(names.index(name)?);
         }
         if multiview && is_global {
-            indices.push(names.index(MULTIVIEW));
+            indices.push(names.index(MULTIVIEW)?);
         }
         let indices = indices.into_iter().map(|index| {
             let index = u16::try_from(index);
@@ -1013,7 +1013,7 @@ pub fn record(
 
     let (mut textures, mut structured, mut bindings) = (Vec::new(), Vec::new(), Vec::new());
     for binding in &program.bindings {
-        let name = ("m_NameIndex", Value::I32(names.index(&binding.name)));
+        let name = ("m_NameIndex", Value::I32(names.index(&binding.name)?));
         let index = ("m_Index", Value::I32(binding.register));
         match binding.kind {
             ShaderBindingKind::Texture {
@@ -1041,7 +1041,7 @@ pub fn record(
         let mut structs = Vec::new();
         for item in &buffer.structs {
             structs.push(fields(vec![
-                ("m_NameIndex", Value::I32(names.index(&item.name))),
+                ("m_NameIndex", Value::I32(names.index(&item.name)?)),
                 ("m_Index", Value::I32(item.offset)),
                 ("m_ArraySize", Value::I32(item.array_size)),
                 ("m_StructSize", Value::I32(item.size)),
@@ -1056,7 +1056,7 @@ pub fn record(
             ]));
         }
         buffers.push(fields(vec![
-            ("m_NameIndex", Value::I32(names.index(&buffer.name))),
+            ("m_NameIndex", Value::I32(names.index(&buffer.name)?)),
             (
                 "m_MatrixParams",
                 parameter_records(&buffer.parameters, true, names)?,

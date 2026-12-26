@@ -230,6 +230,28 @@ fn locals_lanes_and_clip_space_uses() {
 }
 
 #[test]
+fn clip_space_flow_preserves_then_only_definitions() {
+    let vertex = r#"
+        in vec4 in_POSITION0;
+        uniform int cond;
+        out vec2 vs_TEXCOORD0;
+        void main() {
+            vec4 clip = in_POSITION0;
+            gl_Position = clip;
+            vec4 p;
+            float other = 0.;
+            if (cond != 0) {
+                p = clip;
+            } else {
+                other = 1.;
+            }
+            vs_TEXCOORD0 = vec2(p.y, other);
+        }
+    "#;
+    assert!(parse_pair(vertex, fragment()).vertex.uses_clip_space);
+}
+
+#[test]
 fn texture_modes_math_and_matrix_products() {
     let vertex = r#"
         in vec4 in_POSITION0;

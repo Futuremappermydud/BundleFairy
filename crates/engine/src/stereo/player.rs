@@ -126,6 +126,22 @@ pub(super) fn convert_shader(
                     single_pass::convert_program_to_sp(edited, &grabbed)?.0
                 };
                 let parameters = blob.programs.parameters(parameter_index)?;
+                let mut missing_shared = Vec::new();
+                for binding in &before.bindings {
+                    let updated = edited
+                        .bindings
+                        .iter()
+                        .find(|item| same_binding_slot(item, binding));
+                    if updated != Some(binding)
+                        && !parameters.bindings.iter().any(|item| item == binding)
+                    {
+                        missing_shared.push(binding.clone());
+                    }
+                }
+                if !missing_shared.is_empty() {
+                    demote_shared_bindings(pass, stage, &mut blob, &missing_shared)?;
+                }
+                let parameters = blob.programs.parameters(parameter_index)?;
                 let delta = patch_parameters(parameters, &before, &edited)?;
                 let original = blob.programs.program(blob_index(&record)?)?;
                 let mut program = original.clone();
@@ -220,6 +236,66 @@ fn store_entry(blob: &mut PlayerBlob, entry: ShaderEntry) -> Result<u32> {
     Ok(index)
 }
 
+fn same_binding_slot(a: &ShaderBinding, b: &ShaderBinding) -> bool {
+    a.name == b.name && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+}
+
+/// Moves shared bindings from `m_CommonParameters` into every existing variant's
+/// parameter delta for `stage` so a new stereo variant can change them per-variant.
+fn demote_shared_bindings(
+    pass: &mut Value,
+    stage: &str,
+    blob: &mut PlayerBlob,
+    bindings: &[ShaderBinding],
+) -> Result<()> {
+    let names = Names::new(pass)?;
+    let mut param_indices = BTreeSet::new();
+    for variant in stage_variants(pass, stage)? {
+        if let Some(index) = variant.parameter_index {
+            param_indices.insert(index);
+        }
+    }
+    let common = pass.field_mut(stage)?.field_mut("m_CommonParameters")?;
+    for binding in bindings {
+        let field = match binding.kind {
+            ShaderBindingKind::Texture { .. } => "m_TextureParams",
+            ShaderBindingKind::ConstantBuffer(_) => "m_ConstantBufferBindings",
+            ShaderBindingKind::Other { .. } => "m_BufferParams",
+        };
+        let list = array_mut(common.field_mut(field)?)?;
+        let mut removed = false;
+        list.retain(|raw| {
+            let matches = raw
+                .get("m_NameIndex")
+                .and_then(Value::as_i64)
+                .and_then(|idx| i32::try_from(idx).ok())
+                .and_then(|idx| names.name(idx).ok())
+                == Some(binding.name.as_str())
+                && raw.get("m_Index").and_then(Value::as_i64) == Some(i64::from(binding.register));
+            if matches && !removed {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !removed {
+            return Err(Error::Unsupported(format!(
+                "stereo changes shared binding {}",
+                binding.name
+            )));
+        }
+        for &index in &param_indices {
+            if let Some(ShaderEntry::Parameters(params)) = blob.programs.programs.get_mut(index)
+                && !params.bindings.iter().any(|item| item == binding)
+            {
+                params.bindings.push(binding.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keep the stage's common metadata and apply variant-specific changes in its delta.
 fn patch_parameters(
     delta: &ShaderParameters,
@@ -228,7 +304,10 @@ fn patch_parameters(
 ) -> Result<ShaderParameters> {
     let mut delta = delta.clone();
     for binding in &before.bindings {
-        let updated = after.bindings.iter().find(|item| item.name == binding.name);
+        let updated = after
+            .bindings
+            .iter()
+            .find(|item| same_binding_slot(item, binding));
         if updated == Some(binding) {
             continue;
         }
@@ -250,7 +329,11 @@ fn patch_parameters(
         }
     }
     for binding in &after.bindings {
-        if !before.bindings.iter().any(|item| item.name == binding.name) {
+        if !before
+            .bindings
+            .iter()
+            .any(|item| same_binding_slot(item, binding))
+        {
             delta.bindings.push(binding.clone());
         }
     }

@@ -110,11 +110,12 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
         input.flat |= input.ty.scalar != Scalar::Float;
     }
 
+    let linked_widths: Vec<u8> = inputs.iter().map(|(_, input)| input.ty.width).collect();
     let mut textures: Vec<Texture> = Vec::new();
     let mut blocks: Vec<Option<Block>> = Vec::new();
     let mut buffers: Vec<(u32, String)> = Vec::new();
-    let mut vertex_writer = Writer::new(vertex, options);
-    let mut fragment_writer = Writer::new(fragment, options);
+    let mut vertex_writer = Writer::new(vertex, options, &[]);
+    let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
     vertex_writer.body();
     fragment_writer.body();
     if vertex_writer.stereo || fragment_writer.stereo {
@@ -270,6 +271,7 @@ fn line(out: &mut String, text: std::fmt::Arguments) {
 struct Writer<'a> {
     module: &'a Module,
     options: Options,
+    linked_widths: &'a [u8],
     body: String,
     temps: BTreeSet<(u32, bool)>,
     /// Reads `UnityStereoGlobals`.
@@ -280,10 +282,11 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(module: &'a Module, options: Options) -> Self {
+    fn new(module: &'a Module, options: Options, linked_widths: &'a [u8]) -> Self {
         Self {
             module,
             options,
+            linked_widths,
             body: String::new(),
             temps: BTreeSet::new(),
             stereo: false,
@@ -628,7 +631,25 @@ impl<'a> Writer<'a> {
             Place::Immediates(row) => format!("bf_icb[{}]", self.expr(row)),
             Place::Input(index) => match self.module.inputs.get(*index) {
                 Some(input) if self.is_vertex() => attribute(input),
-                Some(input) => passed(input),
+                Some(input) => {
+                    let mut name = passed(input);
+                    let linked = self
+                        .linked_widths
+                        .get(*index)
+                        .copied()
+                        .unwrap_or(input.ty.width);
+                    if linked > input.ty.width
+                        && let Some(suffix) = match input.ty.width {
+                            1 => Some(".x"),
+                            2 => Some(".xy"),
+                            3 => Some(".xyz"),
+                            _ => None,
+                        }
+                    {
+                        name.push_str(suffix);
+                    }
+                    name
+                }
                 None => String::new(),
             },
             Place::Output(index) => match self.module.outputs.get(*index) {

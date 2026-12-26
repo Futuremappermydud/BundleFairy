@@ -244,7 +244,7 @@ impl Output<'_> {
             *pass.field_mut(stage)?.field_mut("m_SubPrograms")? = Value::Array(records);
         }
         if old_names.values().any(|name| name == MULTIVIEW) {
-            names.index(MULTIVIEW);
+            names.index(MULTIVIEW)?;
             names.rename(MULTIVIEW, self.keyword)?;
         }
         names.write(pass)

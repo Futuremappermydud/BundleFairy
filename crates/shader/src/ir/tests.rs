@@ -513,3 +513,264 @@ fn never_panics_on_damaged_input() {
         let _ = lowered(&good[..index]);
     }
 }
+
+#[test]
+fn loop_back_edges_hit_limit() {
+    // 2500 temps * 4 components = 10,000 live keys; 2,001 continuec back-edges
+    // exceed MAX_COPIED (20,000,000) once go_round charges self.copied.
+    let temps = 2500u32;
+    let continues = 2001usize;
+    let mut instructions = Vec::with_capacity(temps as usize + continues + 3);
+    for register in 0..temps {
+        instructions.push(operation(
+            Opcode::Mov,
+            vec![
+                to(RegisterFile::Temp, register),
+                Operand {
+                    kind: OperandKind::Immediate(1.0f32.to_bits()),
+                    components: Components::Scalar,
+                    negate: false,
+                    absolute: false,
+                    precision: MinPrecision::Default,
+                },
+            ],
+        ));
+    }
+    instructions.push(operation(Opcode::Loop, vec![]));
+    for _ in 0..continues {
+        instructions.push(operation(
+            Opcode::Continuec,
+            vec![one(RegisterFile::Temp, &[0], Component::X)],
+        ));
+    }
+    instructions.push(operation(Opcode::Endloop, vec![]));
+    instructions.push(operation(Opcode::Ret, vec![]));
+    let program = Program {
+        stage: Stage::Pixel,
+        major: 5,
+        minor: 0,
+        instructions,
+    };
+    let result = flow::analyze(
+        &program,
+        flow::Outside {
+            clip_axis: &|_, _| None,
+            position: None,
+        },
+    );
+    assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
+}
+
+#[test]
+fn fragment_varying_narrower_than_vertex_swizzles() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let mut frag = fragment();
+    frag.inputs[0].ty = Type::new(Scalar::Float, 2);
+    frag.textures.push(Texture {
+        name: "_MainTex".into(),
+        shape: TextureShape::D2,
+        shadow: false,
+    });
+    let sample = Sample {
+        texture: 0,
+        coordinates: Expr::read(Place::Input(0), Type::new(Scalar::Float, 2)),
+        mode: SampleMode::Implicit,
+        offset: None,
+    };
+    frag.body = vec![assign(Expr::new(
+        Scalar::Float,
+        4,
+        ExprKind::Sample(Box::new(sample)),
+    ))];
+    let glsl = source(&vertex, &frag);
+    assert!(glsl.contains("in highp vec4 vs_TEXCOORD0;"), "{glsl}");
+    assert!(
+        glsl.contains("texture(_MainTex, vs_TEXCOORD0.xy)"),
+        "{glsl}"
+    );
+}
+
+#[test]
+fn tessellation_uint_output_converts_bits_for_temp_storage() {
+    use RegisterFile::{Input, InputControlPoint, InputDomainPoint, Output, Temp};
+    let typed_signature = |items: &[(&str, SignatureSemantic, ComponentType)]| -> Vec<u8> {
+        let elements = items
+            .iter()
+            .zip(0..)
+            .map(|((name, system, component), register)| SignatureElement {
+                name: (*name).into(),
+                index: 0,
+                system: *system,
+                component: *component,
+                register: Some(register),
+                mask: ComponentMask::ALL,
+                usage: ComponentMask::ALL,
+                stream: 0,
+                precision: MinPrecision::Default,
+            });
+        Signature {
+            layout: SignatureLayout::Basic,
+            elements: elements.collect(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let shader = |stage, inputs, outputs, instructions| {
+        let program = Program {
+            stage,
+            major: 5,
+            minor: 0,
+            instructions,
+        }
+        .encode()
+        .unwrap();
+        dxbc::build(&[
+            Chunk {
+                tag: *b"ISGN",
+                data: &typed_signature(inputs),
+            },
+            Chunk {
+                tag: *b"OSGN",
+                data: &typed_signature(outputs),
+            },
+            Chunk {
+                tag: *b"SHEX",
+                data: &program,
+            },
+        ])
+        .unwrap()
+    };
+    let control = &[("TEXCOORD", SignatureSemantic::None, ComponentType::Uint)];
+    let vertex_bytes = shader(
+        Stage::Vertex,
+        &[("POSITION", SignatureSemantic::None, ComponentType::Float)],
+        control,
+        vec![
+            operation(Opcode::Ftou, vec![to(Output, 0), all(Input, &[0])]),
+            operation(Opcode::Ret, vec![]),
+        ],
+    );
+    let hull_bytes = shader(
+        Stage::Hull,
+        &[],
+        &[],
+        vec![
+            Instruction::Declaration(Declaration::InputControlPoints(3)),
+            Instruction::Declaration(Declaration::OutputControlPoints(3)),
+            Instruction::Declaration(Declaration::TessDomain(TessDomain::Tri)),
+            Instruction::Declaration(Declaration::TessOutput(TessOutput::TriangleCw)),
+        ],
+    );
+    let domain_bytes = shader(
+        Stage::Domain,
+        control,
+        &[
+            (
+                "SV_POSITION",
+                SignatureSemantic::Position,
+                ComponentType::Float,
+            ),
+            ("TEXCOORD", SignatureSemantic::None, ComponentType::Uint),
+        ],
+        vec![
+            Instruction::Declaration(Declaration::InputControlPoints(3)),
+            Instruction::Declaration(Declaration::TessDomain(TessDomain::Tri)),
+            operation(
+                Opcode::Mul,
+                vec![
+                    to(Temp, 0),
+                    all(InputControlPoint, &[0, 0]),
+                    one(InputDomainPoint, &[], Component::X),
+                ],
+            ),
+            operation(
+                Opcode::Mad,
+                vec![
+                    to(Temp, 0),
+                    all(InputControlPoint, &[1, 0]),
+                    one(InputDomainPoint, &[], Component::Y),
+                    all(Temp, &[0]),
+                ],
+            ),
+            operation(
+                Opcode::Mad,
+                vec![
+                    to(Temp, 0),
+                    all(InputControlPoint, &[2, 0]),
+                    one(InputDomainPoint, &[], Component::Z),
+                    all(Temp, &[0]),
+                ],
+            ),
+            operation(Opcode::Utof, vec![to(Output, 0), all(Temp, &[0])]),
+            operation(Opcode::Mov, vec![to(Output, 1), all(Temp, &[0])]),
+            operation(Opcode::Ret, vec![]),
+        ],
+    );
+    let vertex = lower_tessellation(
+        &StageInput {
+            container: &vertex_bytes,
+            ..StageInput::default()
+        },
+        &StageInput {
+            container: &hull_bytes,
+            ..StageInput::default()
+        },
+        &StageInput {
+            container: &domain_bytes,
+            ..StageInput::default()
+        },
+    )
+    .unwrap();
+    let mut frag = fragment();
+    frag.inputs[0].ty = Type::new(Scalar::Uint, 4);
+    frag.inputs[0].flat = true;
+    frag.body = vec![assign(
+        Expr::read(Place::Input(0), Type::new(Scalar::Uint, 4)).convert(Scalar::Float),
+    )];
+    let glsl = source(&vertex, &frag);
+    assert!(glsl.contains("ivec4 bf_i0;"), "{glsl}");
+    assert!(
+        glsl.contains("bf_i0 = ivec4(uvec4(in_POSITION0));"),
+        "{glsl}"
+    );
+    assert!(glsl.contains("vs_TEXCOORD0 = uvec4("), "{glsl}");
+    assert!(
+        !glsl.contains("bf_i0 = uvec4("),
+        "must not assign uvec4 directly to ivec4: {glsl}"
+    );
+}
+
+#[test]
+fn multiview_texture_size_on_promoted_screen_texture_swizzles_xy() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let mut frag = fragment();
+    frag.textures.push(Texture {
+        name: "_CameraDepthTexture".into(),
+        shape: TextureShape::D2,
+        shadow: false,
+    });
+    let size = Expr::new(
+        Scalar::Int,
+        2,
+        ExprKind::TextureSize {
+            texture: 0,
+            level: Box::new(Expr::int(0)),
+        },
+    );
+    frag.body = vec![Statement::Assign {
+        place: Place::Output(0),
+        components: vec![0, 1],
+        value: size.convert(Scalar::Float),
+    }];
+    let changed = multiview(&mut frag, &NAMES, |name| name == "_CameraDepthTexture").unwrap();
+    assert!(changed);
+    let glsl = source(&vertex, &frag);
+    assert!(
+        glsl.contains("sampler2DArray _CameraDepthTexture"),
+        "{glsl}"
+    );
+    assert!(
+        glsl.contains("textureSize(_CameraDepthTexture, 0).xy"),
+        "{glsl}"
+    );
+}

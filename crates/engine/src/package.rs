@@ -3,7 +3,9 @@
 
 use std::io::{Cursor, Write};
 
-use bundle_fairy_core::{Error, Fidelity, Limits, Report, ReportEntry, Result, StereoMode};
+use bundle_fairy_core::{
+    Error, Fidelity, Limits, Pipeline, Report, ReportEntry, Result, StereoMode,
+};
 use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile, Value};
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -48,7 +50,12 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
 }
 
 /// Maps a saber to a whacker with bundles for both platforms.
-pub fn from_saber(input: &[u8], limits: &Limits, report: &mut Report) -> Result<Vec<u8>> {
+pub fn from_saber(
+    input: &[u8],
+    pipeline: Pipeline,
+    limits: &Limits,
+    report: &mut Report,
+) -> Result<Vec<u8>> {
     let mut bundle = Bundle::parse(input, limits)?;
     let mut mapped = None;
     for entry in &bundle.files {
@@ -93,7 +100,7 @@ pub fn from_saber(input: &[u8], limits: &Limits, report: &mut Report) -> Result<
         mapped.ok_or_else(|| Error::Unsupported("no saber in the bundle".into()))?;
     bundle.replace(&path, bytes)?;
     let pc = bundle.write(Compression::Lz4)?;
-    let android = android::convert_bundle(&pc, Some(&android_name), limits, report)?;
+    let android = android::convert_bundle(&pc, Some(&android_name), pipeline, limits, report)?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
@@ -115,6 +122,7 @@ pub fn from_saber(input: &[u8], limits: &Limits, report: &mut Report) -> Result<
 pub fn add_android(
     input: &[u8],
     pc_path: &str,
+    pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
@@ -124,7 +132,7 @@ pub fn add_android(
         ["_pc", "_android"],
         "androidFileName",
         limits,
-        |pc, name| android::convert_bundle(pc, Some(name), limits, report),
+        |pc, name| android::convert_bundle(pc, Some(name), pipeline, limits, report),
     )
 }
 
@@ -133,6 +141,7 @@ pub fn add_windows(
     input: &[u8],
     quest_path: &str,
     stereo: StereoMode,
+    pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
@@ -143,7 +152,7 @@ pub fn add_windows(
         suffixes,
         "pcFileName",
         limits,
-        |quest, name| windows::convert_bundle(quest, Some(name), stereo, limits, report),
+        |quest, name| windows::convert_bundle(quest, Some(name), stereo, pipeline, limits, report),
     )
 }
 

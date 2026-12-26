@@ -108,6 +108,12 @@ pub fn multiview(
                 sample.coordinates = Expr::vector(vec![position, slice]);
                 changed = true;
             }
+            ExprKind::TextureSize { texture, .. } if screens.get(*texture) == Some(&true) => {
+                let mut size = std::mem::replace(expr, Expr::int(0));
+                size.ty = Type::new(Scalar::Int, 3);
+                *expr = size.swizzle(&[0, 1]);
+                changed = true;
+            }
             _ => {}
         });
     }

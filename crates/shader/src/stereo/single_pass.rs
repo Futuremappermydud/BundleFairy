@@ -133,12 +133,20 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
     };
     let mut used_instance = false;
     let mut temps = 0;
-    let mut added_temps = false;
+    let mut next_temp = 0;
+    let mut coord_temp = None;
+    let mut inst_temp = None;
     let mut code = Vec::new();
     let mut instructions = program.instructions.drain(..).peekable();
     while let Some(mut instruction) = instructions.next() {
         match &mut instruction {
-            Instruction::Declaration(Declaration::Temps(count)) => temps = *count,
+            Instruction::Declaration(Declaration::Temps(count)) => {
+                if coord_temp.is_some() || inst_temp.is_some() {
+                    return Err(Error::Malformed("dcl_temps after shader operations".into()));
+                }
+                temps = *count;
+                next_temp = *count;
+            }
             Instruction::Declaration(Declaration::Input { register, .. })
                 if remove_lane(input_eye, register, input_file)? =>
             {
@@ -185,12 +193,22 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                     }
                     return Err(unsupported("combined output write of the stereo eye"));
                 }
+                let mut alloc = || -> Result<u32> {
+                    let reg = next_temp;
+                    next_temp = next_temp
+                        .checked_add(1)
+                        .filter(|count| *count <= MAX_TEMPS)
+                        .ok_or_else(|| {
+                            unsupported("no free temporary register for single-pass stereo")
+                        })?;
+                    Ok(reg)
+                };
                 if let Some(lane) = instance
                     && rewrite.shifted_eye(operation, lane, instructions.peek())?
                 {
                     instructions.next();
                 } else {
-                    used_instance |= rewrite.operation(operation)?;
+                    used_instance |= rewrite.operation(operation, &mut inst_temp, &mut alloc)?;
                 }
                 if operation
                     .operands
@@ -200,12 +218,19 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                     if matches!(program.stage, Stage::Hull) {
                         return Err(unsupported("screen texture in a hull shader"));
                     }
+                    let temp = match coord_temp {
+                        Some(temp) => temp,
+                        None => {
+                            let temp = alloc()?;
+                            coord_temp = Some(temp);
+                            temp
+                        }
+                    };
                     code.extend(
                         rewrite
-                            .pack_coordinates(operation, temps)?
+                            .pack_coordinates(operation, temp)?
                             .map(Instruction::Operation),
                     );
-                    added_temps = true;
                 }
             }
             _ => {}
@@ -228,6 +253,26 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                 });
             }
         }
+    }
+    if let (Some(temp), Some(lane)) = (inst_temp, instance) {
+        let eye = eye_index(rewrite.eye_slot()?, Components::Select(Component::X));
+        let dst_write = write(RegisterFile::Temp, temp, Component::X);
+        let dst_read = read(RegisterFile::Temp, temp, Component::X);
+        let src = read(RegisterFile::Input, lane.0, lane.1);
+        let start = code
+            .iter()
+            .position(|item| matches!(item, Instruction::Operation(_)))
+            .unwrap_or(code.len());
+        code.splice(
+            start..start,
+            [
+                Instruction::Operation(Operation::new(
+                    Opcode::Ishl,
+                    vec![dst_write.clone(), src, scalar(1)],
+                )),
+                Instruction::Operation(Operation::new(Opcode::Or, vec![dst_write, dst_read, eye])),
+            ],
+        );
     }
 
     let added_globals = rewrite.globals.filter(|_| input.globals.is_none());
@@ -278,58 +323,28 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
         *rows = (*rows).max(GLOBALS_ROWS);
         *dynamic = true;
     }
-    if added_temps {
-        let count = temps
-            .checked_add(1)
-            .filter(|count| *count <= 4096)
-            .ok_or_else(|| unsupported("no temporary for packed screen coordinates"))?;
+    if next_temp > temps {
         if let Some(old) = code.iter_mut().find_map(|item| match item {
             Instruction::Declaration(Declaration::Temps(old)) => Some(old),
             _ => None,
         }) {
-            *old = count;
+            *old = next_temp;
         } else {
             let at = code
                 .iter()
                 .position(|item| matches!(item, Instruction::Operation(_)))
                 .unwrap_or(code.len());
-            code.insert(at, Instruction::Declaration(Declaration::Temps(count)));
+            code.insert(at, Instruction::Declaration(Declaration::Temps(next_temp)));
         }
     }
     program.instructions = code;
-    let mut rebuilt = Vec::new();
-    for chunk in &chunks {
-        let data = if matches!(&chunk.tag, b"SHDR" | b"SHEX") {
-            program.encode()?
-        } else if let Some((_, _, signature)) = signatures.iter().find(|item| item.0 == chunk.tag) {
-            signature.encode()?
-        } else if &chunk.tag == b"SFI0" && !keep_feature {
-            let flags = chunk
-                .data
-                .first_chunk()
-                .ok_or_else(|| Error::Malformed("short shader feature flags".into()))?;
-            let flags = u64::from_le_bytes(*flags) & !ARRAY_INDEX_FROM_ANY_STAGE;
-            if flags == 0 && chunk.data.len() == 8 {
-                continue;
-            }
-            let mut bytes = chunk.data.to_vec();
-            if let Some(head) = bytes.first_chunk_mut() {
-                *head = flags.to_le_bytes();
-            }
-            bytes
-        } else if matches!(&chunk.tag, b"RDEF" | b"STAT" | b"SDBG") {
-            continue;
-        } else {
-            chunk.data.to_vec()
-        };
-        rebuilt.push((chunk.tag, data));
-    }
-    let rebuilt: Vec<_> = rebuilt
-        .iter()
-        .map(|(tag, data)| Chunk { tag: *tag, data })
-        .collect();
+    let features = if keep_feature {
+        FeatureEdit::Keep
+    } else {
+        FeatureEdit::ClearArrayIndex
+    };
     Ok(SinglePassOutput {
-        container: dxbc::build(&rebuilt)?,
+        container: rebuild_container(&chunks, &program, &signatures, features)?,
         added_eye: rewrite.eye,
         added_globals,
     })
@@ -412,8 +427,14 @@ impl Rewrite {
         Ok(true)
     }
 
-    fn operation(&mut self, operation: &mut Operation) -> Result<bool> {
+    fn operation(
+        &mut self,
+        operation: &mut Operation,
+        inst_temp: &mut Option<u32>,
+        alloc: &mut impl FnMut() -> Result<u32>,
+    ) -> Result<bool> {
         let mut used_instance = false;
+        let mut matched_fast = false;
         if let Some(lane) = self.instance {
             let opcode = operation.opcode;
             match operation.operands.as_mut_slice() {
@@ -429,6 +450,7 @@ impl Rewrite {
                     }
                     operation.opcode = Opcode::Mov;
                     operation.operands.pop();
+                    matched_fast = true;
                 }
                 [dest, width, offset, source, base]
                     if opcode == Opcode::Bfi
@@ -450,6 +472,7 @@ impl Rewrite {
                         operation.opcode = Opcode::Ishl;
                         operation.operands = vec![dest, eye, scalar(shift)];
                     }
+                    matched_fast = true;
                 }
                 [dest, source]
                     if opcode == Opcode::Mov
@@ -459,17 +482,30 @@ impl Rewrite {
                             .is_some_and(|out| out.overlaps(dest, RegisterFile::Output)) =>
                 {
                     used_instance = true;
-                }
-                operands
-                    if operands
-                        .iter()
-                        .any(|operand| reads_lane(operand, lane, RegisterFile::Input)) =>
-                {
-                    return Err(unsupported(format!(
-                        "{opcode} of the instance ID without separating the eye"
-                    )));
+                    matched_fast = true;
                 }
                 _ => {}
+            }
+            if !matched_fast {
+                let dests = operation.opcode.destinations();
+                for (index, operand) in operation.operands.iter_mut().enumerate() {
+                    let is_dest = index < dests;
+                    if is_dest {
+                        if let OperandKind::Register { indices, .. } = &mut operand.kind {
+                            for idx in indices {
+                                if let Index::Relative { base, .. } = idx {
+                                    used_instance |=
+                                        replace_instance_operand(base, lane, inst_temp, alloc)?;
+                                }
+                            }
+                        }
+                        if lane.overlaps(operand, RegisterFile::Input) {
+                            return Err(unsupported("write to the instance ID input"));
+                        }
+                    } else {
+                        used_instance |= replace_instance_operand(operand, lane, inst_temp, alloc)?;
+                    }
+                }
             }
         }
         for operand in &mut operation.operands {
@@ -602,8 +638,42 @@ fn screen_resource(input: &SinglePassInput, operand: &Operand) -> bool {
     matches!(operand.register(), Some((RegisterFile::Resource, Some(slot))) if input.screen_textures.contains(&slot))
 }
 
-fn reads_lane(operand: &Operand, lane: Lane, file: RegisterFile) -> bool {
-    lane.overlaps(operand, file)
-        || matches!(&operand.kind, OperandKind::Register { indices, .. }
-            if indices.iter().any(|index| matches!(index, Index::Relative { base, .. } if reads_lane(base, lane, file))))
+fn replace_instance_operand(
+    operand: &mut Operand,
+    lane: Lane,
+    temp: &mut Option<u32>,
+    alloc: &mut impl FnMut() -> Result<u32>,
+) -> Result<bool> {
+    let mut replaced = false;
+    if let OperandKind::Register { indices, .. } = &mut operand.kind {
+        for index in indices {
+            if let Index::Relative { base, .. } = index {
+                replaced |= replace_instance_operand(base, lane, temp, alloc)?;
+            }
+        }
+    }
+    if !lane.overlaps(operand, RegisterFile::Input) {
+        return Ok(replaced);
+    }
+    let components = match operand.components {
+        Components::Select(component) if component == lane.1 => Components::Select(Component::X),
+        Components::Swizzle(components) if components == [lane.1; 4] => {
+            Components::Swizzle([Component::X; 4])
+        }
+        _ => return Err(unsupported("mixed operand with the instance ID")),
+    };
+    let reg = match *temp {
+        Some(reg) => reg,
+        None => {
+            let reg = alloc()?;
+            *temp = Some(reg);
+            reg
+        }
+    };
+    operand.kind = OperandKind::Register {
+        file: RegisterFile::Temp,
+        indices: vec![Index::Immediate(reg)],
+    };
+    operand.components = components;
+    Ok(true)
 }

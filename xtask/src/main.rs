@@ -7,6 +7,7 @@ mod render;
 mod rewrite;
 mod serialized;
 mod unity;
+mod urp;
 
 use std::{
     env, fs,
@@ -68,6 +69,12 @@ fn main() -> Result<()> {
             quest::print_summary();
             result
         }
+        ["corpus", "urp"] => {
+            urp::prepare()?;
+            let result = for_each_asset(|asset| urp::check_asset(asset.id, &verified(asset)?));
+            urp::print_summary();
+            result
+        }
         ["dxbc", dir] => dxbc::check(Path::new(dir)),
         ["glsl"] => glsl::check(),
         ["render"] => render::run(false),
@@ -80,6 +87,8 @@ fn main() -> Result<()> {
         ["render", "packed"] => render::run(true),
         ["render", "single-pass"] => render::run_single_pass(),
         ["unity", rest @ ..] => unity::run(rest),
+        ["urp", "inspect"] => urp::inspect_demo(),
+        ["urp", "survey"] => urp::survey_corpus(),
         _ => bail!(
             "usage: cargo xtask <corpus fetch | corpus check | corpus rewrite | corpus convert | corpus quest | corpus pc | ffi | dxbc DIR | glsl | render [packed | pc [unity | only NAME] | quest | emit | glsl | single-pass] | unity>"
         ),

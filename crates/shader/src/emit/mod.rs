@@ -137,7 +137,8 @@ impl<'a> Code<'a> {
             needs.eye = true;
         }
         let bindings = Bindings::new(module, options, &needs)?;
-        let interface = Interface::new(module, vertex, &needs, options.stereo)?;
+        let sm5 = options.shader_model_5 || !bindings.structured.is_empty();
+        let interface = Interface::new(module, vertex, &needs, options.stereo, sm5)?;
         let mut code = Self {
             module,
             options,
@@ -609,22 +610,26 @@ fn fold_modifiers(instruction: &mut Instruction) {
         return;
     };
     for operand in &mut operation.operands {
-        let bits = match &mut operand.kind {
-            OperandKind::Immediate(value) => std::slice::from_mut(value),
-            OperandKind::Immediate4(values) => values.as_mut_slice(),
-            OperandKind::Register { .. } => continue,
-        };
-        for value in bits {
-            if operand.absolute {
-                *value &= !SIGN;
-            }
-            if operand.negate {
-                *value ^= SIGN;
-            }
-        }
-        operand.absolute = false;
-        operand.negate = false;
+        fold_operand_modifiers(operand);
     }
+}
+
+pub(super) fn fold_operand_modifiers(operand: &mut Operand) {
+    let bits = match &mut operand.kind {
+        OperandKind::Immediate(value) => std::slice::from_mut(value),
+        OperandKind::Immediate4(values) => values.as_mut_slice(),
+        OperandKind::Register { .. } => return,
+    };
+    for value in bits {
+        if operand.absolute {
+            *value &= !SIGN;
+        }
+        if operand.negate {
+            *value ^= SIGN;
+        }
+    }
+    operand.absolute = false;
+    operand.negate = false;
 }
 
 /// The sign bit of a float.

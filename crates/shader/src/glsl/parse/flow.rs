@@ -208,11 +208,15 @@ impl Flow {
 
     fn merge(&mut self, other: Definitions) {
         for (component, old) in other {
-            if let Some(&current) = self.current.get(&component)
-                && old != current
-            {
-                let id = self.node(BTreeSet::from([current, old]), true);
-                self.current.insert(component, id);
+            match self.current.get(&component).copied() {
+                Some(current) if old != current => {
+                    let id = self.node(BTreeSet::from([current, old]), true);
+                    self.current.insert(component, id);
+                }
+                Some(_) => {}
+                None => {
+                    self.current.insert(component, old);
+                }
             }
         }
     }

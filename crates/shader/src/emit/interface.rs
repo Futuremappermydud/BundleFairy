@@ -35,7 +35,14 @@ pub(super) struct Interface {
 }
 
 impl Interface {
-    pub fn new(module: &Module, vertex: &Module, needs: &Needs, stereo: Stereo) -> Result<Self> {
+    pub fn new(
+        module: &Module,
+        vertex: &Module,
+        needs: &Needs,
+        stereo: Stereo,
+        sm5: bool,
+    ) -> Result<Self> {
+        let limit = if sm5 { 32 } else { 16 };
         let vs = module.stage == Stage::Vertex;
         let mut io = Self {
             inputs: signature(),
@@ -49,14 +56,14 @@ impl Interface {
             instance_id: None,
             eye: None,
         };
-        unique(&module.inputs)?;
-        unique(&module.outputs)?;
+        unique(&module.inputs, limit)?;
+        unique(&module.outputs, limit)?;
         let slice = 1 + vertex.outputs.len() as u32;
         if vs {
             for (register, value) in module.inputs.iter().enumerate() {
                 let register = register as u32;
                 io.input_regs.push(register);
-                io.user_input(register, value, false)?;
+                io.user_input(register, value, false, limit)?;
             }
             let mut register = module.inputs.len() as u32;
             if needs.vertex_id {
@@ -66,6 +73,7 @@ impl Interface {
                     Type::new(Scalar::Uint, 1),
                     None,
                     (S::VertexId, SystemName::VertexId, System::Generated),
+                    limit,
                 )?;
                 io.vertex_id = Some(register);
                 register += 1;
@@ -77,6 +85,7 @@ impl Interface {
                     Type::new(Scalar::Uint, 1),
                     None,
                     (S::InstanceId, SystemName::InstanceId, System::Generated),
+                    limit,
                 )?;
                 io.instance_id = Some(register);
             }
@@ -87,10 +96,19 @@ impl Interface {
                 Type::new(Scalar::Float, 4),
                 S::Position,
                 Some(POSITION),
+                limit,
             )?;
             for (index, value) in module.outputs.iter().enumerate() {
                 let register = 1 + index as u32;
-                io.output(register, &value.name, value.index, value.ty, S::None, None)?;
+                io.output(
+                    register,
+                    &value.name,
+                    value.index,
+                    value.ty,
+                    S::None,
+                    None,
+                    limit,
+                )?;
                 io.output_regs.push(register);
             }
             if stereo == Stereo::Instanced {
@@ -101,6 +119,7 @@ impl Interface {
                     Type::new(Scalar::Uint, 1),
                     SLICE.0,
                     Some(SLICE),
+                    limit,
                 )?;
                 io.eye = Some(slice);
             }
@@ -112,6 +131,7 @@ impl Interface {
                     Type::new(Scalar::Float, 4),
                     Some(I::LinearNoPerspective),
                     POSITION,
+                    limit,
                 )?;
                 io.frag_coord = Some(0);
             }
@@ -138,9 +158,9 @@ impl Interface {
                 }
                 let register = 1 + index as u32;
                 io.input_regs.push(register);
-                io.user_input(register, value, true)?;
+                io.user_input(register, value, true, limit)?;
             }
-            let mut next = slice;
+            let next = slice + u32::from(stereo == Stereo::Instanced);
             if stereo == Stereo::Instanced && needs.eye {
                 io.input(
                     slice,
@@ -148,9 +168,9 @@ impl Interface {
                     Type::new(Scalar::Uint, 1),
                     Some(I::Constant),
                     SLICE,
+                    limit,
                 )?;
                 io.eye = Some(slice);
-                next += 1;
             }
             if needs.front_face {
                 io.input(
@@ -159,6 +179,7 @@ impl Interface {
                     Type::new(Scalar::Uint, 1),
                     Some(I::Constant),
                     (S::IsFrontFace, SystemName::IsFrontFace, System::Generated),
+                    limit,
                 )?;
                 io.front_face = Some(next);
             }
@@ -176,6 +197,7 @@ impl Interface {
                     value.ty,
                     S::Target,
                     None,
+                    limit,
                 )?;
                 io.output_regs.push(value.index);
             }
@@ -187,6 +209,7 @@ impl Interface {
                     S::Depth,
                     None,
                     false,
+                    limit,
                 )?);
                 io.declarations.push(Declaration::Output {
                     register: reg(R::OutputDepth, [], Components::Scalar),
@@ -201,7 +224,13 @@ impl Interface {
         Ok(io)
     }
 
-    fn user_input(&mut self, register: u32, value: &Varying, pixel: bool) -> Result<()> {
+    fn user_input(
+        &mut self,
+        register: u32,
+        value: &Varying,
+        pixel: bool,
+        limit: u32,
+    ) -> Result<()> {
         let interpolation = pixel.then(|| {
             if value.flat || value.ty.scalar != Scalar::Float {
                 I::Constant
@@ -218,6 +247,7 @@ impl Interface {
             S::None,
             Some(register),
             true,
+            limit,
         )?);
         self.declarations.push(Declaration::Input {
             interpolation,
@@ -234,10 +264,11 @@ impl Interface {
         ty: Type,
         interpolation: Option<I>,
         system: VaryingSystem,
+        limit: u32,
     ) -> Result<()> {
         self.inputs
             .elements
-            .push(element(name, 0, ty, system.0, Some(register), true)?);
+            .push(element(name, 0, ty, system.0, Some(register), true, limit)?);
         self.declarations.push(Declaration::Input {
             interpolation,
             register: reg(R::Input, [register], Components::Mask(mask(ty.width))),
@@ -246,6 +277,7 @@ impl Interface {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn output(
         &mut self,
         register: u32,
@@ -254,10 +286,17 @@ impl Interface {
         ty: Type,
         semantic: S,
         system: Option<VaryingSystem>,
+        limit: u32,
     ) -> Result<()> {
-        self.outputs
-            .elements
-            .push(element(name, index, ty, semantic, Some(register), false)?);
+        self.outputs.elements.push(element(
+            name,
+            index,
+            ty,
+            semantic,
+            Some(register),
+            false,
+            limit,
+        )?);
         self.declarations.push(Declaration::Output {
             register: reg(R::Output, [register], Components::Mask(mask(ty.width))),
             system: system.map(system_value),
@@ -277,9 +316,9 @@ fn signature() -> Signature {
     }
 }
 
-fn unique(values: &[Varying]) -> Result<()> {
-    if values.len() > 32 {
-        return Err(unsupported("more than 32 signature elements"));
+fn unique(values: &[Varying], limit: u32) -> Result<()> {
+    if values.len() > limit as usize {
+        return Err(unsupported(format!("more than {limit} signature elements")));
     }
     let mut seen = BTreeSet::new();
     for value in values {
@@ -300,10 +339,13 @@ fn element(
     system: S,
     register: Option<u32>,
     input: bool,
+    limit: u32,
 ) -> Result<SignatureElement> {
     width(ty.width)?;
-    if register.is_some_and(|register| register >= 32) {
-        return Err(unsupported("more than 32 signature registers"));
+    if register.is_some_and(|register| register >= limit) {
+        return Err(unsupported(format!(
+            "more than {limit} signature registers"
+        )));
     }
     let mask = mask(ty.width);
     Ok(SignatureElement {

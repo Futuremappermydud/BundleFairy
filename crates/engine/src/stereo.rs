@@ -308,7 +308,7 @@ fn convert_pass(
     let tessellated = has_stage("progDomain")? || has_stage("progHull")?;
 
     let mut names = Names::new(pass)?;
-    let keyword = names.index(INSTANCED);
+    let keyword = names.index(INSTANCED)?;
     let mut done: HashMap<usize, (usize, MetadataEdit)> = HashMap::new();
     for stage in STAGES {
         let Some(stage) = pass.get_mut(stage) else {
@@ -534,7 +534,7 @@ impl MetadataEdit {
         }
         if let Some(removed) = self.removed_buffer {
             let removed = i64::from(removed);
-            let name = i64::from(names.index(EYE_BUFFER));
+            let name = i64::from(names.index(EYE_BUFFER)?);
             array_mut(parsed.field_mut("m_ConstantBuffers")?)?
                 .retain(|buffer| integer(buffer, "m_NameIndex").ok() != Some(name));
             let bindings = array_mut(parsed.field_mut("m_ConstantBufferBindings")?)?;
@@ -581,17 +581,17 @@ impl MetadataEdit {
             } else {
                 ("m_VectorParams", &mut vectors)
             };
-            let mono = i64::from(names.index(mono));
+            let mono = i64::from(names.index(mono)?);
             let mut item = find(buffers, field, mono).ok_or_else(missing)?;
             set_integer(
                 item.field_mut("m_NameIndex")?,
-                names.index(&parameter.name).into(),
+                names.index(&parameter.name)?.into(),
             )?;
             set_integer(item.field_mut("m_Index")?, parameter.offset.into())?;
             set_integer(item.field_mut("m_ArraySize")?, parameter.array_size.into())?;
             list.push(item);
         }
-        let name = i64::from(names.index(GLOBALS));
+        let name = i64::from(names.index(GLOBALS)?);
         let mut buffer = buffers.first().cloned().ok_or_else(missing)?;
         set_integer(buffer.field_mut("m_NameIndex")?, name)?;
         set_integer(

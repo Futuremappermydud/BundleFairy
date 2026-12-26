@@ -11,6 +11,7 @@ mod multiview;
 mod package;
 mod shader_object;
 mod stereo;
+mod urp;
 mod whacker;
 mod windows;
 

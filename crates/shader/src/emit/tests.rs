@@ -740,3 +740,134 @@ fn folds_modifiers_into_immediates() {
     };
     assert_eq!(operation.operands, [super::float(-1.5), super::float(2.0)]);
 }
+
+#[test]
+fn materializes_float_modifiers_before_bitwise_and_sample_ops() {
+    let mut vertex = module(Stage::Vertex);
+    vertex.outputs.push(varying("TEXCOORD", 0, 2));
+    let mut pixel = module(Stage::Pixel);
+    pixel.inputs.push(varying("TEXCOORD", 0, 2));
+    pixel.textures.push(Texture {
+        name: "tex".into(),
+        shape: TextureShape::D2,
+        shadow: false,
+    });
+    let uv = Expr::read(Place::Input(0), Type::new(Scalar::Float, 2));
+    let x = Expr::new(
+        Scalar::Float,
+        1,
+        ExprKind::Swizzle(Box::new(uv.clone()), vec![0]),
+    );
+    pixel.body = vec![
+        Statement::Let(
+            0,
+            Expr::binary(Binary::Add, x.negate().bits(Scalar::Int), Expr::int(1)),
+        ),
+        Statement::Let(
+            1,
+            Expr::new(
+                Scalar::Float,
+                4,
+                ExprKind::Sample(Box::new(Sample {
+                    texture: 0,
+                    coordinates: uv.negate(),
+                    mode: SampleMode::Implicit,
+                    offset: None,
+                })),
+            ),
+        ),
+    ];
+    let emitted = emit(&vertex, &pixel, &Options::default()).unwrap();
+    let ops: Vec<_> = program(&emitted.pixel)
+        .instructions
+        .into_iter()
+        .filter_map(|item| match item {
+            Instruction::Operation(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    let iadd_index = ops.iter().position(|op| op.opcode == Opcode::Iadd).unwrap();
+    let iadd = &ops[iadd_index];
+    assert!(iadd.operands.iter().all(|op| !op.negate && !op.absolute));
+    assert!(ops[..iadd_index].iter().any(|op| {
+        op.opcode == Opcode::Mov && op.operands.iter().any(|operand| operand.negate)
+    }));
+
+    let sample_index = ops
+        .iter()
+        .position(|op| op.opcode == Opcode::Sample)
+        .unwrap();
+    let sample = &ops[sample_index];
+    assert!(sample.operands.iter().all(|op| !op.negate && !op.absolute));
+    assert!(ops[iadd_index + 1..sample_index].iter().any(|op| {
+        op.opcode == Opcode::Mov && op.operands.iter().any(|operand| operand.negate)
+    }));
+}
+
+#[test]
+fn reserves_render_target_array_index_before_front_face() {
+    let mut vertex = module(Stage::Vertex);
+    vertex.outputs.push(varying("TEXCOORD", 0, 2));
+    let mut pixel = module(Stage::Pixel);
+    pixel.inputs.push(varying("TEXCOORD", 0, 2));
+    pixel.body.push(Statement::Let(
+        0,
+        Expr::read(Place::FrontFacing, Type::new(Scalar::Int, 1)),
+    ));
+    let emitted = emit(
+        &vertex,
+        &pixel,
+        &Options {
+            stereo: Stereo::Instanced,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let vs = signature(&emitted.vertex, *b"OSGN");
+    let ps = signature(&emitted.pixel, *b"ISGN");
+    let slice = vs
+        .elements
+        .iter()
+        .find(|item| item.system == SignatureSemantic::RenderTargetArrayIndex)
+        .unwrap()
+        .register
+        .unwrap();
+    let front_face = ps
+        .elements
+        .iter()
+        .find(|item| item.system == SignatureSemantic::IsFrontFace)
+        .unwrap()
+        .register
+        .unwrap();
+    assert_eq!(front_face, slice + 1);
+}
+
+#[test]
+fn enforces_shader_model_signature_register_limits() {
+    let make_vertex = |count: u32| {
+        let mut vertex = module(Stage::Vertex);
+        for index in 0..count {
+            vertex.outputs.push(varying("TEXCOORD", index, 4));
+        }
+        vertex
+    };
+    let pixel = module(Stage::Pixel);
+    let sm4 = Options {
+        shader_model_5: false,
+        ..Options::default()
+    };
+    let sm5 = Options {
+        shader_model_5: true,
+        ..Options::default()
+    };
+    assert!(emit(&make_vertex(15), &pixel, &sm4).is_ok());
+    assert!(matches!(
+        emit(&make_vertex(16), &pixel, &sm4),
+        Err(bundle_fairy_core::Error::Unsupported(_))
+    ));
+    assert!(emit(&make_vertex(31), &pixel, &sm5).is_ok());
+    assert!(matches!(
+        emit(&make_vertex(32), &pixel, &sm5),
+        Err(bundle_fairy_core::Error::Unsupported(_))
+    ));
+}

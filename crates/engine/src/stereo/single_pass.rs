@@ -77,7 +77,7 @@ fn convert_pass(
     let tessellated = !stage_programs(pass, "progDomain")?.is_empty()
         || !stage_programs(pass, "progHull")?.is_empty();
     let mut names = Names::new(pass)?;
-    let keyword = names.index(SINGLE_PASS);
+    let keyword = names.index(SINGLE_PASS)?;
     let mut done = HashMap::new();
     for stage in STAGES {
         let Some(stage) = pass.get_mut(stage) else {
@@ -282,14 +282,14 @@ fn fields(items: Vec<(&str, Value)>) -> Value {
     )
 }
 
-fn vector(parameter: &ShaderParameter, names: &mut Names) -> Value {
-    fields(vec![
-        ("m_NameIndex", Value::I32(names.index(&parameter.name))),
+fn vector(parameter: &ShaderParameter, names: &mut Names) -> Result<Value> {
+    Ok(fields(vec![
+        ("m_NameIndex", Value::I32(names.index(&parameter.name)?)),
         ("m_Index", Value::I32(parameter.offset)),
         ("m_ArraySize", Value::I32(parameter.array_size)),
         ("m_Type", Value::I8(parameter.component as i8)),
         ("m_Dim", Value::I8(parameter.columns as i8)),
-    ])
+    ]))
 }
 
 impl ReverseEdit {
@@ -302,7 +302,7 @@ impl ReverseEdit {
         }
         let buffers = array_mut(parsed.field_mut("m_ConstantBuffers")?)?;
         if self.extended_globals {
-            let globals = names.index(GLOBALS);
+            let globals = names.index(GLOBALS)?;
             let buffer = buffers
                 .iter_mut()
                 .find(|buffer| integer(buffer, "m_NameIndex").ok() == Some(globals.into()))
@@ -311,40 +311,53 @@ impl ReverseEdit {
                 buffer.field_mut("m_Size")?,
                 i64::from(stereo::GLOBALS_ROWS * 16),
             )?;
-            array_mut(buffer.field_mut("m_VectorParams")?)?.push(vector(&scale_parameter(), names));
+            array_mut(buffer.field_mut("m_VectorParams")?)?
+                .push(vector(&scale_parameter(), names)?);
         }
         for (_, buffer) in &self.buffers {
-            let mut layout = vec![
-                ("m_NameIndex", Value::I32(names.index(&buffer.name))),
-                ("m_MatrixParams", Value::Array(Vec::new())),
-                (
-                    "m_VectorParams",
-                    Value::Array(
-                        buffer
-                            .parameters
-                            .iter()
-                            .map(|param| vector(param, names))
-                            .collect(),
-                    ),
-                ),
-            ];
-            if buffers
-                .first()
-                .map_or(self.version >= 201_802_150, |buffer| {
-                    buffer.get("m_StructParams").is_some()
-                })
-            {
-                layout.push(("m_StructParams", Value::Array(Vec::new())));
-            }
-            layout.push(("m_Size", Value::I32(buffer.size)));
-            buffers.push(fields(layout));
+            let name = names.index(&buffer.name)?;
+            let vectors = buffer
+                .parameters
+                .iter()
+                .map(|param| vector(param, names))
+                .collect::<Result<Vec<_>>>()?;
+            let entry = if let Some(mut entry) = buffers.first().cloned() {
+                set_integer(entry.field_mut("m_NameIndex")?, name.into())?;
+                *entry.field_mut("m_MatrixParams")? = Value::Array(Vec::new());
+                *entry.field_mut("m_VectorParams")? = Value::Array(vectors);
+                if let Some(structs) = entry.get_mut("m_StructParams") {
+                    *structs = Value::Array(Vec::new());
+                }
+                set_integer(entry.field_mut("m_Size")?, buffer.size.into())?;
+                entry
+            } else {
+                let mut layout = vec![
+                    ("m_NameIndex", Value::I32(name)),
+                    ("m_MatrixParams", Value::Array(Vec::new())),
+                    ("m_VectorParams", Value::Array(vectors)),
+                ];
+                if self.version >= 201_802_150 {
+                    layout.push(("m_StructParams", Value::Array(Vec::new())));
+                }
+                layout.push(("m_Size", Value::I32(buffer.size)));
+                fields(layout)
+            };
+            buffers.push(entry);
         }
         let bindings = array_mut(parsed.field_mut("m_ConstantBufferBindings")?)?;
         for (slot, buffer) in &self.buffers {
-            bindings.push(fields(vec![
-                ("m_NameIndex", Value::I32(names.index(&buffer.name))),
-                ("m_Index", Value::I32(*slot)),
-            ]));
+            let name = names.index(&buffer.name)?;
+            let entry = if let Some(mut entry) = bindings.first().cloned() {
+                set_integer(entry.field_mut("m_NameIndex")?, name.into())?;
+                set_integer(entry.field_mut("m_Index")?, (*slot).into())?;
+                entry
+            } else {
+                fields(vec![
+                    ("m_NameIndex", Value::I32(name)),
+                    ("m_Index", Value::I32(*slot)),
+                ])
+            };
+            bindings.push(entry);
         }
         Ok(())
     }

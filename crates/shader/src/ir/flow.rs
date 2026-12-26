@@ -313,6 +313,7 @@ impl Flow<'_> {
                         });
                         start.insert(key, node);
                     }
+                    self.charge(start.len())?;
                     frames.push(Frame::Loop {
                         start: start.clone(),
                         breaks: Vec::new(),
@@ -321,7 +322,7 @@ impl Flow<'_> {
                 }
                 Opcode::Endloop => match frames.pop() {
                     Some(Frame::Loop { start, breaks }) => {
-                        self.go_round(&start, state.as_ref());
+                        self.go_round(&start, state.as_ref())?;
                         state = self.merge(breaks)?;
                     }
                     _ => return Err(unbalanced()),
@@ -331,7 +332,7 @@ impl Flow<'_> {
                         Frame::Loop { start, .. } => Some(start),
                         _ => None,
                     });
-                    self.go_round(start.ok_or_else(unbalanced)?, state.as_ref());
+                    self.go_round(start.ok_or_else(unbalanced)?, state.as_ref())?;
                     if operation.opcode == Opcode::Continue {
                         state = None;
                     }
@@ -360,7 +361,7 @@ impl Flow<'_> {
                         return Err(unbalanced());
                     };
                     *has_default |= operation.opcode == Opcode::Default;
-                    let entry = entry.clone();
+                    let entry = self.copy(entry)?;
                     state = self.merge([state, entry].into_iter().flatten().collect())?;
                 }
                 Opcode::Endswitch => match frames.pop() {
@@ -641,14 +642,19 @@ impl Flow<'_> {
         Ok(Some(merged))
     }
 
-    fn go_round(&mut self, start: &State, end: Option<&State>) {
-        for (key, node) in end.into_iter().flatten() {
+    fn go_round(&mut self, start: &State, end: Option<&State>) -> Result<()> {
+        let Some(end) = end else {
+            return Ok(());
+        };
+        self.charge(end.len())?;
+        for (key, node) in end {
             if let Some(start) = start.get(key)
                 && let Some(start) = self.nodes.get_mut(*start)
             {
                 start.choices.push(*node);
             }
         }
+        Ok(())
     }
 
     // Nodes
