@@ -302,6 +302,17 @@ impl Output<'_> {
                     .insert("shadows from the main light are left out");
             }
             let fragment = matching(source, &fragments)?;
+            let (source, fragment) = if !from_instanced
+                && !tessellated
+                && let Some(pair) = authored_mono_pair(source, fragment, &vertices, &fragments)
+            {
+                self.notes.insert(
+                    "rebuilt authored Unity stereo variants from their matching single-eye pair",
+                );
+                pair
+            } else {
+                (source, fragment)
+            };
             let screens = stereo.screens(
                 fragment.group,
                 &fragment.keywords,
@@ -764,6 +775,88 @@ pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<
         .ok_or_else(|| Error::Unsupported("a shader that always has screen shadows".into()))
 }
 
+/// Some shaders compile Unity's internal stereo defines as global keywords.
+/// Their Windows programs already index stereo matrices, sometimes through a
+/// synthetic OVR_multiview.gl_ViewID constant. Rebuild the pair from its mono
+/// siblings and keep the original keywords on the generated Unity records.
+fn authored_mono_pair<'a>(
+    vertex: &Variant,
+    fragment: &Variant,
+    vertices: &'a [Variant],
+    fragments: &'a [Variant],
+) -> Option<(&'a Variant, &'a Variant)> {
+    const INSTANCING_DEFINE: &str = "UNITY_STEREO_INSTANCING_ENABLED";
+    const MULTIVIEW_DEFINE: &str = "UNITY_STEREO_MULTIVIEW_ENABLED";
+    let stereo = |word: &str| matches!(word, INSTANCING_DEFINE | MULTIVIEW_DEFINE);
+    if !vertex.keywords.iter().any(|word| stereo(word))
+        || vertex.keywords != fragment.keywords
+        || vertex.group != fragment.group
+    {
+        return None;
+    }
+    let mut mono = Vec::new();
+    for word in &vertex.keywords {
+        if !stereo(word) {
+            mono.push(word.clone());
+        } else if !vertex.program.has_keyword(word) || !fragment.program.has_keyword(word) {
+            return None;
+        }
+    }
+    let has = |variant: &Variant, buffer: &str, member: &str| {
+        variant
+            .program
+            .buffers
+            .iter()
+            .any(|b| b.name == buffer && b.parameters.iter().any(|p| p.name == member))
+    };
+    if !has(vertex, STEREO_GLOBALS, "unity_StereoMatrixVP")
+        || (!vertex.program.has_keyword(INSTANCING_DEFINE)
+            && !has(vertex, "OVR_multiview", "gl_ViewID"))
+    {
+        return None;
+    }
+    let sibling = |original: &Variant, choices: &'a [Variant]| {
+        let mut found = choices.iter().filter(|v| {
+            v.group == original.group
+                && v.keywords == mono
+                && v.parsed.get("m_ShaderHardwareTier")
+                    == original.parsed.get("m_ShaderHardwareTier")
+        });
+        let other = found.next()?;
+        if found.next().is_some()
+            || other.program.channels != original.program.channels
+            || !material_buffers(&other.program).eq(material_buffers(&original.program))
+            || !material_inputs(&other.program).eq(material_inputs(&original.program))
+        {
+            return None;
+        }
+        Some(other)
+    };
+    let v = sibling(vertex, vertices)?;
+    let f = sibling(fragment, fragments)?;
+    has(v, "UnityPerFrame", "unity_MatrixVP").then_some((v, f))
+}
+
+fn material_inputs(program: &ShaderProgram) -> impl Iterator<Item = &ShaderBinding> {
+    program
+        .bindings
+        .iter()
+        .filter(|b| !matches!(b.kind, ShaderBindingKind::ConstantBuffer(_)))
+}
+
+fn material_buffers(program: &ShaderProgram) -> impl Iterator<Item = &ConstantBufferInfo> {
+    program.buffers.iter().filter(|b| {
+        !matches!(
+            b.name.as_str(),
+            "UnityPerFrame"
+                | "UnityPerCamera"
+                | STEREO_GLOBALS
+                | "UnityStereoEyeIndices"
+                | "OVR_multiview"
+        )
+    })
+}
+
 /// The fragment variant that Direct3D would use with a vertex variant. Some
 /// keywords, such as `VERTEXLIGHT_ON`, only exist for vertex programs.
 fn matching<'a>(vertex: &Variant, fragments: &'a [Variant]) -> Result<&'a Variant> {
@@ -1161,6 +1254,84 @@ pub fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn variant(words: &[&str], uniforms: &[(&str, &str)]) -> Variant {
+        // Minimal player program header with no code, bindings or channels.
+        let mut header = [0; 40];
+        header[..4].copy_from_slice(&bundle_fairy_unity::PLAYER_BLOB_VERSION.to_le_bytes());
+        let mut program = ShaderProgram::parse(&header).unwrap();
+        program.keywords = words.iter().map(|word| word.to_string()).collect();
+        for &(buffer, name) in uniforms {
+            program.buffers.push(ConstantBufferInfo {
+                name: buffer.into(),
+                size: 16,
+                parameters: vec![ShaderParameter {
+                    name: name.into(),
+                    component: 0,
+                    rows: 1,
+                    columns: 4,
+                    is_matrix: 0,
+                    array_size: 0,
+                    offset: 0,
+                }],
+                structs: vec![],
+            });
+        }
+        Variant {
+            keywords: program.keywords.clone(),
+            program,
+            parsed: fields(vec![("m_ShaderHardwareTier", Value::I32(3))]),
+            group: 0,
+        }
+    }
+
+    #[test]
+    fn stereo_defines_reuse_only_a_complete_compatible_mono_pair() {
+        let mono = [variant(&["FOG"], &[("UnityPerFrame", "unity_MatrixVP")])];
+        let mut pixels = [variant(&["FOG"], &[])];
+        let words = ["FOG", "UNITY_STEREO_MULTIVIEW_ENABLED"];
+        let mut v = variant(
+            &words,
+            &[
+                (STEREO_GLOBALS, "unity_StereoMatrixVP"),
+                ("OVR_multiview", "gl_ViewID"),
+            ],
+        );
+        let f = variant(&words, &[]);
+        assert!(authored_mono_pair(&v, &f, &mono, &pixels).is_some());
+        assert!(authored_mono_pair(&v, &f, &mono, &[]).is_none());
+        assert!(authored_mono_pair(&v, &f, &mono, &[variant(&[], &[])]).is_none());
+        pixels[0].group = 1;
+        assert!(authored_mono_pair(&v, &f, &mono, &pixels).is_none());
+        pixels[0].group = 0;
+        pixels[0]
+            .program
+            .bindings
+            .push(texture("_Mask", 0, 2, false));
+        assert!(authored_mono_pair(&v, &f, &mono, &pixels).is_none());
+        pixels[0].program.bindings.clear();
+        v.program.buffers.pop();
+        assert!(authored_mono_pair(&v, &f, &mono, &pixels).is_none());
+    }
+
+    #[test]
+    fn stereo_instancing_requires_the_exact_global_define_and_eye_matrix() {
+        let mono = [variant(&[], &[("UnityPerFrame", "unity_MatrixVP")])];
+        let pixels = [variant(&[], &[])];
+        for (word, expected) in [
+            ("UNITY_STEREO_INSTANCING_ENABLED", true),
+            ("MY_STEREO_INSTANCING_ENABLED", false),
+        ] {
+            let mut v = variant(&[word], &[(STEREO_GLOBALS, "unity_StereoMatrixVP")]);
+            let f = variant(&[word], &[]);
+            assert_eq!(
+                authored_mono_pair(&v, &f, &mono, &pixels).is_some(),
+                expected
+            );
+            v.program.keywords.clear();
+            assert!(authored_mono_pair(&v, &f, &mono, &pixels).is_none());
+        }
+    }
 
     fn texture(name: &str, register: i32, dimension: i32, multisampled: bool) -> ShaderBinding {
         ShaderBinding {
