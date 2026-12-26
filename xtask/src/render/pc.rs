@@ -5,8 +5,8 @@ use bundle_fairy::ShaderBlob;
 
 use super::{
     quest::{
-        FRACTALS, Kind, Listed, QuestCase, Score, Tools, Verdict, all_stages, by_keywords,
-        gles_runner, programs_for,
+        Kind, Listed, QuestCase, RENDERERS_DISAGREE, Score, Tools, Verdict, all_stages,
+        by_keywords, gles_runner, programs_for,
     },
     *,
 };
@@ -236,7 +236,7 @@ pub fn run(only: &str) -> Result<()> {
             }
         };
         let is_listed = |score: &Score| {
-            let mut lists = [FRACTALS, INTERPOLATED_EYE].into_iter();
+            let mut lists = [RENDERERS_DISAGREE, INTERPOLATED_EYE].into_iter();
             lists.any(|list| score.is_listed(&case.name, list))
         };
         let (place, what) = match scores.verdict() {

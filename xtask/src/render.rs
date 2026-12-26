@@ -355,7 +355,7 @@ enum Excuse {
 const LISTED: [(&str, u32, &str); 3] = [
     (
         "Chaim/fogSphere",
-        350,
+        532,
         "Unity's SPI version reads the left eye's depth for both",
     ),
     (
@@ -1438,8 +1438,22 @@ fn values(item: &ShaderParameter, element: usize, scene: Scene) -> Vec<u8> {
         },
     };
     let known = known.or_else(|| match item.name.as_str() {
-        "unity_ObjectToWorld" | "unity_ObjectToWorldArray" => Some(OBJECT_TO_WORLD.to_vec()),
-        "unity_WorldToObject" | "unity_WorldToObjectArray" => Some(WORLD_TO_OBJECT.to_vec()),
+        "unity_ObjectToWorld" => Some(OBJECT_TO_WORLD.to_vec()),
+        "unity_WorldToObject" => Some(WORLD_TO_OBJECT.to_vec()),
+        // Each instance is above and behind the one before. In the same place, one
+        // would hide the other, and with it any mix-up of their settings.
+        "unity_ObjectToWorldArray" => {
+            let mut values = OBJECT_TO_WORLD.to_vec();
+            values[13] += 0.8 * element as f32;
+            values[14] -= 0.5 * element as f32;
+            Some(values)
+        }
+        "unity_WorldToObjectArray" => {
+            let mut values = WORLD_TO_OBJECT.to_vec();
+            values[12] -= 0.5 * element as f32;
+            values[13] -= 0.8 * element as f32;
+            Some(values)
+        }
         "_ProjectionParams" => {
             let flip = if depth == Depth::Reversed { -1.0 } else { 1.0 };
             Some(vec![flip, 0.3, 100.0, 0.01])
@@ -1801,6 +1815,50 @@ mod tests {
         let data = contents(&info, scene).unwrap();
         assert_ne!(data[..16], data[32..48], "_Color");
         assert_ne!(data[16..20], data[48..52], "_Glow");
+    }
+
+    #[test]
+    fn instances_do_not_hide_each_other() {
+        let matrix = |name: &str, instance| {
+            let item = ShaderParameter {
+                name: name.into(),
+                component: 0,
+                rows: 4,
+                columns: 4,
+                is_matrix: 1,
+                array_size: 2,
+                offset: 0,
+            };
+            let scene = Scene {
+                view: View::Both,
+                seed: 0,
+                depth: Depth::Forward,
+                nudge: Nudge::Nothing,
+            };
+            let bytes = values(&item, instance, scene);
+            let words = bytes.as_chunks::<4>().0;
+            words
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let first = matrix("unity_ObjectToWorldArray", 0);
+        assert_eq!(first, matrix("unity_ObjectToWorld", 0));
+        for instance in 0..2 {
+            let to_world = matrix("unity_ObjectToWorldArray", instance);
+            let to_object = matrix("unity_WorldToObjectArray", instance);
+            for (row, column) in (0..4).flat_map(|row| (0..4).map(move |column| (row, column))) {
+                let cell = |i: usize| to_object[i * 4 + row] * to_world[column * 4 + i];
+                let sum: f32 = (0..4).map(cell).sum();
+                let identity = f32::from(u8::from(row == column));
+                assert!((sum - identity).abs() < 1e-6, "{instance}: {row}, {column}");
+            }
+        }
+        let second = matrix("unity_ObjectToWorldArray", 1);
+        // Another depth too, or faces towards the camera would still coincide.
+        assert!((first[13] - second[13]).abs() > 0.5);
+        assert!((first[14] - second[14]).abs() > 0.1);
     }
 
     #[test]

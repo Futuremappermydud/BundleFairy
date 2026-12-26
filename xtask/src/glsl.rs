@@ -16,10 +16,10 @@ const GLES_KINDS: [i64; 3] = [2, 3, 4];
 /// What the parser does not support yet, and how many programs need it. All are
 /// from Vivify maps.
 const REFUSED: [(&str, usize); 4] = [
-    ("fragment output name", 10),
-    ("varying name gs_", 8),
+    ("fragment output name", 12),
+    ("varying name gs_", 16),
     ("function declaration int_bitfieldInsert", 4),
-    ("local or global array type", 2),
+    ("local or global array type", 32),
 ];
 
 pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {

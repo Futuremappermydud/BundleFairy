@@ -23,16 +23,18 @@ const STORAGE_WORDS: u32 = 1024;
 /// many pixels at most.
 pub(super) type Listed = &'static [(&'static str, usize)];
 
-/// These march rays through fractals, and a nudge does not change as much as the
+/// Two march rays through fractals, and one is a thin, twisted ribbon seen from
+/// its edge, with many layers in a pixel. A nudge does not change as much as the
 /// other renderer does. The translation is hardly to blame: after going to Quest
 /// and back, they look like the original again. See `render pc original`.
-pub(super) const FRACTALS: Listed = &[
+pub(super) const RENDERERS_DISAGREE: Listed = &[
     // 4666 has it too.
     ("3976 Custom/Fractal pass 0 ", 1600),
     (
         "5656 All4thlulz/StarNest/2D Double Sided (ViewDir) pass 5 [",
         1300,
     ),
+    ("2512046672 You/SaberGuide pass 0 [INSTANCING_ON", 70),
 ];
 
 pub(super) struct QuestCase {
@@ -187,7 +189,7 @@ fn report(cases: &[QuestCase], results: &BTreeMap<usize, Scores>) -> Result<()> 
     for (index, case) in cases.iter().enumerate() {
         let scores = results.get(&index).context("no result")?;
         let (ours, unity) = (Some(&scores.ours), scores.unity.as_ref());
-        let is_listed = |score: &Score| score.is_listed(&case.name, FRACTALS);
+        let is_listed = |score: &Score| score.is_listed(&case.name, RENDERERS_DISAGREE);
         let (count, what) = match (good(ours), good(unity), scores.verdict()) {
             (true, true, _) => (&mut both, ""),
             (true, false, _) if unity.is_none() => (&mut matched, ""),
