@@ -832,10 +832,11 @@ fn literal_text(scalar: Scalar, bits: &[u32]) -> String {
     }
 }
 
-/// The shortest text that reads back as the same float.
+/// The shortest text that reads back as the same float. ANGLE can reject
+/// the shortest decimal for ±MAX as overflow before rounding to float.
 fn float_text(bits: u32) -> String {
     let value = f32::from_bits(bits);
-    if value == 0.0 && value.is_sign_positive() || value.is_normal() {
+    if value == 0.0 && value.is_sign_positive() || value.is_normal() && value.abs() != f32::MAX {
         if value < 0.0 {
             return format!("({value:?})");
         }
@@ -855,6 +856,15 @@ fn int_text(bits: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_finite_literals_preserve_exact_bits_without_overflow() {
+        for value in [f32::MAX, f32::MIN] {
+            let bits = value.to_bits();
+            assert_eq!(float_text(bits), format!("uintBitsToFloat({bits}u)"));
+        }
+        assert_eq!(float_text(1.0f32.to_bits()), "1.0");
+    }
 
     fn varying(name: &str, index: u32) -> Varying {
         Varying {
