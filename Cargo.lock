@@ -1073,6 +1073,7 @@ dependencies = [
  "bundle-fairy",
  "bundle-fairy-shader",
  "bundle-fairy-unity",
+ "crc32fast",
  "lz4_flex",
  "md-5",
  "serde",

@@ -7,11 +7,24 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bundle_fairy::Limits;
-use bundle_fairy_unity::{Bundle, SerializedFile, write_value};
+use bundle_fairy_unity::{Bundle, SerializedFile, Value, write_value};
 use zip::ZipArchive;
 
 /// Set on a bundle entry that is a serialized file.
 pub const IS_SERIALIZED: u32 = 4;
+
+/// More than a host should allow by default. One mesh in the corpus takes over a
+/// gibibyte once it is read, and should still round-trip.
+pub const LIMITS: Limits = Limits {
+    max_input_bytes: 256 << 20,
+    max_unpacked_bytes: 4 << 30,
+};
+
+const GAME_OBJECT: i32 = 1;
+
+/// Transform, MeshRenderer, MeshFilter, CanvasRenderer and RectTransform: the
+/// components we add, and what goes with them.
+const SINGLE: [i32; 5] = [4, 23, 33, 222, 224];
 
 static FILES: AtomicUsize = AtomicUsize::new(0);
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
@@ -44,6 +57,44 @@ pub fn print_summary() {
     );
 }
 
+/// Checks that no GameObject in an asset has two components of a class that
+/// Unity allows once. Unity loads such an object and only logs an error, and
+/// what uses it may find the wrong component.
+pub fn check_components(asset: &[u8]) -> Result<()> {
+    for (_, bundle) in crate::rewrite::bundles(asset)? {
+        let bundle = Bundle::parse(&bundle, &LIMITS)?;
+        let files = bundle.files.iter();
+        for entry in files.filter(|entry| entry.flags & IS_SERIALIZED != 0) {
+            let file = SerializedFile::parse(bundle.contents(entry), &LIMITS)?;
+            for object in &file.objects {
+                if file.object_type(object)?.class_id == GAME_OBJECT {
+                    check_game_object(&file, &file.read_object(object, &LIMITS)?)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_game_object(file: &SerializedFile, game_object: &Value) -> Result<()> {
+    let mut seen = Vec::new();
+    let components = game_object.field("m_Component")?.as_array();
+    for item in components.context("m_Component is no array")? {
+        let id = item.field("component")?.field("m_PathID")?.as_i64();
+        let Some(object) = id.and_then(|id| file.object(id)) else {
+            continue;
+        };
+        let class = file.object_type(object)?.class_id;
+        ensure!(
+            !SINGLE.contains(&class) || !seen.contains(&class),
+            "GameObject {:?} has two components of class {class}",
+            game_object.field("m_Name")?.as_str().unwrap_or_default()
+        );
+        seen.push(class);
+    }
+    Ok(())
+}
+
 fn check_bundle(input: &[u8]) -> Result<()> {
     let bundle = Bundle::parse(input, &Limits::default())?;
     let mut found = false;
@@ -66,14 +117,13 @@ fn check_bundle(input: &[u8]) -> Result<()> {
 }
 
 fn check_file(input: &[u8]) -> Result<()> {
-    let limits = Limits::default();
-    let file = SerializedFile::parse(input, &limits)?;
+    let file = SerializedFile::parse(input, &LIMITS)?;
     ensure!(file.write()? == input, "file changed in a round trip");
     for object in &file.objects {
         let kind = file.object_type(object)?;
         let check = || -> Result<()> {
             let tree = kind.tree.as_ref().context("no type tree")?;
-            let value = file.read_object(object, &limits)?;
+            let value = file.read_object(object, &LIMITS)?;
             let written = write_value(tree, &value, file.endian())?;
             ensure!(written == *object.data, "object changed in a round trip");
             Ok(())

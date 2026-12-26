@@ -297,18 +297,20 @@ impl Names<'_> {
         if let Some(name) = self.seen.get(&offset) {
             return Ok(name.clone());
         }
-        let (table, start) = if offset & COMMON != 0 {
+        let is_common = offset & COMMON != 0;
+        let (table, start) = if is_common {
             (COMMON_STRINGS, offset & !COMMON)
         } else {
             (self.strings, offset)
         };
-        // Offsets into the middle of a string would let a small file expand
-        // into a huge number of name bytes.
+        // Offsets into the middle of a file's own strings would let a small file
+        // expand into a huge number of name bytes. The common ones are few and short,
+        // and some tools do point into the middle of those.
         let start = start as usize;
         let at_start = start == 0 || table.as_bytes().get(start - 1) == Some(&0);
         let name: Arc<str> = table
             .get(start..)
-            .filter(|_| at_start)
+            .filter(|_| is_common || at_start)
             .and_then(|rest| rest.split_once('\0'))
             .map(|(name, _)| name.into())
             .ok_or_else(|| Error::Malformed(format!("bad type tree string {offset:#x}")))?;
@@ -397,11 +399,24 @@ pub(crate) mod tests {
         assert!(try_tree(&deep[..=usize::from(MAX_DEPTH)]).is_ok());
     }
 
+    /// ShaderKeywordRewriter, which most Vivify bundles go through, searches the
+    /// table for `vector` and finds the end of `staticvector`.
+    #[test]
+    fn reads_common_strings_from_the_middle() {
+        let mut blob = blob(&[(0, "Custom", "x", -1, 0)], 21, Endian::Little);
+        blob[12..16].copy_from_slice(&(833 | COMMON).to_le_bytes());
+        let tree = TypeTree::parse(&mut EndianReader::new(&blob, Endian::Little), 21).unwrap();
+        assert_eq!(&*tree.nodes()[0].type_name, "vector");
+        let mut writer = EndianWriter::new(Endian::Little);
+        tree.write(&mut writer, 21).unwrap();
+        assert_eq!(writer.out, blob);
+    }
+
     #[test]
     fn rejects_bad_string_offsets() {
         let good = blob(&[(0, "Custom", "x", -1, 0)], 21, Endian::Little);
-        // Mid-string, past the end, and unknown common strings.
-        for offset in [1u32, 500, COMMON | 1, COMMON | 5000, u32::MAX] {
+        // Mid-string in the file's own table, past the end, and past the common table.
+        for offset in [1u32, 500, COMMON | 5000, u32::MAX] {
             let mut bad = good.clone();
             bad[12..16].copy_from_slice(&offset.to_le_bytes());
             let mut reader = EndianReader::new(&bad, Endian::Little);

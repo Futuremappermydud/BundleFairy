@@ -1,73 +1,53 @@
 //! Compares each native stereo variant with the result of targeting SP.
 
-use bundle_fairy::{TargetProfile, convert, d3d11_variants};
-
 use super::*;
 
-const SP: &str = "UNITY_SINGLE_PASS_STEREO";
-const SPI: &str = "STEREO_INSTANCING_ON";
-
-pub fn run() -> Result<()> {
-    let limits = Limits::default();
-    let sp = TargetProfile::by_id("pc-birp-sp")?;
-    let spi = TargetProfile::by_id("pc-birp-spi")?;
+/// Draws the variants whose name contains `only`.
+pub fn run(only: &str) -> Result<()> {
     let root = crate::root().canonicalize()?;
     let work = root.join("target/render");
     let dir = root.join("target/convert");
     let program = build(&root, &work)?;
-    let mut originals: Vec<_> = fs::read_dir(dir.join("original"))
-        .context("run cargo xtask corpus convert first")?
-        .map(|entry| Ok(entry?.path()))
-        .collect::<Result<_>>()?;
-    originals.sort();
     let mut round_trip = Vec::new();
     let mut reversed = Vec::new();
     let mut seen_round_trip = HashSet::new();
     let mut seen_reversed = HashSet::new();
     let mut native_shaders = 0;
-    let mut failures = Vec::new();
-    for path in originals {
-        let file = path.file_name().context("missing bundle file name")?;
-        let original = fs::read(&path)?;
-        let spi_bytes = fs::read(dir.join("converted").join(file))?;
-        ensure!(
-            convert(&spi_bytes, spi, &limits)?.bytes == spi_bytes,
-            "unstable SPI bundle"
-        );
-        match convert(&spi_bytes, sp, &limits) {
-            Ok(sp_bytes) => {
-                let sp_bytes = sp_bytes.bytes;
-                ensure!(
-                    convert(&sp_bytes, sp, &limits)?.bytes == sp_bytes,
-                    "unstable SP bundle"
-                );
-                let name = file.to_string_lossy();
-                let before = shaders(&original)?;
-                let after = shaders(&sp_bytes)?;
-                let mut shaders: Vec<_> = before.iter().collect();
-                shaders.sort_by_key(|(id, _)| *id);
-                for (id, old) in shaders {
-                    let new = after.get(id).context("shader is missing")?;
-                    let (trip, native) = collect(
-                        &name,
-                        old,
-                        new,
-                        &mut seen_round_trip,
-                        &mut seen_reversed,
-                        &limits,
-                    )?;
-                    round_trip.extend(trip);
-                    native_shaders += usize::from(native.is_some());
-                    reversed.extend(native.into_iter().flatten());
-                }
-            }
-            Err(error) => {
-                let message = format!("{}: {error}", path.display());
-                eprintln!("{message}");
-                failures.push(message);
-            }
+    // Unity's own SPI version of these never says which eye it draws. So it
+    // draws both into the left one's image, and there is no right picture.
+    let mut blind = BTreeSet::new();
+    if only.is_empty() {
+        let wanted = crate::corpus::ids(Asset::has_pc_bundle)?;
+        ensure_complete(&dir.join("original"), ".bundle", "convert", &wanted)?;
+    }
+    for (path, single_pass) in converted_pairs(&dir, "single-pass")? {
+        let name = asset_id(&path)?.to_string();
+        let before = shaders(&fs::read(&path)?)?;
+        let after = shaders(&fs::read(single_pass)?)?;
+        let twin = Twin::read(&path)?;
+        let mut shaders: Vec<_> = before.iter().collect();
+        shaders.sort_by_key(|(id, _)| *id);
+        for (id, old) in shaders {
+            let new = after.get(id).context("shader is missing")?;
+            let (trip, native) = collect(
+                &name,
+                (old, new, twin.as_ref()),
+                &mut seen_round_trip,
+                &mut seen_reversed,
+                &mut blind,
+            )?;
+            round_trip.extend(trip);
+            native_shaders += usize::from(native.is_some());
+            reversed.extend(native.into_iter().flatten());
         }
     }
+    round_trip.retain(|case| case.name.contains(only));
+    reversed.retain(|case| case.name.contains(only));
+    blind.retain(|name| name.contains(only));
+    ensure!(
+        !round_trip.is_empty() || !reversed.is_empty(),
+        "no variant's name contains {only:?}"
+    );
     println!("SP → SPI → SP against Unity's SP variants");
     let trip = render_cases(
         &program,
@@ -77,6 +57,13 @@ pub fn run() -> Result<()> {
         Comparison::SinglePassRoundTrip,
     );
     println!("SPI → SP against Unity's SPI variants from {native_shaders} shaders");
+    println!(
+        "{} left out, because Unity's SPI version only draws to the left eye",
+        blind.len()
+    );
+    for name in blind {
+        println!("  {name}");
+    }
     let reverse = render_cases(
         &program,
         &work,
@@ -84,22 +71,17 @@ pub fn run() -> Result<()> {
         Layout::Packed,
         Comparison::FromInstanced,
     );
-    ensure!(
-        failures.is_empty(),
-        "{} bundles could not convert to SP",
-        failures.len()
-    );
     trip.and(reverse)
 }
 
 fn collect(
     file: &str,
-    old: &Value,
-    new: &Value,
+    (old, new, twin): (&Value, &Value, Option<&Twin>),
     seen_round_trip: &mut HashSet<Vec<u8>>,
     seen_reversed: &mut HashSet<Vec<u8>>,
-    limits: &Limits,
+    blind: &mut BTreeSet<String>,
 ) -> Result<(Vec<Case>, Option<Vec<Case>>)> {
+    let limits = &Limits::default();
     let shader = old
         .field("m_ParsedForm")?
         .field("m_Name")?
@@ -177,6 +159,7 @@ fn collect(
                 mono: false,
                 before: Default::default(),
                 after: Default::default(),
+                unity: None,
             };
             for (index, stage) in stages.iter().enumerate() {
                 if let Some((before, after)) = stage.closest(keywords) {
@@ -189,6 +172,15 @@ fn collect(
                 "{}: missing vertex or pixel program",
                 case.name
             );
+            let last = case.before[2].as_ref().or(case.before[0].as_ref());
+            if source == SPI && !says_which_eye(&last.context("no vertex program")?.code)? {
+                blind.insert(case.name);
+                continue;
+            }
+            // After a round trip, the original is what Unity made.
+            if source == SPI {
+                case.unity = twin.and_then(|twin| twin.find(shader, pass, &case.before));
+            }
             let mut hash = Vec::new();
             for program in case.before.iter().chain(&case.after) {
                 let bytes = program.as_ref().map(ShaderProgram::write).transpose()?;
@@ -209,6 +201,19 @@ fn collect(
     Ok((round_trip, reverse))
 }
 
+/// Whether a program that feeds the rasteriser writes the slice to draw to.
+fn says_which_eye(code: &[u8]) -> Result<bool> {
+    let start = code.windows(4).position(|bytes| bytes == b"DXBC");
+    for chunk in dxbc::chunks(&code[start.context("not DXBC")?..])? {
+        if matches!(&chunk.tag, b"OSGN" | b"OSG1" | b"OSG5") {
+            let outputs = Signature::decode(chunk.tag, chunk.data)?.elements;
+            let slice = SignatureSemantic::RenderTargetArrayIndex;
+            return Ok(outputs.iter().any(|output| output.system == slice));
+        }
+    }
+    bail!("no output signature")
+}
+
 fn words(program: &ShaderProgram) -> Vec<String> {
     let mut words: Vec<_> = program
         .keywords
@@ -219,4 +224,45 @@ fn words(program: &ShaderProgram) -> Vec<String> {
         .collect();
     words.sort_unstable();
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bundle_fairy_shader::{
+        dxbc::{ComponentType, SignatureElement, SignatureLayout},
+        sm5::{ComponentMask, MinPrecision},
+    };
+
+    #[test]
+    fn a_program_says_which_eye_it_draws_with_the_render_target_index() {
+        let container = |semantics: &[SignatureSemantic]| {
+            let elements = semantics.iter().map(|system| SignatureElement {
+                name: "SV".into(),
+                index: 0,
+                system: *system,
+                component: ComponentType::Float,
+                register: Some(0),
+                mask: ComponentMask::ALL,
+                usage: ComponentMask::ALL,
+                stream: 0,
+                precision: MinPrecision::Default,
+            });
+            let signature = Signature {
+                layout: SignatureLayout::Basic,
+                elements: elements.collect(),
+            };
+            let data = signature.encode().unwrap();
+            let chunk = |tag: &[u8; 4]| Chunk {
+                tag: *tag,
+                data: &data,
+            };
+            // Unity puts a few bytes of its own first.
+            [&[2, 0, 0][..], &dxbc::build(&[chunk(b"OSGN")]).unwrap()].concat()
+        };
+        let position = SignatureSemantic::Position;
+        let slice = SignatureSemantic::RenderTargetArrayIndex;
+        assert!(says_which_eye(&container(&[position, slice])).unwrap());
+        assert!(!says_which_eye(&container(&[position])).unwrap());
+    }
 }

@@ -156,6 +156,19 @@ pub fn add_windows(
     )
 }
 
+/// Refuses to change or add to the bundles of a Vivify map. Its `Info.dat` holds
+/// a CRC of each one, and Vivify does not load a bundle that differs.
+pub fn refuse_vivify_map(path: &str) -> Result<()> {
+    if path.to_ascii_lowercase().ends_with(".vivify") {
+        return Err(Error::Unsupported(
+            "changing the bundles of a Vivify map, because its Info.dat holds their CRCs; \
+             convert a bundle by itself instead"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Makes the missing half of an archive from the one at `path`. The new name
 /// swaps one suffix for the other and goes in `field` of the manifest.
 fn add_half(
@@ -166,7 +179,11 @@ fn add_half(
     limits: &Limits,
     convert: impl FnOnce(&[u8], &str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    refuse_vivify_map(path)?;
     let mut archive = ZipArchive::new(Cursor::new(input)).map_err(malformed)?;
+    if archive.index_for_name(MANIFEST).is_none() {
+        return Err(Error::Unsupported(format!("archive has no {MANIFEST}")));
+    }
     let mut read = |name: &str| {
         let mut entry = archive.by_name(name).map_err(malformed)?;
         read_entry(&mut entry, limits.max_unpacked_bytes)
@@ -280,6 +297,34 @@ fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tries to add a second bundle to an archive that only has the one at `path`.
+    fn add_to_archive_with(path: &str) -> Result<Vec<u8>> {
+        let mut input = ZipWriter::new(Cursor::new(Vec::new()));
+        add(&mut input, path, b"bundle").unwrap();
+        let input = input.finish().unwrap().into_inner();
+        let suffixes = ["_pc", "_android"];
+        let limits = Limits::default();
+        add_half(&input, path, suffixes, "field", &limits, |_, _| {
+            Ok(b"new".to_vec())
+        })
+    }
+
+    #[test]
+    fn needs_a_manifest_to_add_a_bundle() {
+        assert!(matches!(
+            add_to_archive_with("saber_pc"),
+            Err(Error::Unsupported(why)) if why.contains(MANIFEST)
+        ));
+    }
+
+    #[test]
+    fn refuses_to_add_a_bundle_to_a_vivify_map() {
+        assert!(matches!(
+            add_to_archive_with("bundleWindows2019.vivify"),
+            Err(Error::Unsupported(why)) if why.contains("Vivify map")
+        ));
+    }
 
     #[test]
     fn file_names_are_safe() {

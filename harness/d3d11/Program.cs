@@ -26,10 +26,11 @@ foreach (var line in File.ReadLines(args[0]))
 class Job
 {
     public string name = "";
-    /// One draw for each eye, then one instanced draw for both.
+    /// The original: one draw for each eye, or an instanced one for both.
     public Draw[] eyes = [];
+    public Draw? both;
+    /// What to compare with it: an instanced draw, or one for each eye.
     public Draw? stereo;
-    /// A translation that also draws each eye separately.
     public Draw[] separate = [];
     /// Draw as Unity does into a texture: depth is reversed, so 1 is near, and
     /// the image is upside down, which also swaps front and back faces.
@@ -171,14 +172,11 @@ class Renderer
     public void Run(Job job, Result result)
     {
         this.job = job;
-        var expected = new float[2][];
-        for (int eye = 0; eye < 2; eye++) expected[eye] = Render(job.eyes[eye], eye)[eye];
-        var actual = job.stereo == null ? expected : Render(job.stereo, 2);
-        if (job.separate.Length != 0)
-        {
-            actual = new float[2][];
-            for (int eye = 0; eye < 2; eye++) actual[eye] = Render(job.separate[eye], eye)[eye];
-        }
+        float[][] Images(Draw? both, Draw[] eyes) => both != null ? Render(both, 2)
+            : [Render(eyes[0], 0)[0], Render(eyes[1], 1)[1]];
+        var expected = Images(job.both, job.eyes);
+        var actual = job.stereo == null && job.separate.Length == 0 ? expected
+            : Images(job.stereo, job.separate);
         if (job.pixels != null)
         {
             using var file = File.Create(job.pixels);

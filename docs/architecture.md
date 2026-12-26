@@ -65,6 +65,9 @@ Two targets exist so far:
   with bundles for both platforms, a `.whacker` without a Quest bundle gains one, and any
   other bundle becomes an Android bundle. Both halves keep the Unity version they came with.
 
+The bundles inside a Vivify map's archive are not changed, because the map's `Info.dat` lists a CRC
+of each and Vivify refuses any other. Convert them one by one.
+
 Scripts are out of scope. Descriptors and trails are data, so they are converted;
 other components are reported as `dropped`.
 

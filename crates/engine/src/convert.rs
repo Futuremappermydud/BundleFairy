@@ -24,7 +24,7 @@ pub const IS_SERIALIZED: u32 = 4;
 /// An asset with bundles for both platforms keeps the other one. PC bundles are
 /// made from the Quest one only if there is no other. A `.saber` for Quest comes
 /// back as a `.whacker`. An asset that already suits the target comes back
-/// unchanged.
+/// unchanged. The bundles of a Vivify map can only be converted one by one.
 pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<Conversion> {
     match (
         target.platform,
@@ -273,6 +273,7 @@ fn convert_archive_with(
             let options = entry.options();
             let bytes = read_entry(&mut entry, limits.max_unpacked_bytes)?;
             if let Some(converted) = convert_one(&bytes)? {
+                package::refuse_vivify_map(&name)?;
                 output.start_file(name, options).map_err(malformed)?;
                 output
                     .write_all(&converted)
@@ -287,4 +288,38 @@ fn convert_archive_with(
     }
     let output = output.finish().map_err(malformed)?;
     Ok(changed.then(|| output.into_inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    /// An archive with one file. The bundle inside need not be a real one here.
+    fn archive(path: &str) -> Vec<u8> {
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        output
+            .start_file(path, SimpleFileOptions::default())
+            .unwrap();
+        output.write_all(b"old").unwrap();
+        output.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn refuses_to_change_a_bundle_of_a_vivify_map() {
+        let path = "bundleWindows2019.vivify";
+        let run = |path: &str, new: Option<&[u8]>| {
+            let paths = [path.to_owned()];
+            convert_archive_with(&archive(path), &paths, &Limits::default(), |_| {
+                Ok(new.map(<[u8]>::to_vec))
+            })
+        };
+        assert!(matches!(
+            run(path, Some(b"new")),
+            Err(Error::Unsupported(why)) if why.contains("Vivify map")
+        ));
+        assert!(run(path, None).unwrap().is_none());
+        assert!(run("saber_pc", Some(b"new")).unwrap().is_some());
+    }
 }

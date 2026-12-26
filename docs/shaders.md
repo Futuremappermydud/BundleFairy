@@ -62,9 +62,9 @@ little-endian. Strings and byte arrays have a 32-bit length first and are padded
 4 bytes.
 
 A `Shader` object has parallel arrays `platforms`, `offsets`, `compressedLengths`
-and `decompressedLengths`. D3D11 is platform 4. Each range of `compressedBlob` is
-one raw LZ4 block. From 2019.3 the last three arrays are nested, with one item per
-segment. Every corpus shader has one segment.
+and `decompressedLengths`. D3D11 is platform 4, GLES3 is 9 and Vulkan is 18. Each range
+of `compressedBlob` is one raw LZ4 block. From 2019.3 the last three arrays are nested,
+with one item per segment. Every corpus shader has one segment for each platform.
 
 The first segment starts with an entry count, then a table:
 
@@ -75,12 +75,14 @@ The first segment starts with an entry count, then a table:
 
 Each program entry holds:
 
-1. Blob version: 201708220 (2017.3, 2018.1), 201802150 (2018.4), 201806140
-   (2019.3) or 202012090 (2021.3, 6000.0)
+1. Blob version: 201708220 (2017.3 to 2018.1), 201802150 (2018.2 to 2018.4), 201806140
+   (2019.3, 2019.4) or 202012090 (2021.3, 6000.0). Two sabers from 2017.2 have 201609010,
+   which is `Unsupported`.
 2. Program type: 15 and 16 are vertex, 17 and 18 pixel, 19 and 20 geometry (each
-   Shader Model 4 then 5), 21 hull, 22 domain. No geometry programs were found.
+   Shader Model 4 then 5), 21 hull, 22 domain. On Quest, 4 is GLES3, 3 is GLES3.1 and
+   25 is Vulkan's SPIR-V.
 3. Four 32-bit values we have not decoded (instruction statistics)
-4. Keywords: a count, then strings
+4. Keywords: a count, then strings. They are sorted from 2019.3 on.
 5. Local keywords in the same form, in version 201806140 only
 6. The code, as a byte array
 7. Metadata, all 32-bit values and strings:
@@ -101,33 +103,40 @@ and bindings (`ShaderParameters`), and `m_ParameterBlobIndices` in the parsed fo
 refers to them. Use `m_BlobIndex` to find programs, because an entry does not say
 which kind it is. `ShaderPrograms::parse_with_parameters` separates the two kinds.
 
-What we know about 2021+ Quest output is split between evidence and inference, because
-the corpus has no Unity-made 2021+ Quest bundle:
+**On Quest**, a GLES3 program is linked: the vertex entry holds the whole program, with both
+stages in one text. `STEREO_MULTIVIEW_ON` marks the multiview variants. In 2019.3 `platforms` is
+9 and the fragment entry is there, but empty.
 
-- **From the 2019.3 Quest halves:** `platforms` is 9, program types are 4 (GLES3) and 3
-  (GLES3.1), the vertex entry holds the whole program, the fragment entry is empty, and
-  `STEREO_MULTIVIEW_ON` marks the multiview variants.
-- **From 2021.3 / 6000.0 D3D11 data:** `m_KeywordNames` and `m_KeywordFlags` live on
-  `m_ParsedForm`, per-stage variants live in `m_PlayerSubPrograms` paired with
-  `m_ParameterBlobIndices` and `m_CommonParameters`, and each D3D11 program has a 38-byte
-  prefix.
-- **Inference:** clearing `m_CommonParameters` (since every generated binding is stored
-  per variant), appending `STEREO_MULTIVIEW_ON` to `m_KeywordNames` with flag `0`, and
-  setting `m_Platforms` on each pass to `[9]` have not been checked against a Quest player.
+For 2021.3 the corpus has five Quest bundles made by Unity, from Vivify maps. This compares one of
+them (2158164444) with what we write for shaders of that age:
+
+| | Unity | BundleFairy |
+| --- | --- | --- |
+| `platforms`, and `m_Platforms` of each pass | 9 and 18 | 9 |
+| `m_CommonParameters` | empty | the same |
+| `STEREO_MULTIVIEW_ON` in `m_KeywordNames` | yes, with flag 0 | the same |
+| Fragment entries | none | two for each of the PC version, without code |
+| Groups of `m_PlayerSubPrograms` used | 0 to 2, and 3 is empty | 3, as in PC bundles |
+
+Whether a Quest player minds the last two has not been checked.
+
+Unity puts GLES3 and Vulkan programs in separate blobs, and `m_BlobIndex` and
+`m_ParameterBlobIndices` count within the blob of the variant's own API. `m_GpuProgramType` tells
+which that is: 2 to 4 for GLES3, 25 for Vulkan.
 
 The code is a short prefix and then the DXBC container, with nothing after it:
 
 | Byte | Meaning |
 | --- | --- |
-| 0 | Prefix version: 1 before 2021, 2 in 2021.3 and later |
+| 0 | Prefix version: 1 up to 2019.4.3, and 2 from 2019.4.28 on |
 | 1 | Number of `t#` registers declared |
 | 2 | Number of constant buffers declared |
 | 3 | Number of samplers declared |
 | 4 | Probably the number of UAVs. Always 0 in the corpus. |
-| 5 | Unknown. Always 0. |
+| 5 | What a geometry program takes in: 3 is triangles, the only kind here. 0 for other stages. |
 | 6 to 37 | Version 2 only. Unknown. Always 0. |
 
-Bytes 1 to 3 match the declarations in all 8,693 corpus programs, so a pass that
+Bytes 1 to 3 match the declarations in every corpus program, so a pass that
 adds or removes a binding must update them. Containers hold `ISGN`, `OSGN`, `PCSG`
 for tessellation, `SHDR` or `SHEX`, and sometimes `SFI0`. Unity strips `RDEF`, so
 names come only from its own metadata.
@@ -157,10 +166,11 @@ In both cases:
   recognised by name, so a grab texture set up by another shader is missed.
 - `unity_StereoScaleOffset` becomes the identity, as in Unity's own SPI variants. Screen-space
   patterns and distortion are then up to twice as wide as in SP. The report says so for
-  every shader that uses this value, 78 of them in the corpus.
+  every shader that uses this value, 293 of them in the corpus.
 
 These are `Unsupported`: geometry shaders, hull control point phases, computed indices
-near a camera value, and passes with no free register for the eye. The corpus has none of them.
+near a camera value, and passes with no free register for the eye. Of these the corpus only has
+geometry shaders, in six assets.
 
 ### SPI to SP
 
@@ -200,6 +210,16 @@ def-use analysis (`ir/flow.rs`) decides which hold integers. Everything is `high
 bytecode does not say what the author wrote as `half`. That is slower than Unity's own
 output; how much has not been measured.
 
+**Keywords.** Direct3D picks a variant for each stage by itself, so Unity leaves out of a stage the
+keywords it does not use. A linked GLES program needs those of both stages. As Unity does, we link a
+vertex and a fragment variant if Direct3D would use exactly these two for the keywords they have
+between them. If a variant ends up in no program, the shader is refused, because something would
+then look different without a warning. That does not happen in the corpus.
+
+We compared the result with Unity's Quest bundle of the map above, after taking the geometry shaders
+and 3D textures out of its PC bundle, which cannot be converted otherwise. 89 of its 90 passes get
+the same sets of keywords. The other has no programs in Unity's.
+
 **Clip space.** On D3D11, Unity draws into textures upside down with reversed depth, and
 sets `_ProjectionParams.x` to -1. Authors' code and Unity's macros can compile that into
 the way they find screen positions. So:
@@ -231,7 +251,8 @@ falls back to `STEREO_INSTANCING_ON` variants if they do not read stereo or inst
 inputs, and notes that in the report.
 
 These are `Unsupported`: geometry shaders, ray tracing shaders, non-triangular or
-side-effecting tessellation, and shaders whose version precedes 201708220.
+side-effecting tessellation, keywords that a tessellation stage has and the vertex stage lacks, the
+opcode `bfi`, and shaders whose version precedes 201708220.
 
 ### GLSL ES to IR
 
@@ -295,8 +316,8 @@ In the Quest original, rounding can make some pixels of the right eye use the le
 
 **Main light shadows are left out**, for the same reason as in the other direction.
 
-These are `Unsupported`: shaders from Unity 2021 or later, because no Quest reference shows
-what theirs hold, and stages other than vertex and pixel.
+These are `Unsupported`: shaders from Unity 2021 or later, and stages other than vertex and
+pixel. The first can now be written and checked, because the corpus has five such bundles.
 
 ### BiRP to URP
 

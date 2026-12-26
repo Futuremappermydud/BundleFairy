@@ -11,7 +11,8 @@ use crate::shader_object::{integer, set_integer};
 
 const TEXTURE_2D: i32 = 28;
 const CUBEMAP: i32 = 89;
-/// Texture classes that no asset seen so far has.
+/// 3D textures, texture arrays and cube map arrays. Some map bundles have the
+/// first two.
 const OTHER_TEXTURES: [i32; 3] = [117, 187, 188];
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;

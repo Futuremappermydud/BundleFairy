@@ -1,242 +1,276 @@
 # Corpus and findings
 
-`corpus/manifest.toml` pins 68 BeatMods sabers by id and MD5: 14 linked PC/Quest
-pairs (all CC0) and 40 randomly chosen PC sabers. Files are downloaded, not
-committed.
+`corpus/manifest.toml` pins 202 assets by id and checksum. `cargo xtask corpus fetch` downloads
+them (670 MB). They are never committed.
 
-Measured on 2026-12-23:
+| Kind | Assets | Uploaded | Unity |
+| --- | --- | --- | --- |
+| Sabers, `.saber` | 107 | 2018 to 2024, 2026 | 2017.2 to 2019.4, 2021.3, 6000.0 |
+| Sabers, `.whacker` | 14 | 2026 | 2019.3, for PC and Quest |
+| Notes, `.bloq` | 21 | 2020 to 2024, 2026 | 2018.1, 2018.4, 2019.3 |
+| Platforms, `.plat` | 25 | 2018 to 2024 | 2017.3 to 2019.3 |
+| Avatars, `.avatar` | 18 | 2018 to 2021, 2023, 2024 | 2017.3 to 2019.3 |
+| Vivify map bundles | 17, from 6 maps | 2025, 2026 | 2019.4 and 2021.3 for PC, 2021.3 for Quest |
 
-**Catalogue (2,214 verified sabers)**
+Everything here was measured on 2026-12-25 unless it says otherwise. Nothing has been tested in the
+game or on a headset.
 
-- 2,198 `.saber` and 16 `.whacker`
-- Of the `.saber` files, 2,184 are labelled `birp_sp` and 14 `birp_spi`
-- None are labelled `urp_u6`
-- 2,161 `.saber` files point to ModelSaber's "unknown license" page; one is
-  CC BY-NC-ND
+## Where the assets come from
 
-**Pinned files**
+**BeatMods** has everything but the map bundles.
 
-- Unity versions run from 2017.3.0f3 to 6000.0.40f1. In the random sample, 25 of 40
-  are 2018.1.6f1.
-- All PC shaders are D3D11. All Quest shaders are GLES3 and list
-  `STEREO_MULTIVIEW_ON`.
-- All 14 paired `.whacker` files hold both a PC and an Android bundle. Shaders in
-  those PC bundles list no stereo keywords.
-- The random sample uses 69 distinct shader names, so a replacement table alone
-  will not cover the catalogue.
-- PC textures are mostly DXT1 and DXT5. Quest textures are mostly ETC and ETC2.
+- 14 sabers are linked to a `.whacker` of the same saber. All 28 files are CC0.
+- 40 sabers were picked at random.
+- 117 assets (53 sabers, 21 notes, 25 platforms, 18 avatars) were picked by a rule, to cover as
+  many Unity versions and years as possible. Only verified assets count, without an NSFW tag or a
+  placeholder date. In the order of their MD5, take two sabers and one of each other kind for
+  every Unity `major.minor`, then go on to 12 sabers and four of each other kind for every year.
+  Take at most one per uploader, kind and year, except from "ModelSaber Importer", which holds
+  many people's work. One is CC0; the other 116 have the licence `custom`.
 
-**Serialized files** (82, one per bundle, holding 15,595 objects)
+**LunarRepo** (`https://repo.totalbs.dev`) is where Vivify gets bundles by default. The 17 here
+belong to 6 of its 15 maps, chosen by hand. It states no licences, and its terms forbid data
+mining, so do not mirror it. A bundle's id is the CRC of its unpacked contents, which is what a
+map's `Info.dat` lists.
 
-- Formats are 17 (27 files), 21 (49) and 22 (6). All are little-endian and have
-  type trees. Formats 18 to 20, big-endian files and files without type trees are
-  tested only with synthetic bytes.
-- Unity 6000.0 aligns objects to 16 bytes. Every older version here uses 8, including
-  2021.3, which has the same format number.
+Verified assets on BeatMods by year of upload. No upload is dated 2025, and three avatars with a
+placeholder date are left out:
+
+| | 2018 | 2019 | 2020 | 2021 | 2022 | 2023 | 2024 | 2026 | All |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `.saber` | 21 | 716 | 399 | 440 | 269 | 225 | 91 | 37 | 2,198 |
+| Notes | | | 118 | 40 | 6 | 7 | 5 | 1 | 177 |
+| Platforms | 3 | 105 | 30 | 31 | 23 | 12 | 18 | | 222 |
+| Avatars | 12 | 337 | 46 | 59 | | 2 | 4 | | 460 |
+
+- The PC sabers come from 49 exact Unity versions, but 2018.1.6f1 made 1,392 of them (63%).
+- There are 16 `.whacker` files, all sabers. Nothing else has a Quest version, and there are no
+  walls or health bars.
+- Of the `.saber` files, 14 are labelled `birp_spi`, the rest `birp_sp`. None is `urp_u6`.
+
+## What the files hold
+
+**Serialized files.** The 202 assets hold 216, one per bundle, with 118,649 objects. All read back
+equal after being written.
+
+- Formats are 17 (101 files), 21 (103) and 22 (12), from 27 exact Unity versions. All are
+  little-endian and have type trees. Formats 18 to 20, big-endian files and files without type
+  trees are tested only with synthetic bytes.
+- Unity 6000.0 aligns objects to 16 bytes. Every older version here uses 8, including 2021.3,
+  which has the same format number.
 - Object data is not stored in table order, which is by path id.
-- No object uses managed references (`SerializeReference`), so reading one through
-  its type tree is `Unsupported`. Its raw bytes are still kept.
+- In type trees from Unity 2021.3, a name can point into the middle of a common string.
+- No object uses managed references (`SerializeReference`), so reading one through its type tree
+  is `Unsupported`. Its raw bytes are still kept.
 
-**PC shader programs**
+**Other kinds than sabers** have one prefab, as sabers do. Its name and its main script are what a
+mod looks for:
 
-The PC bundles hold 8,693 D3D11 programs, of which 1,151 are unique by container.
-All 1,151 decode and re-encode exactly, including their checksums.
+| Kind | Prefab | Scripts |
+| --- | --- | --- |
+| Notes | `_customnote` | `NoteDescriptor` in all 21, `DisableNoteColorOnGameobject` in 11 |
+| Platforms | `_customplatform` | `CustomPlatform` in all 25, `TubeLight` in 11, `TrackMirror` and `TrackRings` in 4 each |
+| Avatars | `_customavatar` | `AvatarDescriptor` in all 18, `VRIK` in 14, `DynamicBone` in 11 |
+
+Vivify bundles have any number of prefabs and materials, and no fixed names. Some hold 3D textures,
+texture arrays, fonts and video, which nothing else here has. Cameras and render textures are also
+in one saber (6568) and one platform (6781).
+
+**Graphics APIs.** PC bundles hold D3D11 programs, and in the two from Unity 2017.2 (5016, 5033)
+also some for a second API. Quest bundles hold GLES3 programs, and those from Unity 2021.3 Vulkan
+as well.
+
+### PC shader programs
+
+The 197 PC bundles hold 40,465 D3D11 programs in 1,214 shaders, of which 6,336 are unique by
+container. All 6,336 decode and re-encode exactly, including their checksums. Another 6 shaders,
+in 5016 and 5033, have a program format older than any we read (201609010), and 3 have no programs.
 
 | Stage | SM 4.0 | SM 5.0 |
 | --- | --- | --- |
-| Vertex | 497 | 59 |
-| Pixel | 488 | 79 |
-| Hull | | 6 |
-| Domain | | 22 |
+| Vertex | 1,608 | 333 |
+| Pixel | 1,894 | 2,405 |
+| Hull | | 14 |
+| Domain | | 50 |
+| Geometry | 20 | 12 |
 
-There are no geometry or compute programs. The counts below are unique programs.
+The counts below are unique programs. `cargo xtask dxbc` prints them.
 
-- **Opcodes:** 54 distinct, not counting declarations. `mad`, `mul`, `add`, `mov`
-  and `dp3` are the most used. 245 programs branch and 72 loop.
-- **Rare opcodes** (12 programs or fewer): `ld_structured`, `imul`, `itof`, `utof`,
-  `rcp`, `ubfe`, `round_pi`, `round_ne`, `break`, `sample_b` and the hull phases.
-- **Textures:** 471 programs declare a 2D texture, 224 a 3D texture and 150 a cube
-  map. None declares a texture array or multisampled texture. 12 read a structured
-  buffer.
-- **Texture access:** only `sample`, `sample_l`, `sample_b` and `sample_c_lz`.
-- **Stereo:** Unity's metadata lists a stereo constant buffer for 413 programs: 280
-  vertex, 119 pixel and 14 hull or domain.
-- **Instancing:** 62 programs read the instance id, and 43 of those also use a
-  stereo buffer. 35 already write the render target array index from the vertex
-  shader, as SPI needs.
-- **Constant buffers:** 427 programs compute an index into one.
+- **Opcodes:** 79 distinct, not counting declarations. `mul`, `mad`, `add`, `mov` and `dp3` are
+  the most used. 3,133 programs branch and 675 loop.
+- **Textures:** 3,902 programs declare a 2D texture, 2,903 a 3D texture, 1,753 a cube map and 166 a
+  texture array. None declares a multisampled texture. 18 read a structured buffer.
+- **Stereo and instancing:** 493 programs read the instance id. 339 write the render target array
+  index, as SPI needs.
+- **Constant buffers:** 3,096 programs compute an index into one.
+- **Geometry shaders** are in 6 assets: an avatar (3940), a platform (6781) and four map bundles.
 
-`cargo xtask dxbc` prints all of these except the stereo count, which needs Unity's
-metadata.
+## What converts
 
-**Loading in Unity**
+178 of the 202 assets convert to every target.
 
-Measured with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor on
-macOS (Metal). The 68 files hold 82 bundles.
+| Kind | SPI | Quest | PC URP | Quest URP |
+| --- | --- | --- | --- | --- |
+| `.saber` | 105 of 107 | 105 | 104 | 104 |
+| `.whacker` | 14 of 14 | 14 | 14 | 14 |
+| Notes | 21 of 21 | 19 | 21 | 19 |
+| Platforms | 24 of 25 | 23 | 21 | 21 |
+| Avatars | 17 of 18 | 16 | 17 | 16 |
+| Vivify, PC | 10 of 12 | 6 | 7 | 4 |
+| Vivify, Quest | 0 of 5 | 5, unchanged | 0 | 0 |
 
-| Unity version | Windows | Android |
+What converts to SPI also converts from there to SP, except two map bundles with geometry shaders
+(1446668609, 2608972127). An asset that is already made for a target comes back unchanged.
+
+The other 24 are refused for at least one target. The manifest lists each refusal with the first
+reason found, and `cargo xtask corpus` fails if one changes. The 3D textures and the texture array
+below come after another reason, and were found by looking for them.
+
+| Reason | Assets | Targets |
 | --- | --- | --- |
-| 2017.3.0f3 | 1 of 1 | |
-| 2018.1.6f1 | 25 of 25 | |
-| 2018.4.14f1 | 1 of 1 | |
-| 2019.3.1f1 | 1 of 1 | |
-| 2019.3.2f1 | 1 of 1 | |
-| 2019.3.15f1 | 33 of 33 | 14 of 14 |
-| 2021.3.16f1 | 5 of 5 | |
-| 6000.0.40f1 | 1 of 1 | |
+| Geometry shaders | 3940, 6781 and the PC bundles of maps 43999 and 43a4b | Quest, the other PC stereo mode, and PC URP from SP |
+| 3D textures | the PC bundles of map 43999 | Quest |
+| Quest shaders from Unity 2021 or later | the five Quest map bundles | PC |
+| Several graphics APIs, and program format 201609010 | 5016, 5033 | all but SP, which they are |
+| Several graphics APIs | the five Quest map bundles | Quest URP |
+| Crunched DXT5 textures (format 29) | 5443, 6316 | Quest |
+| BC4 textures (format 26) | 5610 | Quest |
+| The `bfi` instruction, and a texture array | both PC bundles of map 51304 | Quest |
+| More than the default 1 GiB once unpacked | 5985 | Quest |
+| More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151, 5577 and three map bundles | URP |
 
-- All 82 load, and their saber prefabs instantiate, with no errors logged. This does
-  not show that they render.
-- Two bundles (4388 and 5656) log a warning that a texture wrap mode is not supported
-  on this GPU.
-- All 82 have missing scripts, as expected without game code.
-- No shader runs its own code here. Of 409 shaders in the bundles, 98 count as
-  supported, and all 98 name a fallback.
+**Notes, platforms and avatars become a bare Android bundle.** Their shaders, textures and meshes
+are converted, but their scripts stay those of the PC mods, so no Quest mod is known to load them.
+Only sabers get a package that one reads, `.whacker`. For notes, Qosmetics has a similar one,
+[`.cyoob`](https://github.com/Qosmetics/UnityProject/wiki/Layout), but the corpus has no example.
 
-**Converting to single-pass instanced**
+**A Vivify map cannot be converted as an archive.** Its `Info.dat` lists the CRC of each bundle, and
+Vivify refuses one that does not match. Convert a bundle by itself and update `Info.dat`. That gives
+the map another hash, because [SongCore](https://github.com/Kylemc1413/SongCore) computes it from
+`Info.dat` and the difficulty files.
 
-All 68 files convert to `pc-birp-spi`. Of their 329 PC shaders:
+## Loading in Unity
 
-| Shaders | Result |
-| --- | --- |
-| 220 | translated from their SP variants |
-| 78 | translated from single-eye variants, having no stereo ones |
-| 29 | already SPI (Unity 2021.3 and 6000.0), unchanged |
-| 2 | no programs, unchanged |
+Measured with the [Unity harness](../harness/README.md) in the 6000.4.7f1 editor on macOS (Metal).
 
-- **Images:** the 298 translated shaders have 1,282 distinct variants. Drawn with D3D11
-  (D3DMetal) and made-up inputs, all 1,282 match the original in both eyes to within
-  0.1%, and in every one the two eyes differ. See the
-  [harness](../harness/README.md) for what that leaves out.
-- **Double-wide originals:** 1,090 of the 1,282 also match when the originals share one
-  wide target as in SP. The other 192 all work with screen positions, and the report
-  notes each of their shaders.
-- **Unity:** all 68 Windows bundles load and instantiate in the editor with no errors.
-  Only the 298 translated shaders changed.
-- **Not tested:** the game, a headset, or any Unity player drawing in SPI.
+- **Originals:** all 216 bundles load, and every prefab in them can be instantiated.
+- **Rewritten copies:** all 216 match their originals, both with LZ4 and without compression.
+- **Converted bundles:** all 1,530 load, and every prefab in them can be instantiated: 191 for SPI,
+  189 for SP, 302 for Quest, 354 from Quest back to PC, 198 for PC URP and 296 for Quest URP.
+- **Logged errors:** seven originals log errors: a platform (6781) and six map bundles. No converted
+  bundle logs one that its original does not.
 
-**Converting to single-pass**
+This does not show that they render. No shader runs its own code there, and scripts are missing,
+as expected without game code.
 
-- **Round trip (SP → SPI → SP):** all 966 distinct variants drawn with D3D11 (`cargo xtask render single-pass`)
-  match Unity's SP originals in both eyes.
-- **Unity-made SPI shaders (29 in Unity 2021.3 and 6000.0):** all 29 convert to `pc-birp-sp`.
-  Of 136 distinct variants drawn against the SPI originals slice by slice, 127 match in both eyes.
-  The 9 that differ are `BeatSaber/Unlit Glow` (1 variant, eye 1 empty) and
-  `Just_Ashtin_/FresnelAdvanced` (8 variants, eye 1 empty and eye 0 overdrawn) in `7919-0.bundle`,
-  whose Unity-compiled SPI vertex shaders do not output `SV_RenderTargetArrayIndex`.
-- **Extra `birp_spi` survey files (14):** 13 convert to `pc-birp-sp` (including `7930` and `7892`,
-  which use `bfi` and direct `and` writes to the eye output). `8155` (`Custom/rsih saber mat`) is
-  `Unsupported` because it uses an unshifted `iadd` on the raw instance id.
+## Images
 
-**PC/Quest pairs**
+Every distinct variant is drawn with made-up inputs before and after the conversion. See the
+[harness](../harness/README.md) for the rules and for what this leaves out.
 
-The two halves of all 14 pairs have the same objects, path ids and type trees. They
-differ only in shaders, textures, the bundle's name and the build target.
+| Conversion | Compared with | Variants | Match | Unstable | Other |
+| --- | --- | --- | --- | --- | --- |
+| SP or one eye to SPI | the original | 4,252 | 4,202 | 20 | 30 as Unity's |
+| SP to SPI and back | the original | 3,886 | 3,886 | | |
+| Unity's own SPI to SP | the original | 1,825 | 1,777 | 19 | 29 as Unity's |
+| PC to Quest | the PC original | 1,600 | 1,577 | 21 | 2 listed |
+| Quest to SPI | the Quest version | 1,476 | 1,452 | 21 | 3 listed |
+| Quest to SP | the Quest version | 1,476 | 1,452 | 21 | 3 listed |
+| Quest to PC, one eye | the Quest version | 1,474 | 1,451 | 21 | 2 listed |
+| PC to Quest and back to SPI | the PC original | 1,426 | 1,398 | 28 | |
 
-- Unity turned DXT1 into ETC (34) and DXT5 into ETC2 RGBA8 (47), and left RGBA32 alone.
+- **Unstable** variants differ, but so does the original from itself when its settings change by
+  about as much as GPUs may round. In the first and third row that is at most 5 of some 9,000
+  pixels.
+- **As Unity's:** map 512ae has a PC bundle for SP and one for SPI, both made by Unity. In some
+  variants of its Poiyomi shaders those two differ in 1 to 3 pixels, by up to 0.01. There ours looks
+  exactly like the one Unity made for the same mode.
+- **There and back** is the strictest test of the Quest translations, because one renderer draws
+  both versions. In 1,366 variants no pixel differs by more than 0.001, and in 32 fewer than 2% do.
+  The other 28 are the `StarNest` fractals (3976, 5656), by up to 0.05, and `NoteSimple` (7910),
+  which hides pixels by noise.
+- **Listed** in the code are two fractals and one variant of `FresnelAdvanced` (7949), whose Quest
+  original picks the wrong eye for some pixels. The fractals are drawn differently by the two
+  renderers. There and back, no pixel of `Custom/Fractal` (3976) differs by more than 0.001, and
+  none of this pass of `StarNest` (5656) by more than 0.01.
+- **Left out:** 23 of Unity's own SPI variants (in 7919, 7928, 7976, 8122 and two map bundles) never
+  say which eye they draw, so they draw both into the left one's image. For Quest, 1,370 variants
+  with screen-space shadows are not drawn (counting duplicates), because Quest has none and we drop
+  them on purpose.
+- **Unity's Quest shaders** exist for 126 of the 1,577 variants that match the PC original. Unity's
+  match it in 107 and differ in 19. In no variant does Unity's match and ours not.
+- **Double-wide originals:** above, each eye of an SP original has its own screen and grab textures.
+  In the game they are halves of one. Drawn like that, 245 variants of 49 shaders look different,
+  because their patterns or distortion depend on screen positions. The conversion report warns about
+  each of the 49.
+- **URP** output has not been drawn.
+
+## PC/Quest pairs
+
+The two halves of all 14 pairs have the same objects, path ids and type trees. They differ only in
+shaders, textures, the bundle's name and the build target.
+
+- Unity turned 183 of the 184 DXT1 textures into ETC (34) and one into RGB24 (7885). All 23 DXT5
+  ones became ETC2 RGBA8 (47), and the 3 in RGBA32 stayed as they are.
 - Every Quest shader has three copies of each variant, one for each hardware tier.
-- PC variants compiled for `SHADOWS_SCREEN` read a screen texture. The Quest ones read
-  the light's shadow map.
+- PC variants compiled for `SHADOWS_SCREEN` read a screen texture. The Quest ones read the light's
+  shadow map.
 
-**Converting to Quest**
+**To Quest.** The PC half was converted and compared with Unity's Quest half:
 
-All 68 files convert to `quest-birp-multiview`, 54 of them from `.saber` to `.whacker`
-(including 7061 via the tessellation fallback and 7919, 7928, 7940, 7976, 8122, 8167 from
-Unity 2021.3 or 6000.0).
-
-For the 14 pairs, the PC half was converted and compared with Unity's Quest half:
-
-- **Objects:** the 2,641 that are not shaders or textures are equal, apart from the
-  bundle's name and texture stream positions. Render state is equal in all 80 shaders.
+- **Objects:** the 2,641 that are not shaders or textures are equal, apart from the bundle's name
+  and texture stream positions. Render state is equal in all 80 shaders.
 - **Variants:** 8,610 are in both. We lack 96, all fragment programs in one pass of
   `BeatSaber/Uber` (7885 and 8121) for which Unity's version has no vertex programs.
-- **Textures:** 201 are at least as close to the PC original as Unity's. Nine are further
-  off, two of them by more than 1 dB: 49.1 against 52.1 dB, and 42.1 against 43.5 dB.
+- **Textures:** 201 are at least as close to the PC original as Unity's. Nine are further off, two
+  of them by more than 1 dB: 49.1 against 52.1 dB, and 42.1 against 43.5 dB.
 
-**Images:** all 68 files together have 608 distinct multiview variants (up from 562). Each
-was drawn with GLES and compared with the PC version drawn with D3D11, using made-up
-inputs:
+**To PC.** `cargo xtask corpus pc` takes the PC half away and makes it again from Unity's Quest
+half:
 
-| Variants | Result |
-| --- | --- |
-| 589 | match in both eyes (all 46 new variants match). Unity's version also matches for 103, does not for 15, and does not exist for 471. |
-| 8 | differ, but no more than Unity's: `Urki/NoteSimple`, which cuts pixels at a threshold |
-| 10 | differ, but so does the D3D11 version from itself when its settings move by 0.0002% and its image by a 256th of a pixel: `StarNest` (5656) |
-| 1 | differs for an unknown reason: `Custom/FusionIsRetarded` (4666), a ray-marched fractal, in 17% of its pixels |
+- **Objects:** every one that is not a shader or texture equals the one in Unity's PC half, apart
+  from the bundle's name.
+- **Textures:** 209 of 210 get the format Unity used. The other stays RGB24, where Unity has DXT1.
+  Compressing twice costs quality: 76 are within 1 dB of the Quest texture's distance to Unity's PC
+  one, 125 are 1 to 3 dB further and 9 more than that. One texture, in 7949 and 7977, falls below
+  30 dB: 28.3, where the Quest one has 29.5.
+- **Unity's own PC shaders:** 103 of 126 variants draw the same. The other 23 are in shaders whose
+  Quest version by Unity differs too, so an asset's own PC bundle is always kept.
 
-There is no variant where Unity's version matches and ours does not.
+Of the 183 assets without a Quest half, the 169 that convert to Quest go there and back. 163 make
+it. The other six are sabers from Unity 2021 or later.
 
-**Sabers to whackers:** 84 of the 86 trails in the 54 `.saber` files map to whacker trails.
-The other two (3968) are disabled by their author. 19 sabers have neither a description nor
-a cover image. One published whacker (7908) names a cover image it does not contain.
+## Sabers to whackers
 
-**Unity:** all 122 bundles in the 61 converted files load and instantiate in the editor
-with no errors. The Quest shaders do not run there.
+- **Trails:** 162 of the 171 in the 105 `.saber` files map to whacker trails. Of the others, six are
+  disabled by their author, two move with an animation and one is outside both sabers.
+- **Shared objects:** a trail's guide can hold a renderer of its own (7041), with another material
+  than the trail's. Such a guide stays as it is, and the trail gets a new one.
+- One published whacker (7908) names a cover image it does not contain.
 
-**Not tested:** a headset, the Quest game or its mods, and speed or memory use there. All
-Quest references are from Unity 2019.3, so nothing shows that a Quest player accepts
-the output for older versions. No reference has a grab pass.
+## Reading and writing shader code
 
-**Parsing Quest GLSL ES**
+- **GLSL ES:** 3,130 of the 3,154 distinct GLES programs are read, of which 1,537 are multiview. The
+  other 24 are refused, all from map bundles: 10 for the name of a fragment output, 8 with a
+  geometry stage, 4 that insert bits and 2 with an array of an unusual type. After being written
+  again, 3,127 of the 3,130 match in the GLES renderer. Three never draw anything.
+- **DXBC:** `render emit` reads all 6,861 distinct pairs of a vertex and a pixel program, writes
+  them again and draws both. 4,880 can be written. Most others use `bfi` (1,716) or already pick the
+  output slice (244). The single-eye ones are written for both stereo modes too, 2,474 for each:
 
-- `cargo xtask glsl` parses 306 of 306 distinct GLES3 programs from the 14 Android
-  bundles (154 multiview).
-- `cargo xtask render glsl` parses each program, writes it back with `glsl::write`, and
-  draws both with ANGLE on SwiftShader. 306 of 306 match in both eyes (0 clear in both
-  eyes, 0 differ, 0 draw errors).
+  | | Match | Unstable | Draw nothing | Differ |
+  | --- | --- | --- | --- | --- |
+  | One eye | 4,659 | 122 | 3 | 96 |
+  | SPI | 2,356 | 68 | 2 | 48 |
+  | SP | 2,346 | 67 | 2 | 59 |
 
-**Round-tripping IR to DXBC**
+- **What differs there:** Poiyomi shaders of map 512ae, in at most 4 pixels and by at most 0.01, and
+  for SP 11 more variants. These read a screen texture past the edge of their eye's half, where the
+  other eye's image begins. With textures that repeat and are the same for both eyes, all 11 match.
 
-`cargo xtask render emit` lowered 1,035 distinct D3D11 vertex and pixel pairs from the
-corpus (29 Unity 2021/6000 shader blobs excluded as version `202012090`) and re-emitted
-them through `emit`:
+## More sabers
 
-| Mode | Tried | Emitted | Accepted | Matched (0.1%) | Differed |
-| --- | --- | --- | --- | --- | --- |
-| `Mono` | 1,035 | 1,030 | 1,030 | 990 | 40 |
-| `Instanced` | 552 | 547 | 547 | 523 | 24 |
-| `SinglePass` | 552 | 547 | 547 | 517 | 30 |
-
-All 5 unemitted pairs in each mode are `7061 ossocore/DistortionFlow` (tessellation). No
-emitted pair was rejected or blank. All 40 `Mono` and 24 `Instanced` diffs are `5656
-All4thlulz/StarNest/2D Double Sided (ViewDir)` (32/16) and `8121 Urki/NoteSimple` (8/8).
-`SinglePass` has 6 additional diffs (`5319 BeatSaber/Standard`, `5656 Olanigan/IceBreak`,
-`5968 N5KK7/Grabpass :3`, `7257 Alasta/Refraction`) from packed screen textures compared
-against separate-eye originals.
-
-**Converting Quest to PC**
-
-`cargo xtask corpus pc` takes the PC half away from the 14 pairs and makes it again from
-Unity's Quest half. The other 54 files have no Quest half, so they go to Quest and back.
-
-- **Pairs:** all 14 convert to both `pc-birp-spi` and `pc-birp-sp`. Every object that is not a
-  shader or texture equals the one in Unity's PC half, apart from the bundle's name.
-- **The others:** 48 of 54 convert. The other six are from Unity 2021 or later.
-- **Textures:** 209 of 210 in the pairs get the format Unity used. The other stays RGB24, where
-  Unity has DXT1. Compressing twice costs quality: 76 are within 1 dB of the Quest texture's
-  distance to Unity's PC one, 125 are 1 to 3 dB further and 9 more than that. One texture, in
-  7949 and 7977, falls below 30 dB: 28.3, where the Quest one has 29.5.
-- **Unity:** all 124 converted bundles load and instantiate in the editor with no errors.
-- **Images:** drawn with D3D11 and compared with the GLES programs they came from
-  (`cargo xtask render pc`), by the same rule as above:
-
-| Variants | Mono | SPI | SP |
-| --- | --- | --- | --- |
-| match | 551 | 552 | 552 |
-| differ, but the shader is unstable (`StarNest`), or listed with a reason | 11 | 12 | 12 |
-| differ otherwise | 0 | 0 | 0 |
-
-The two that are listed are `FusionIsRetarded` (4666), unexplained in both directions, and
-one variant of `FresnelAdvanced` (7949), where the Quest original picks the wrong eye for some
-pixels. With rounding added to that original, 2 pixels of the right eye differ instead of 422.
-
-**Compared with Unity's own PC shaders** (`cargo xtask render pc unity`), 103 of 126 variants from
-the pairs draw the same. The other 23 are in shaders whose Quest version by Unity differs too.
-Quest shaders are not always the same as PC ones, so an asset's own PC bundle is always kept.
-
-**Sabers outside the corpus**
-
-254 more PC sabers from the BeatMods listing were converted, without drawing them:
+On 2026-12-23, 254 PC sabers that were not in the corpus then were converted, without drawing them:
 
 | Target | Converted | Refused |
 | --- | --- | --- |
@@ -244,4 +278,12 @@ Quest shaders are not always the same as PC ones, so an asset's own PC bundle is
 | `pc-birp-sp` | 253 | 8155 (unrecognised use of the instance id) |
 | `quest-birp-multiview` | 251 | 4829 (crunched texture), 5033 (old shader format), 5940 (geometry shader) |
 
-**Gaps:** no URP references, and only sabers have been examined.
+## Gaps
+
+- **Quest files of other kinds:** no `.cyoob` notes or `.box` walls, and no avatars or platforms
+  made for a Quest mod. BeatMods has none.
+- **URP:** no asset made by Unity for URP.
+- **Newer Unity:** only 7 of the 197 PC bundles are from Unity 2021 or later: six sabers and one
+  map bundle.
+- **References for older Unity versions on Quest:** Unity's own Quest shaders are from 2019.3 and
+  2021.3 only.
