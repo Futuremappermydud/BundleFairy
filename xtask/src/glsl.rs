@@ -17,9 +17,9 @@ const GLES_KINDS: [i64; 3] = [2, 3, 4];
 /// from Vivify maps.
 const REFUSED: [(&str, usize); 4] = [
     ("fragment output name", 12),
-    ("varying name gs_", 16),
+    ("tessellation and geometry stages in GLSL", 30),
     ("function declaration int_bitfieldInsert", 4),
-    ("local or global array type", 32),
+    ("local or global array type", 30),
 ];
 
 pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {

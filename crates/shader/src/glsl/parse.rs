@@ -43,6 +43,16 @@ pub fn parse(source: &str, limits: &Limits) -> Result<Parsed> {
     let budget =
         MAX_TOKENS.min(usize::try_from(limits.max_unpacked_bytes / 16).unwrap_or(usize::MAX));
     let tokens = lexer::lex(source, budget)?;
+    // Leaving these out would draw something else.
+    let more = tokens.windows(3).any(|t| {
+        matches!(t, [hash, ifdef, stage] if hash.text == "#" && ifdef.text == "ifdef"
+            && matches!(stage.text, "HULL" | "DOMAIN" | "GEOMETRY"))
+    });
+    if more {
+        return Err(Error::Unsupported(
+            "tessellation and geometry stages in GLSL".into(),
+        ));
+    }
     let vertex = preprocess::stage(&tokens, "VERTEX", budget)?;
     let fragment = preprocess::stage(&tokens, "FRAGMENT", budget)?;
     if vertex.version != fragment.version {
