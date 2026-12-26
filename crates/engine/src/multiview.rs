@@ -282,6 +282,15 @@ impl Output<'_> {
             ));
         }
 
+        // Image effects can use ordinary material names like _MainTex for
+        // the eye buffer. Use the author's stereo variant as evidence, never the
+        // name alone. Retain only the dimensions, not the second set of code.
+        let mut stereo = StereoTextures::default();
+        if !from_instanced {
+            for variant in self.variants(form, pass, "progFragment", true)? {
+                stereo.record(variant.group, variant.keywords, &variant.program.bindings);
+            }
+        }
         let mut names = Names::empty();
         let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
         let keyword = player.map(|(_, index)| *index);
@@ -293,6 +302,11 @@ impl Output<'_> {
                     .insert("shadows from the main light are left out");
             }
             let fragment = matching(source, &fragments)?;
+            let screens = stereo.screens(
+                fragment.group,
+                &fragment.keywords,
+                &fragment.program.bindings,
+            );
             let patch = if tessellated {
                 Some((matching(source, &hulls)?, matching(source, &domains)?))
             } else {
@@ -300,7 +314,7 @@ impl Output<'_> {
             };
             for multiview in [false, true] {
                 let (mut program, notes) =
-                    self.translate(source, fragment, patch, from_instanced, multiview)?;
+                    self.translate(source, fragment, patch, from_instanced, multiview, &screens)?;
                 program.keywords.clone_from(&vertex.program.keywords);
                 set_multiview(&mut program, multiview);
                 self.notes.extend(notes);
@@ -386,7 +400,8 @@ impl Output<'_> {
             }
             let mut program = self.source.resolve(pass, stage, &variant)?;
             if instanced {
-                let indices = array_mut(parsed.field_mut("m_KeywordIndices")?)?;
+                // 2019 splits global and local keywords. Instancing is global.
+                let indices = array_mut(parsed.field_mut(keyword_field(&parsed))?)?;
                 let mut words = words.iter();
                 indices.retain(|_| words.next().is_some_and(|word| word != INSTANCED));
                 program.keywords.retain(|word| word != INSTANCED);
@@ -452,6 +467,7 @@ impl Output<'_> {
         patch: Option<(&Variant, &Variant)>,
         from_instanced: bool,
         multiview: bool,
+        screens: &BTreeSet<&str>,
     ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
         let mut notes = BTreeSet::new();
         let mut sources = vec![&vertex.program, &fragment.program];
@@ -466,7 +482,8 @@ impl Output<'_> {
             }
             None => ir::lower(&stage_input(&vertex.program)?)?,
         };
-        let is_screen = |name: &str| is_screen_texture(name, self.grabbed, false);
+        let is_screen =
+            |name: &str| is_screen_texture(name, self.grabbed, false) || screens.contains(name);
         let mut modules = [vertex_module, ir::lower(&stage_input(&fragment.program)?)?];
         for module in &mut modules {
             if from_instanced {
@@ -482,6 +499,9 @@ impl Output<'_> {
             notes.insert("it distorts what is behind it, which has not been checked on Quest");
         }
         if multiview {
+            if !screens.is_empty() {
+                notes.insert("screen texture dimensions inferred from matching stereo variants");
+            }
             for module in &mut modules {
                 ir::multiview(module, &CAMERA, is_screen)?;
             }
@@ -510,6 +530,56 @@ impl Output<'_> {
         describe(&mut output, &linked, &sources)?;
         Ok((output, notes))
     }
+}
+
+/// Match by name because Unity can swap the resource slots between mono and
+/// stereo. A repeated variant must agree across tiers before we use it.
+#[derive(Default)]
+struct StereoTextures(BTreeMap<usize, BTreeMap<Vec<String>, BTreeSet<String>>>);
+
+impl StereoTextures {
+    fn record(&mut self, group: usize, keywords: Vec<String>, bindings: &[ShaderBinding]) {
+        let arrays: BTreeSet<_> = texture_names(bindings, TEXTURE_2D_ARRAY)
+            .map(str::to_owned)
+            .collect();
+        self.0
+            .entry(group)
+            .or_default()
+            .entry(keywords)
+            .and_modify(|known| known.retain(|name| arrays.contains(name)))
+            .or_insert(arrays);
+    }
+
+    fn screens<'a>(
+        &self,
+        group: usize,
+        keywords: &[String],
+        mono: &'a [ShaderBinding],
+    ) -> BTreeSet<&'a str> {
+        let Some(arrays) = self
+            .0
+            .get(&group)
+            .and_then(|variants| variants.get(keywords))
+        else {
+            return BTreeSet::new();
+        };
+        texture_names(mono, TEXTURE_2D)
+            .filter(|name| arrays.contains(*name))
+            .collect()
+    }
+}
+
+fn texture_names(bindings: &[ShaderBinding], wanted: i32) -> impl Iterator<Item = &str> {
+    bindings
+        .iter()
+        .filter_map(move |binding| match binding.kind {
+            ShaderBindingKind::Texture {
+                dimension,
+                multisampled: false,
+                ..
+            } if dimension == wanted => Some(binding.name.as_str()),
+            _ => None,
+        })
 }
 
 #[derive(Default)]
@@ -1086,4 +1156,65 @@ pub fn record(
         set_integer(requirements, old | MULTIVIEW_REQUIREMENTS)?;
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texture(name: &str, register: i32, dimension: i32, multisampled: bool) -> ShaderBinding {
+        ShaderBinding {
+            name: name.into(),
+            register,
+            kind: ShaderBindingKind::Texture {
+                dimension,
+                sampler: register,
+                multisampled,
+            },
+        }
+    }
+
+    #[test]
+    fn screen_evidence_follows_names_across_swapped_slots_only_for_matching_variant() {
+        let mono = [
+            texture("_MainTex", 0, 2, false),
+            texture("_SprTex", 1, 2, false),
+        ];
+        let pair = [
+            texture("_SprTex", 0, 2, false),
+            texture("_MainTex", 1, 5, false),
+        ];
+        let mut stereo = StereoTextures::default();
+        stereo.record(0, vec!["FX".into()], &pair);
+        assert_eq!(
+            stereo.screens(0, &["FX".into()], &mono),
+            BTreeSet::from(["_MainTex"])
+        );
+        assert!(stereo.screens(0, &[], &mono).is_empty());
+        assert!(stereo.screens(1, &["FX".into()], &mono).is_empty());
+        stereo.record(0, vec!["FX".into()], &mono);
+        assert!(stereo.screens(0, &["FX".into()], &mono).is_empty());
+    }
+
+    #[test]
+    fn screen_evidence_requires_non_multisampled_2d_to_array_transition() {
+        let mut stereo = StereoTextures::default();
+        stereo.record(
+            0,
+            vec![],
+            &[
+                texture("_A", 0, 5, true),
+                texture("_B", 1, 5, false),
+                texture("_C", 2, 5, false),
+                texture("_D", 3, 5, false),
+            ],
+        );
+        let mono = [
+            texture("_A", 0, 2, false),
+            texture("_B", 1, 2, true),
+            texture("_C", 2, 4, false),
+            texture("_D", 3, 5, false),
+        ];
+        assert!(stereo.screens(0, &[], &mono).is_empty());
+    }
 }
