@@ -3,6 +3,10 @@
 //! every position and remember two matches per hash, with bounded scratch space.
 
 const BUCKETS: usize = 1 << 14;
+// The position fits in 17 bits. Store part of the word in the remaining
+// bits to reject most collisions without a second read from the block.
+const POSITION_BITS: u32 = super::LZ4_BLOCK.ilog2();
+const POSITION_MASK: u32 = (1 << POSITION_BITS) - 1;
 
 pub(super) struct Search {
     recent: Vec<[u32; 2]>,
@@ -19,23 +23,27 @@ impl Search {
 
     /// Returns a complete raw LZ4 block only if it beats the current candidate.
     pub(super) fn smaller(&mut self, input: &[u8], limit: usize) -> Option<&[u8]> {
-        self.recent.fill([0; 2]);
+        let word = |at: usize| Some(u32::from_le_bytes(*input.get(at..)?.first_chunk()?));
+        let hash = |value: u32| (value.wrapping_mul(0x9e37_79b1) >> 18) as usize;
+        let tag = |key: u32| key << POSITION_BITS;
+        self.recent.fill([tag(word(0).unwrap_or_default()); 2]);
         self.output.clear();
         let mut start = 0;
         let mut pos = 1;
         // The last match must start at least 12 bytes from the end and
         // leave at least five literals for decoders that copy in wide loads.
         while pos + 12 <= input.len() {
-            let word = |at: usize| Some(u32::from_le_bytes(*input.get(at..)?.first_chunk()?));
-            let hash = |value: u32| (value.wrapping_mul(0x9e37_79b1) >> 18) as usize;
             let key = word(pos)?;
             let bucket = self.recent.get_mut(hash(key))?;
             let candidates = *bucket;
-            *bucket = [pos as u32, bucket[0]];
+            *bucket = [tag(key) | pos as u32, bucket[0]];
             let mut length = 0;
             let mut distance = 0;
-            for previous in candidates {
-                let previous = previous as usize;
+            for candidate in candidates {
+                if candidate & !POSITION_MASK != tag(key) {
+                    continue;
+                }
+                let previous = (candidate & POSITION_MASK) as usize;
                 let offset = pos - previous;
                 if offset > u16::MAX as usize || word(previous)? != key {
                     continue;
@@ -66,8 +74,9 @@ impl Search {
             pos += length;
             // Index the tail too, so an overlapping match can follow.
             for tail in pos - 3..pos {
-                let bucket = self.recent.get_mut(hash(word(tail)?))?;
-                *bucket = [tail as u32, bucket[0]];
+                let key = word(tail)?;
+                let bucket = self.recent.get_mut(hash(key))?;
+                *bucket = [tag(key) | tail as u32, bucket[0]];
             }
             start = pos;
         }

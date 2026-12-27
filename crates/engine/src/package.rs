@@ -1,7 +1,10 @@
 //! Makes `.whacker` archives: from a `.saber`, or from a `.whacker` that lacks
 //! its Quest bundle.
 
-use std::io::{Cursor, Write};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Write},
+};
 
 use bundle_fairy_core::{
     Error, Fidelity, Limits, Pipeline, Report, ReportEntry, Result, StereoMode,
@@ -36,7 +39,7 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
 
 /// Maps a saber to a whacker. Other assets stay bare bundles.
 pub fn to_quest(
-    mut bundle: Bundle,
+    bundle: Bundle,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
@@ -73,7 +76,7 @@ pub fn to_quest(
         rename(&mut file, &names[0], limits)?;
         mapped = Some((
             entry.path.clone(),
-            file.write()?,
+            file.write_parts()?,
             descriptor,
             thumbnail,
             names,
@@ -81,22 +84,16 @@ pub fn to_quest(
         break;
     }
     let Some((path, bytes, descriptor, thumbnail, [pc_name, android_name])) = mapped else {
-        return android::convert_bundle(bundle, None, pipeline, limits, report);
+        return Ok(android::convert_bundle(bundle, None, pipeline, limits, report)?.0);
     };
-    bundle.replace(&path, bytes)?;
-    let pc = bundle.into_bytes(Compression::Lz4)?;
-    let android = android::convert_bundle(
-        Bundle::parse(&pc, limits)?,
-        Some(&android_name),
-        pipeline,
-        limits,
-        report,
-    )?;
+    let pc = bundle.write_replacing(Compression::Lz4, BTreeMap::from([(path, bytes)]))?;
+    let checked = bundle.reparse(&pc, limits)?;
+    let (android, verified) =
+        android::convert_bundle(checked, Some(&android_name), pipeline, limits, report)?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
-    let capacity =
-        pc.len() + android.len() + manifest.len() + thumbnail.as_ref().map_or(0, Vec::len);
-    let mut output = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
+    // Verification is finished. Its unpacked bytes can now hold the ZIP.
+    let mut output = ZipWriter::new(Cursor::new(verified.into_buffer()));
     add(&mut output, &pc_name, &pc)?;
     drop(pc);
     add(&mut output, &android_name, &android)?;
@@ -132,6 +129,7 @@ pub fn add_android(
                 limits,
                 report,
             )
+            .map(|(bytes, _)| bytes)
         },
     )
 }

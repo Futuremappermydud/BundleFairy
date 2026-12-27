@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashSet};
 use bundle_fairy_core::{Error, Limits, Result};
 
 use crate::{
-    BuildTarget,
+    BuildTarget, FileParts,
     reader::Reader,
     type_tree::TypeTree,
     value::{Value, read_fields, read_value, write_value},
@@ -411,6 +411,18 @@ impl<'a> SerializedFile<'a> {
     }
 
     pub fn write(&self) -> Result<Vec<u8>> {
+        self.serialize(None)
+    }
+
+    /// Like [`Self::write`], keeping large unmodified objects in place.
+    pub fn write_parts(&self) -> Result<FileParts<'a>> {
+        let mut parts = FileParts::default();
+        let last = self.serialize(Some(&mut parts))?;
+        parts.push(Cow::Owned(last));
+        Ok(parts)
+    }
+
+    fn serialize(&self, mut parts: Option<&mut FileParts<'a>>) -> Result<Vec<u8>> {
         // The table precedes the payload. Compute offsets without building a
         // second copy of every mesh, texture and shader.
         let mut order: Vec<_> = self.objects.iter().enumerate().collect();
@@ -434,22 +446,37 @@ impl<'a> SerializedFile<'a> {
         out.bytes(self.data_gap.unwrap_or_default());
         out.align(self.data_align);
         let data_offset = out.out.len();
-        out.out.reserve_exact(size + self.tail.len());
+        let header = self.write_header(
+            metadata_size,
+            data_offset + size + self.tail.len(),
+            data_offset,
+        )?;
+        for (to, from) in out.out.iter_mut().zip(header) {
+            *to = from;
+        }
+        if parts.is_none() {
+            out.out.reserve_exact(size + self.tail.len());
+        }
         for (index, object) in order {
             out.bytes(object.gap.unwrap_or_default());
             if let Some(&start) = starts.get(index) {
-                out.out.resize(data_offset + start as usize, 0);
+                let written = parts.as_ref().map_or(0, |parts| parts.len());
+                out.out.resize(data_offset + start as usize - written, 0);
             }
-            out.bytes(&object.data);
+            // Coalesce small objects so the list stays short even for files
+            // with many tiny components.
+            if let Some(parts) = &mut parts
+                && let Cow::Borrowed(bytes) = object.data
+                && bytes.len() >= 16 * 1024
+            {
+                parts.push(Cow::Owned(std::mem::take(&mut out.out)));
+                parts.push(Cow::Borrowed(bytes));
+            } else {
+                out.bytes(&object.data);
+            }
         }
         out.bytes(self.tail);
-
-        let mut out = out.out;
-        let header = self.write_header(metadata_size, out.len(), data_offset)?;
-        for (to, from) in out.iter_mut().zip(header) {
-            *to = from;
-        }
-        Ok(out)
+        Ok(out.out)
     }
 
     fn write_metadata(&self, out: &mut EndianWriter, starts: &[u64]) -> Result<()> {
@@ -925,6 +952,31 @@ mod tests {
                 assert_eq!(parse(&input).unwrap().write().unwrap(), input);
             }
         }
+    }
+
+    #[test]
+    fn splitting_large_objects_keeps_offsets_padding_and_tail() {
+        let input = Sample {
+            align: 16,
+            junk: [b"x", b"gap", b"tail"],
+            ..SAMPLE
+        }
+        .build();
+        let mut file = parse(&input).unwrap();
+        file.replace_bytes(9, vec![47; 100_011]).unwrap();
+        file.replace_bytes(-5, vec![66; 80_033]).unwrap();
+        let input = file.write().unwrap();
+        let mut file = parse(&input).unwrap();
+        file.replace_bytes(1, vec![1; 35]).unwrap();
+        let chunks = file.write_parts().unwrap();
+        let pieces: Vec<_> = chunks.chunks().collect();
+        assert!(
+            pieces
+                .iter()
+                .any(|piece| std::ptr::eq(*piece, file.object(9).unwrap().data.as_ref()))
+        );
+        assert_eq!(pieces.concat(), file.write().unwrap());
+        assert_eq!(chunks.len(), file.write().unwrap().len());
     }
 
     #[test]

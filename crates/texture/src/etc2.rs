@@ -86,48 +86,43 @@ fn index_bit(pixel: usize) -> usize {
 }
 
 fn fit(pixels: &[(usize, Color); 8], base: Color) -> Half {
-    let mut best = Half {
-        error: i32::MAX,
-        table: 0,
-        indices: 0,
-    };
-    // The direction of the brightness change is independent of the
-    // modifier table. Compute it once, along with the index bit positions.
+    // Score all eight tables together. The sign of the brightness
+    // change is the same for every table. Only build the winning indices.
     let brightness = base.iter().sum::<i32>();
+    let mut errors = [0; 8];
     let samples = pixels.map(|(position, pixel)| {
         let difference = pixel.iter().sum::<i32>() - brightness;
-        (pixel, difference, 1u64 << index_bit(position))
-    });
-    for (table, [small, large]) in (0..).zip(MODIFIERS) {
-        let (mut error, mut indices) = (0, 0u64);
-        let threshold = 3 * (small + large);
-        for &(pixel, difference, bit) in &samples {
-            let is_large = 2 * difference.abs() > threshold;
-            let step = if is_large { large } else { small };
-            let step = if difference < 0 { -step } else { step };
-            error += distance(pixel, base.map(|channel| clamp(channel + step)));
-            if error >= best.error {
-                break;
-            }
-            if is_large {
-                indices |= bit;
-            }
-            if difference < 0 {
-                indices |= bit << 16;
-            }
-        }
-        if error < best.error {
-            best = Half {
-                error,
-                table,
-                indices,
+        for (error, [small, large]) in errors.iter_mut().zip(MODIFIERS) {
+            let step = if 2 * difference.abs() > 3 * (small + large) {
+                large
+            } else {
+                small
             };
-            if error == 0 {
-                break;
-            }
+            let step = if difference < 0 { -step } else { step };
+            *error += distance(pixel, base.map(|channel| clamp(channel + step)));
+        }
+        (difference, 1u64 << index_bit(position))
+    });
+    let (table, error) = errors
+        .into_iter()
+        .enumerate()
+        .min_by_key(|&(_, error)| error)
+        .unwrap_or_default();
+    let [small, large] = MODIFIERS.get(table).copied().unwrap_or_default();
+    let mut indices = 0;
+    for (difference, bit) in samples {
+        if 2 * difference.abs() > 3 * (small + large) {
+            indices |= bit;
+        }
+        if difference < 0 {
+            indices |= bit << 16;
         }
     }
-    best
+    Half {
+        error,
+        table: table as u64,
+        indices,
+    }
 }
 
 fn halves(pixels: &[Color; 16], flip: bool) -> Candidate {
@@ -207,25 +202,29 @@ fn refine(sum: Color, start: Color, levels: i32, expand: impl Fn(i32) -> i32) ->
         })
     });
     let spread = |r: i32, g: i32, b: i32| {
-        let mean = (r + g + b) / 3;
-        // Mostly hue, with a little weight on brightness.
-        let hue = (r - mean).pow(2) + (g - mean).pow(2) + (b - mean).pow(2);
+        let sum = r + g + b;
+        let mean = sum / 3;
+        let hue = r * r + g * g + b * b - mean * (2 * sum - 3 * mean);
         hue + mean * mean / 8
     };
-    let mut best = start;
-    let mut least = spread(reds[1].1, greens[1].1, blues[1].1);
-    // Keep the original order for ties, with the rounded colour first.
-    for (b, db) in blues {
-        for (g, dg) in greens {
-            for (r, dr) in reds {
-                let error = spread(dr, dg, db);
-                if error < least {
-                    (best, least) = ([r, g, b], error);
-                }
+    // Break ties with the rounded colour first, then in B, G, R order.
+    let mut least = spread(reds[1].1, greens[1].1, blues[1].1) << 5;
+    let mut index = 1;
+    for (_, db) in blues {
+        for (_, dg) in greens {
+            for (_, dr) in reds {
+                let score = (spread(dr, dg, db) << 5) | index;
+                least = least.min(score);
+                index += 1;
             }
         }
     }
-    best
+    if least & 31 == 0 {
+        return start;
+    }
+    let index = (least & 31) - 1;
+    [(r, index % 3), (g, index / 3 % 3), (b, index / 9)]
+        .map(|(channel, offset)| (channel + offset - 1).clamp(0, levels))
 }
 
 fn finish(bits: u64, first: Half, second: Half, flip: bool) -> Candidate {
@@ -341,29 +340,16 @@ fn planar_bits(corners: [Color; 3]) -> u64 {
 // Alpha
 
 pub fn encode_alpha(pixels: &[u8; 16]) -> [u8; 8] {
-    let pixels = pixels.map(i32::from);
-    let low = pixels.iter().copied().min().unwrap_or(0);
-    let high = pixels.iter().copied().max().unwrap_or(0);
+    let low = i32::from(pixels.iter().copied().min().unwrap_or(0));
+    let high = i32::from(pixels.iter().copied().max().unwrap_or(0));
     if low == high {
         // A multiplier of zero ignores the indices. Table 13 has an exact zero
         // for decoders that do not allow that.
         return alpha_block(low, 1, 13, [4; 16]).to_be_bytes();
     }
-    // DXT5 and BC4 blocks have at most eight distinct levels. Score
-    // each level once and choose pixel indices only for the winning table.
-    let mut counts = [(0, 0); 16];
-    for pixel in pixels {
-        for (value, count) in &mut counts {
-            if *count == 0 || pixel == *value {
-                *value = pixel;
-                *count += 1;
-                break;
-            }
-        }
-    }
     let mut best = i32::MAX;
     let mut winner = (0, 0, 0, [0; 8]);
-    for (table, modifiers) in (0u64..).zip(&ALPHA_MODIFIERS) {
+    'tables: for (table, modifiers) in (0u64..).zip(&ALPHA_MODIFIERS) {
         let least = modifiers[3];
         let most = modifiers[7];
         let nearest = (high - low + (most - least) / 2) / (most - least);
@@ -371,31 +357,31 @@ pub fn encode_alpha(pixels: &[u8; 16]) -> [u8; 8] {
             let center = (low + high - (most + least) * multiplier) / 2;
             for base in [center, center - 1, center + 1] {
                 let base = clamp(base);
-                let levels = modifiers.map(|step| clamp(base + step * multiplier));
-                let mut error = 0;
-                for &(pixel, count) in &counts {
-                    if count == 0 || error >= best {
-                        break;
+                let levels = modifiers.map(|step| clamp(base + step * multiplier) as u8);
+                // Compute the distance to the nearest level for all 16
+                // pixels together. Widen only when squaring the errors.
+                let mut diffs = [255u8; 16];
+                for level in levels {
+                    for (diff, &pixel) in diffs.iter_mut().zip(pixels) {
+                        *diff = (*diff).min(pixel.abs_diff(level));
                     }
-                    let distances = levels.map(|value| (value - pixel).abs());
-                    let nearest = distances.into_iter().min().unwrap_or_default();
-                    error += count * nearest * nearest;
                 }
+                let error: i32 = diffs.into_iter().map(|x| i32::from(x).pow(2)).sum();
                 if error < best {
                     best = error;
                     winner = (base, multiplier, table, levels);
+                    if error == 0 {
+                        break 'tables;
+                    }
                 }
             }
-        }
-        if best == 0 {
-            break;
         }
     }
     let (base, multiplier, table, levels) = winner;
     let indices = pixels.map(|pixel| {
         let choices = levels.into_iter().zip(0u64..);
         choices
-            .min_by_key(|(value, _)| (value - pixel).abs())
+            .min_by_key(|(value, _)| value.abs_diff(pixel))
             .unwrap_or_default()
             .1
     });

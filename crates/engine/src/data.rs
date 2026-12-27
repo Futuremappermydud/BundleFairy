@@ -1,11 +1,11 @@
 //! Moves everything but shaders between Windows and Android: textures, and the
 //! resource files that hold them, sounds and videos.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
 use bundle_fairy_texture::{Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, uncrunch};
-use bundle_fairy_unity::{Bundle, SerializedFile, Value};
+use bundle_fairy_unity::{Bundle, FileParts, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
 
@@ -74,23 +74,25 @@ pub fn check(
 
 /// Resource files built again, as their contents move when sizes change.
 #[derive(Default)]
-pub struct Resources {
-    pub files: BTreeMap<String, Vec<u8>>,
+pub struct Resources<'a> {
+    pub files: BTreeMap<String, FileParts<'a>>,
     total: u64,
 }
 
-impl Resources {
+impl<'a> Resources<'a> {
     /// Returns the offset of the data in the new file.
-    fn push(&mut self, path: &str, data: &[u8], limits: &Limits) -> Result<u64> {
+    fn push(&mut self, path: &str, data: Cow<'a, [u8]>, limits: &Limits) -> Result<u64> {
         let file = self.files.entry(path.to_owned()).or_default();
         // Several objects may share data, so the input's size is no bound.
         self.total = self
             .total
             .saturating_add((data.len() + RESOURCE_ALIGN) as u64);
         limits.check_unpacked(self.total)?;
-        file.resize(file.len().next_multiple_of(RESOURCE_ALIGN), 0);
+        let padding = file.len().next_multiple_of(RESOURCE_ALIGN) - file.len();
+        let zeros = [0; RESOURCE_ALIGN].get(..padding).unwrap_or_default();
+        file.push(Cow::Borrowed(zeros));
         let offset = file.len() as u64;
-        file.extend_from_slice(data);
+        file.push(data);
         Ok(offset)
     }
 }
@@ -167,10 +169,10 @@ impl Stream {
 
 /// Converts textures for `target`, and moves everything else that is in the
 /// same files. `name` replaces the name that the bundle gives itself.
-pub fn convert(
+pub fn convert<'a>(
     file: &mut SerializedFile,
-    bundle: &Bundle,
-    resources: &mut Resources,
+    bundle: &'a Bundle,
+    resources: &mut Resources<'a>,
     name: Option<&str>,
     target: Platform,
     limits: &Limits,
@@ -255,7 +257,8 @@ pub fn convert(
         }
         let data = converted.map(|item| item.data);
         if let (Some(stream), Some(old)) = (&stream, streamed) {
-            let data = data.as_deref().unwrap_or(old);
+            let data = data.map_or(Cow::Borrowed(old), Cow::Owned);
+            let length = data.len();
             let offset = resources.push(&stream.path, data, limits)?;
             if !edit {
                 if offset == stream.offset {
@@ -268,7 +271,7 @@ pub fn convert(
             let too_large = |_| Error::Unsupported("resource file is too large".into());
             let offset = i64::try_from(offset).map_err(too_large)?;
             set_integer(place.field_mut(offset_name)?, offset)?;
-            let size = i64::try_from(data.len()).map_err(too_large)?;
+            let size = i64::try_from(length).map_err(too_large)?;
             set_integer(place.field_mut(size_name)?, size)?;
             changed = true;
         } else if let Some(data) = data {

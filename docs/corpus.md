@@ -188,6 +188,20 @@ mesh into a tree of values used to exceed that limit. Reading just the resource 
 checking the other data in place avoids the expansion. Its two new Quest results are excluded
 from the comparison. The selected fields matched a full decode across all 118,649 objects.
 
+Later that day we compared commit 45dd050 with the change after it, which reuses buffers, borrows
+unchanged data and encodes ETC2 faster. All 1,060 pairs of the 212 assets and five profiles gave
+the same result: 994 equal outputs and reports, and 66 equal refusals. So the revision stays 7.
+
+| Profile | Highest peak RSS | Median peak RSS | Time |
+| --- | ---: | ---: | ---: |
+| `pc-birp-spi` | 482 → 319 MiB | 21.2 → 18.2 MiB | 9.5 → 9.0 s |
+| `quest-birp-multiview` | 659 → 437 MiB | 33.6 → 26.1 MiB | 23.2 → 20.2 s |
+
+Memory is of every asset that converts, 203 for PC and 204 for Quest. It rose for 37 of those 407
+conversions, by at most 3.2 MiB. Time is the total of one run for every fourth asset by size, 48 for
+PC and 49 for Quest, so small differences mean little. The old and new texture encoders also gave
+equal results for 33 million blocks of random textures, in all 13 formats, to both ETC2 and DXT.
+
 Measured separately on the 216 original bundles, rewriting with denser LZ4 reduced the total
 from 1,244 MB to 1,167 MB (6.2%). Of those rewrites, 212 shrank and four were the same size.
 The originals together were only 653 MB. Changing a bundle from LZMA to independently
@@ -216,8 +230,8 @@ Measured on 2026-12-26 with the [Unity harness](../harness/README.md) in the 600
 on macOS (Metal).
 
 - **Originals:** all 226 bundles load, and every prefab in them can be instantiated.
-- **Rewritten copies:** the 216 of 2026-12-25, before the maps from BeatSaver were added, match their
-  originals, both with LZ4 and without compression.
+- **Rewritten copies:** all 226 match their originals, both with LZ4 and without compression. One
+  original (4297) logged a warning about the Mac's audio device in one run, and matched when repeated.
 - **Converted bundles:** all 1,548 made from those 216 load, and all 2,198 prefabs in them can be
   instantiated: 191 for SPI, 189 for SP, 306 for Quest, 362 from Quest back to PC, 199 for PC URP and
   301 for Quest URP. This counts both halves of each archive.

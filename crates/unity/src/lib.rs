@@ -9,7 +9,7 @@ mod type_tree;
 mod value;
 mod wire;
 
-pub use bundle::{Bundle, BundleFile, Compression};
+pub use bundle::{Bundle, BundleFile, Compression, FileParts};
 pub use serialized::{BuildTarget, SerializedHeader};
 pub use serialized_file::{
     External, Object, RefTypeName, ScriptType, SerializedFile, SerializedType,

@@ -56,12 +56,15 @@ load everywhere, it becomes a profile field.
 5. **Map the format,** such as saber descriptors and trails to `.whacker` metadata.
 6. **Write** the bundle, read it back, and check it before returning.
 
-When the input is a bare bundle the engine keeps it unpacked from identification through
-conversion. To check resource references it reads just the relevant fields. It still walks
-the rest of each object, skipping fixed-size arrays in one checked read when the type tree
-proves their size and alignment. Texture conversion checks all faces and mips for alpha
-before encoding a block at a time. It keeps at most 4,096 source block references and their
-output offsets to reuse repeated encodings.
+A bundle stays unpacked from identification through conversion, also inside a ZIP if it is already
+for the target's platform. The writer takes unchanged resources and large unchanged objects straight
+from the unpacked source as it compresses. Reading the result back reuses the source's buffer.
+
+To check resource references the engine reads just the relevant fields. It still walks the rest of
+each object, skipping fixed-size arrays in one checked read when the type tree proves their size
+and alignment. Texture conversion checks all faces and mips for alpha before encoding a block at a
+time. A cache of at most 32,768 block positions per texture lets it copy the encodings of repeated
+blocks. For DXT3 and DXT5 to ETC2, colour and alpha are cached apart, with 16,384 positions each.
 
 The writer tries a second LZ4 encoding for moderately compressible chunks of bare bundles
 and keeps the smaller block. Bundles inside a ZIP use the fast encoder alone because

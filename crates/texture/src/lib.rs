@@ -6,7 +6,7 @@ mod bc;
 mod crunch;
 mod etc2;
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 use bundle_fairy_core::{Error, Limits, Result};
 
@@ -344,9 +344,16 @@ fn transcode(
     };
     limits.check_unpacked(size as u64)?;
     let mut output = Vec::with_capacity(size);
-    // Equal whole blocks encode identically. Keep offsets, not another
-    // copy of their pixels. Edges depend on the dimensions of their mip.
-    let mut known = HashMap::new();
+    // DXT3/5 and ETC2 RGBA store independent alpha and colour blocks.
+    // Reuse either half even when the other one changes.
+    let split = matches!(source, Source::Bc2 | Source::Bc3) && target == Target::Etc2Rgba;
+    let stride = source.block_bytes();
+    let count = data.len() / stride;
+    let slots = if split { 16384 } else { 32768 };
+    let slots = count.min(slots).next_power_of_two();
+    let mut known = BlockCache::new(data, stride, if block_bytes == 0 { 0 } else { slots });
+    let mut colors =
+        split.then(|| BlockCache::new(data.get(8..).unwrap_or_default(), stride, slots));
     for level in levels() {
         let level = level?;
         if target == Target::Rgba8 {
@@ -358,23 +365,79 @@ fn transcode(
             continue;
         }
         for (data, x, y) in level.blocks() {
-            if level.width - x >= 4 && level.height - y >= 4 {
-                if let Some(&offset) = known.get(data) {
-                    output.extend_from_within(offset..offset + block_bytes);
-                    continue;
-                }
-                if known.len() == 4096 {
-                    known.clear();
-                }
-                known.insert(data, output.len());
+            // Edge padding depends on the dimensions of this mip.
+            if level.width - x < 4 || level.height - y < 4 {
+                encode(&level.padded(data, x, y), target, &mut output);
+                continue;
             }
-            encode(&level.padded(data, x, y), target, &mut output);
+            let index = output.len() / block_bytes;
+            if let Some(colors) = &mut colors
+                && let Some((alpha, color)) = data.split_at_checked(8)
+            {
+                let alpha = known.previous(alpha, index);
+                let color = colors.previous(color, index);
+                // Decode only once, and only if we need either half.
+                let pixels = if alpha.is_none() || color.is_none() {
+                    source.decode(data)
+                } else {
+                    [[0; 4]; 16]
+                };
+                if let Some(i) = alpha {
+                    output.extend_from_within(i * 16..i * 16 + 8);
+                } else {
+                    output.extend(etc2::encode_alpha(&pixels.map(|pixel| pixel[3])));
+                }
+                if let Some(i) = color {
+                    output.extend_from_within(i * 16 + 8..i * 16 + 16);
+                } else {
+                    output.extend(etc2::encode_color(&pixels.map(|[r, g, b, _]| [r, g, b])));
+                }
+            } else if let Some(i) = known.previous(data, index) {
+                let offset = i * block_bytes;
+                output.extend_from_within(offset..offset + block_bytes);
+            } else {
+                encode(&source.decode(data), target, &mut output);
+            }
         }
     }
     Ok(Converted {
         target,
         data: output,
     })
+}
+
+/// A direct-mapped cache of earlier blocks in the same texture. Keep
+/// only the index. A hash collision simply replaces the previous block.
+struct BlockCache<'a> {
+    data: &'a [u8],
+    stride: usize,
+    slots: Vec<u32>,
+}
+
+impl<'a> BlockCache<'a> {
+    fn new(data: &'a [u8], stride: usize, slots: usize) -> Self {
+        Self {
+            data,
+            stride,
+            slots: vec![u32::MAX; slots],
+        }
+    }
+
+    fn previous(&mut self, block: &[u8], index: usize) -> Option<usize> {
+        let mut key = u64::from_le_bytes(*block.first_chunk()?);
+        if block.len() == 16 {
+            key ^= u64::from_le_bytes(*block.last_chunk()?).rotate_left(33);
+        }
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48;
+        let mask = self.slots.len().checked_sub(1)?;
+        let slot = self.slots.get_mut(hash as usize & mask)?;
+        let previous = std::mem::replace(slot, u32::try_from(index).ok()?) as usize;
+        if previous >= index {
+            return None;
+        }
+        let offset = previous * self.stride;
+        (self.data.get(offset..offset + block.len())? == block).then_some(previous)
+    }
 }
 
 fn encode(block: &Block, target: Target, output: &mut Vec<u8>) {
@@ -438,6 +501,38 @@ mod tests {
         assert_eq!(output.data.len(), data.len());
         for bad in [&data[1..], &[&data[..], &[0]].concat()] {
             assert!(to_etc2(bad, Source::Bc1, layout, &limits).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_checks_the_entire_block_even_on_a_collision() {
+        let data = [[1; 8], [2; 8], [2; 8], [1; 8]].concat();
+        let mut cache = BlockCache::new(&data, 8, 1);
+        let hits: Vec<_> = data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, block)| cache.previous(block, i))
+            .collect();
+        assert_eq!(hits, [None, None, Some(1), None]);
+    }
+
+    #[test]
+    fn reuses_color_and_alpha_independently_across_faces() {
+        let a = [0, 255, 3, 8, 1, 44, 255, 4];
+        let b = [45; 8];
+        let colors = bc1(2);
+        let (x, y) = colors.split_at(8);
+        let data = [a.as_slice(), x, &b, x, &b, y, &a, y, &a, x, &b, y].concat();
+        for source in [Source::Bc2, Source::Bc3] {
+            let result = to_etc2(&data, source, layout(12, 4, 1, 2), &Limits::default()).unwrap();
+            assert_eq!(result.target, Target::Etc2Rgba);
+            let mut expected = Vec::new();
+            for block in data.as_chunks::<16>().0 {
+                encode(&source.decode(block), result.target, &mut expected);
+            }
+            assert_eq!(result.data, expected);
         }
     }
 

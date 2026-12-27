@@ -1,14 +1,17 @@
-use std::io::{Cursor, Write};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Write},
+};
 
 use bundle_fairy_core::{
     Error, GraphicsApi, Limits, Pipeline, Platform, Report, Result, StereoMode, TargetProfile,
 };
 use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
-use zip::{ZipArchive, ZipWriter};
+use zip::ZipWriter;
 
 use crate::{
     Conversion,
-    inspect::{bundle_info, inspect, read_entry},
+    inspect::{Archive, bundle_info, inspect_archive, open_archive},
     package,
     shader_object::D3D11,
     stereo, urp, windows,
@@ -59,7 +62,7 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
         let source = bundle_info(None, &bundle)?.platform;
         match (target.platform, source) {
             (Platform::Windows, Some(Platform::Windows)) => {
-                update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?
+                update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?.0
             }
             (Platform::Windows, Some(Platform::Android)) => Some(windows::convert_bundle(
                 bundle,
@@ -77,7 +80,7 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
             (Platform::Android, Some(Platform::Android)) => match target.pipeline {
                 Pipeline::BuiltIn => None,
                 Pipeline::Universal => {
-                    update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?
+                    update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?.0
                 }
             },
             (Platform::Android, _) => Some(package::to_quest(
@@ -102,21 +105,22 @@ fn convert_archive(
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Option<Vec<u8>>> {
-    let found = inspect(input, limits)?;
-    let paths: Vec<_> = found
-        .bundles
-        .iter()
-        .filter(|item| item.platform == Some(target.platform))
-        .filter_map(|item| item.path.clone())
-        .collect();
-    if !paths.is_empty() {
-        if target.platform == Platform::Android && target.pipeline == Pipeline::BuiltIn {
-            return Ok(None);
+    let mut archive = open_archive(input, limits)?;
+    let mut changes = ArchiveChanges::new();
+    let passthrough = target.platform == Platform::Android && target.pipeline == Pipeline::BuiltIn;
+    let matches = |info: &crate::BundleInfo| info.platform == Some(target.platform);
+    let found = inspect_archive(&mut archive, limits, |archive, index, info, bundle| {
+        if passthrough || !matches(info) {
+            return Ok(bundle);
         }
-        return convert_archive_with(input, &paths, limits, |bytes| {
-            let bundle = Bundle::parse(bytes, limits)?;
-            update_bundle(bundle, target, Compression::Lz4, limits, report)
-        });
+        let (changed, checked) = update_bundle(bundle, target, Compression::Lz4, limits, report)?;
+        if let Some(bytes) = changed {
+            changes.replace(archive, index, &bytes)?;
+        }
+        Ok(checked)
+    })?;
+    if found.bundles.iter().any(matches) {
+        return changes.finish(&mut archive);
     }
     // Only the other platform is available.
     let path = found
@@ -153,17 +157,17 @@ pub(crate) fn compression(name: Option<&str>) -> Compression {
 /// Changes only the shaders of a bundle already on the right platform.
 /// Returns `None` if the original bytes suit the target.
 fn update_bundle(
-    mut bundle: Bundle,
+    bundle: Bundle,
     target: &TargetProfile,
     compression: Compression,
     limits: &Limits,
     report: &mut Report,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<(Option<Vec<u8>>, Bundle)> {
     let (platform, api) = match target.platform {
         Platform::Windows => (BuildTarget::Windows, D3D11),
         Platform::Android => (BuildTarget::Android, GLES3),
     };
-    let mut rebuilt = Vec::new();
+    let mut rebuilt = BTreeMap::new();
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
             continue;
@@ -178,17 +182,14 @@ fn update_bundle(
             changed |= urp::convert_shaders(&mut file, api, limits, &mut report.entries)?;
         }
         if changed {
-            rebuilt.push((entry.path.clone(), file.write()?));
+            rebuilt.insert(entry.path.clone(), file.write_parts()?);
         }
     }
     if rebuilt.is_empty() {
-        return Ok(None);
+        return Ok((None, bundle));
     }
-    for (path, bytes) in rebuilt {
-        bundle.replace(&path, bytes)?;
-    }
-    let output = bundle.into_bytes(compression)?;
-    let verify = Bundle::parse(&output, limits)?;
+    let output = bundle.write_replacing(compression, rebuilt)?;
+    let verify = bundle.reparse(&output, limits)?;
     for entry in &verify.files {
         if entry.flags & IS_SERIALIZED != 0 {
             let mut file = SerializedFile::parse(verify.contents(entry), limits)?;
@@ -202,42 +203,58 @@ fn update_bundle(
             }
         }
     }
-    Ok(Some(output))
+    Ok((Some(output), verify))
 }
 
-/// Replaces the bundles at `paths` using `convert_one` and copies everything else as it is.
-fn convert_archive_with(
-    input: &[u8],
-    paths: &[String],
-    limits: &Limits,
-    mut convert_one: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>>,
-) -> Result<Option<Vec<u8>>> {
-    let malformed = |error: zip::result::ZipError| Error::Malformed(format!("zip: {error}"));
-    let mut archive = ZipArchive::new(Cursor::new(input)).map_err(malformed)?;
-    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut changed = false;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(malformed)?;
-        if paths.iter().any(|path| path == entry.name()) {
-            let name = entry.name().to_owned();
-            let options = entry.options();
-            let bytes = read_entry(&mut entry, limits.max_unpacked_bytes)?;
-            if let Some(converted) = convert_one(&bytes)? {
-                package::refuse_vivify_map(&name)?;
-                output.start_file(name, options).map_err(malformed)?;
-                output
-                    .write_all(&converted)
-                    .map_err(|error| Error::Malformed(format!("zip: {error}")))?;
-                changed = true;
-                continue;
-            }
+/// Copy untouched members in their original compressed form, only
+/// starting an output archive once we know a bundle actually changed.
+struct ArchiveChanges {
+    output: ZipWriter<Cursor<Vec<u8>>>,
+    next: usize,
+}
+
+fn malformed(error: zip::result::ZipError) -> Error {
+    Error::Malformed(format!("zip: {error}"))
+}
+
+impl ArchiveChanges {
+    fn new() -> Self {
+        Self {
+            output: ZipWriter::new(Cursor::new(Vec::new())),
+            next: 0,
         }
-        drop(entry);
-        let raw = archive.by_index_raw(index).map_err(malformed)?;
-        output.raw_copy_file(raw).map_err(malformed)?;
     }
-    let output = output.finish().map_err(malformed)?;
-    Ok(changed.then(|| output.into_inner()))
+
+    fn copy_until(&mut self, archive: &mut Archive<'_>, end: usize) -> Result<()> {
+        for index in self.next..end {
+            let raw = archive.by_index_raw(index).map_err(malformed)?;
+            self.output.raw_copy_file(raw).map_err(malformed)?;
+        }
+        Ok(())
+    }
+
+    fn replace(&mut self, archive: &mut Archive<'_>, index: usize, bytes: &[u8]) -> Result<()> {
+        self.copy_until(archive, index)?;
+        let entry = archive.by_index_raw(index).map_err(malformed)?;
+        package::refuse_vivify_map(entry.name())?;
+        self.output
+            .start_file(entry.name(), entry.options())
+            .map_err(malformed)?;
+        self.output
+            .write_all(bytes)
+            .map_err(|e| Error::Malformed(format!("zip: {e}")))?;
+        self.next = index + 1;
+        Ok(())
+    }
+
+    fn finish(mut self, archive: &mut Archive<'_>) -> Result<Option<Vec<u8>>> {
+        if self.next == 0 {
+            return Ok(None);
+        }
+        self.copy_until(archive, archive.len())?;
+        let output = self.output.finish().map_err(malformed)?;
+        Ok(Some(output.into_inner()))
+    }
 }
 
 #[cfg(test)]
@@ -257,13 +274,47 @@ mod tests {
     }
 
     #[test]
+    fn replacing_multiple_members_keeps_all_others_in_order() {
+        use std::io::Read;
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for name in ["before", "PC", "between", "Android", "after"] {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(name.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let limits = Limits::default();
+        let mut archive = open_archive(&bytes, &limits).unwrap();
+        let mut changes = ArchiveChanges::new();
+        changes.replace(&mut archive, 1, b"first").unwrap();
+        changes.replace(&mut archive, 3, b"second").unwrap();
+        let bytes = changes.finish(&mut archive).unwrap().unwrap();
+        let mut result = open_archive(&bytes, &limits).unwrap();
+        assert_eq!(result.len(), 5);
+        for (i, expected) in ["before", "first", "between", "second", "after"]
+            .iter()
+            .enumerate()
+        {
+            let mut member = result.by_index(i).unwrap();
+            assert_eq!(member.name(), archive.by_index(i).unwrap().name());
+            let mut text = String::new();
+            member.read_to_string(&mut text).unwrap();
+            assert_eq!(text, *expected);
+        }
+    }
+
+    #[test]
     fn refuses_to_change_a_bundle_of_a_vivify_map() {
         let path = "bundleWindows2019.vivify";
         let run = |path: &str, new: Option<&[u8]>| {
-            let paths = [path.to_owned()];
-            convert_archive_with(&archive(path), &paths, &Limits::default(), |_| {
-                Ok(new.map(<[u8]>::to_vec))
-            })
+            let bytes = archive(path);
+            let mut archive = open_archive(&bytes, &Limits::default())?;
+            let mut changes = ArchiveChanges::new();
+            if let Some(new) = new {
+                changes.replace(&mut archive, 0, new)?;
+            }
+            changes.finish(&mut archive)
         };
         assert!(matches!(
             run(path, Some(b"new")),
