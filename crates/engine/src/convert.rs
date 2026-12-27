@@ -1,23 +1,15 @@
-use std::{
-    collections::BTreeMap,
-    io::{Cursor, Write},
-};
+use std::io::{Cursor, Write};
 
-use bundle_fairy_core::{
-    Error, GraphicsApi, Limits, Pipeline, Platform, Report, Result, StereoMode, TargetProfile,
-};
-use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
+use bundle_fairy_core::{Error, Limits, Platform, Report, Result, TargetProfile};
+use bundle_fairy_unity::{Bundle, Compression};
 use zip::ZipWriter;
 
 use crate::{
-    Conversion,
+    Conversion, bundle,
     inspect::{Archive, bundle_info, inspect_archive, open_archive},
     package,
-    shader_object::D3D11,
-    stereo, urp, windows,
+    plan::Plan,
 };
-
-const GLES3: u64 = 9;
 
 /// Set on a bundle entry that is a serialized file.
 pub const IS_SERIALIZED: u32 = 4;
@@ -38,31 +30,7 @@ pub fn pack_lzma(input: &[u8], limits: &Limits) -> Result<Vec<u8>> {
 /// back as a `.whacker`. An asset that already suits the target comes back
 /// unchanged. The bundles of a Vivify map can only be converted one by one.
 pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<Conversion> {
-    match (
-        target.platform,
-        target.graphics,
-        target.stereo,
-        target.pipeline,
-    ) {
-        (
-            Platform::Windows,
-            GraphicsApi::D3d11,
-            StereoMode::SinglePass | StereoMode::SinglePassInstanced,
-            Pipeline::BuiltIn | Pipeline::Universal,
-        )
-        | (
-            Platform::Android,
-            GraphicsApi::Gles3,
-            StereoMode::Multiview,
-            Pipeline::BuiltIn | Pipeline::Universal,
-        ) => {}
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "conversion to {} is not implemented yet",
-                target.id
-            )));
-        }
-    }
+    let update = Plan::new(target.platform, target)?;
     let mut report = Report::new(target.id);
     // A bare bundle may be one large LZMA stream. Keep it unpacked from
     // identification through conversion, including the saber check.
@@ -72,30 +40,24 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
         match (target.platform, source) {
             (Platform::Windows, Some(Platform::Windows))
             | (Platform::Android, Some(Platform::Android)) => {
-                update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?.0
+                bundle::update(bundle, &update, Compression::Lz4Dense, limits, &mut report)?.0
             }
-            (Platform::Windows, Some(Platform::Android)) => Some(windows::convert_bundle(
-                bundle,
-                None,
-                target.stereo,
-                target.pipeline,
-                limits,
-                &mut report,
-            )?),
+            (Platform::Windows, Some(Platform::Android)) => {
+                let plan = Plan::new(Platform::Android, target)?;
+                Some(bundle::convert(bundle, &plan, None, limits, &mut report)?.0)
+            }
             (Platform::Windows, None) => {
                 return Err(Error::Unsupported(
                     "asset has no Windows or Android bundle".into(),
                 ));
             }
-            (Platform::Android, _) => Some(package::to_quest(
-                bundle,
-                target.pipeline,
-                limits,
-                &mut report,
-            )?),
+            (Platform::Android, _) => {
+                let plan = Plan::new(Platform::Windows, target)?;
+                Some(package::to_quest(bundle, &plan, limits, &mut report)?)
+            }
         }
     } else {
-        convert_archive(input, target, limits, &mut report)?
+        convert_archive(input, target, &update, limits, &mut report)?
     };
     Ok(Conversion {
         bytes: converted.unwrap_or_else(|| input.to_vec()),
@@ -106,6 +68,7 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
 fn convert_archive(
     input: &[u8],
     target: &TargetProfile,
+    update: &Plan,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Option<Vec<u8>>> {
@@ -116,7 +79,7 @@ fn convert_archive(
         if !matches(info) {
             return Ok(bundle);
         }
-        let (changed, checked) = update_bundle(bundle, target, Compression::Lz4, limits, report)?;
+        let (changed, checked) = bundle::update(bundle, update, Compression::Lz4, limits, report)?;
         if let Some(bytes) = changed {
             changes.replace(archive, index, &bytes)?;
         }
@@ -131,91 +94,14 @@ fn convert_archive(
         .iter()
         .find(|item| item.platform.is_some())
         .and_then(|item| item.path.as_deref());
-    let bytes = match target.platform {
-        Platform::Windows => {
-            let path = path.ok_or_else(|| {
-                Error::Unsupported("asset has no Windows or Android bundle".into())
-            })?;
-            package::add_windows(input, path, target.stereo, target.pipeline, limits, report)?
-        }
-        Platform::Android => {
-            let path =
-                path.ok_or_else(|| Error::Unsupported("archive has no Windows bundle".into()))?;
-            package::add_android(input, path, target.pipeline, limits, report)?
-        }
+    let (other, missing) = match target.platform {
+        Platform::Windows => (Platform::Android, "asset has no Windows or Android bundle"),
+        Platform::Android => (Platform::Windows, "archive has no Windows bundle"),
     };
+    let path = path.ok_or_else(|| Error::Unsupported(missing.into()))?;
+    let plan = Plan::new(other, target)?;
+    let bytes = package::add_half(input, path, &plan, limits, report)?;
     Ok(Some(bytes))
-}
-
-/// A cross-platform conversion gets a new bundle name only inside a ZIP.
-/// Searching harder for LZ4 matches there can make the deflated ZIP larger.
-pub(crate) fn compression(name: Option<&str>) -> Compression {
-    if name.is_some() {
-        Compression::Lz4
-    } else {
-        Compression::Lz4Dense
-    }
-}
-
-/// Changes only the shaders of a bundle already on the right platform.
-/// Returns `None` if the original bytes suit the target.
-fn update_bundle(
-    bundle: Bundle,
-    target: &TargetProfile,
-    compression: Compression,
-    limits: &Limits,
-    report: &mut Report,
-) -> Result<(Option<Vec<u8>>, Bundle)> {
-    let (platform, api) = match target.platform {
-        Platform::Windows => (BuildTarget::Windows, D3D11),
-        Platform::Android => (BuildTarget::Android, GLES3),
-    };
-    let mut rebuilt = BTreeMap::new();
-    for entry in &bundle.files {
-        if entry.flags & IS_SERIALIZED == 0 {
-            continue;
-        }
-        let mut file = SerializedFile::parse(bundle.contents(entry), limits)?;
-        if file.target() != platform {
-            return Err(Error::Unsupported("bundle mixes platforms".into()));
-        }
-        let mut changed = false;
-        if target.pipeline == Pipeline::BuiltIn {
-            changed |= urp::convert_to_built_in(&mut file, api, limits, &mut report.entries)?;
-        }
-        if platform == BuildTarget::Windows {
-            changed |=
-                stereo::convert_shaders(&mut file, limits, &mut report.entries, target.stereo)?;
-        }
-        if target.pipeline == Pipeline::Universal {
-            changed |= urp::convert_shaders(&mut file, api, limits, &mut report.entries)?;
-        }
-        if changed {
-            rebuilt.insert(entry.path.clone(), file.write_parts()?);
-        }
-    }
-    if rebuilt.is_empty() {
-        return Ok((None, bundle));
-    }
-    let output = bundle.write_replacing(compression, rebuilt)?;
-    let verify = bundle.reparse(&output, limits)?;
-    for entry in &verify.files {
-        if entry.flags & IS_SERIALIZED != 0 {
-            let mut file = SerializedFile::parse(verify.contents(entry), limits)?;
-            if target.pipeline == Pipeline::BuiltIn {
-                urp::check_built_in(&file, limits)?;
-            }
-            if platform == BuildTarget::Windows
-                && stereo::convert_shaders(&mut file, limits, &mut Vec::new(), target.stereo)?
-            {
-                return Err(Error::Malformed("converted bundle did not verify".into()));
-            }
-            if target.pipeline == Pipeline::Universal {
-                urp::check_shaders(&file, api, limits)?;
-            }
-        }
-    }
-    Ok((Some(output), verify))
 }
 
 /// Copy untouched members in their original compressed form, only
@@ -271,7 +157,7 @@ impl ArchiveChanges {
 
 #[cfg(test)]
 mod tests {
-    use bundle_fairy_unity::{SerializedType, Value};
+    use bundle_fairy_unity::{BuildTarget, SerializedFile, SerializedType, Value};
     use zip::write::SimpleFileOptions;
 
     use super::*;

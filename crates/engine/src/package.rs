@@ -6,19 +6,17 @@ use std::{
     io::{Cursor, Write},
 };
 
-use bundle_fairy_core::{
-    Error, Fidelity, Limits, Pipeline, Report, ReportEntry, Result, StereoMode,
-};
+use bundle_fairy_core::{Error, Fidelity, Limits, Platform, Report, ReportEntry, Result};
 use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile, Value};
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
-    android,
+    bundle,
     convert::IS_SERIALIZED,
     data,
     inspect::read_entry,
+    plan::Plan,
     whacker::{self, TextureReference},
-    windows,
 };
 
 const MANIFEST: &str = "package.json";
@@ -40,7 +38,7 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
 /// Maps a saber to a whacker. Other assets stay bare bundles.
 pub fn to_quest(
     bundle: Bundle,
-    pipeline: Pipeline,
+    plan: &Plan,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
@@ -84,12 +82,11 @@ pub fn to_quest(
         break;
     }
     let Some((path, bytes, descriptor, thumbnail, [pc_name, android_name])) = mapped else {
-        return Ok(android::convert_bundle(bundle, None, pipeline, limits, report)?.0);
+        return Ok(bundle::convert(bundle, plan, None, limits, report)?.0);
     };
     let pc = bundle.write_replacing(Compression::Lz4, BTreeMap::from([(path, bytes)]))?;
     let checked = bundle.reparse(&pc, limits)?;
-    let (android, verified) =
-        android::convert_bundle(checked, Some(&android_name), pipeline, limits, report)?;
+    let (android, verified) = bundle::convert(checked, plan, Some(&android_name), limits, report)?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
     // Verification is finished. Its unpacked bytes can now hold the ZIP.
@@ -107,62 +104,6 @@ pub fn to_quest(
     Ok(bytes)
 }
 
-/// Adds a Quest bundle to an archive that only has the PC one at `pc_path`.
-pub fn add_android(
-    input: &[u8],
-    pc_path: &str,
-    pipeline: Pipeline,
-    limits: &Limits,
-    report: &mut Report,
-) -> Result<Vec<u8>> {
-    add_half(
-        input,
-        pc_path,
-        ["_pc", "_android"],
-        "androidFileName",
-        limits,
-        |pc, name| {
-            android::convert_bundle(
-                Bundle::parse(pc, limits)?,
-                Some(name),
-                pipeline,
-                limits,
-                report,
-            )
-            .map(|(bytes, _)| bytes)
-        },
-    )
-}
-
-/// Adds a PC bundle to an archive that only has the Quest one at `quest_path`.
-pub fn add_windows(
-    input: &[u8],
-    quest_path: &str,
-    stereo: StereoMode,
-    pipeline: Pipeline,
-    limits: &Limits,
-    report: &mut Report,
-) -> Result<Vec<u8>> {
-    let suffixes = ["_android", "_pc"];
-    add_half(
-        input,
-        quest_path,
-        suffixes,
-        "pcFileName",
-        limits,
-        |quest, name| {
-            windows::convert_bundle(
-                Bundle::parse(quest, limits)?,
-                Some(name),
-                stereo,
-                pipeline,
-                limits,
-                report,
-            )
-        },
-    )
-}
-
 /// Refuses to change or add to the bundles of a Vivify map. Its `Info.dat` holds
 /// a CRC of each one, and Vivify does not load a bundle that differs.
 pub fn refuse_vivify_map(path: &str) -> Result<()> {
@@ -177,15 +118,18 @@ pub fn refuse_vivify_map(path: &str) -> Result<()> {
 }
 
 /// Makes the missing half of an archive from the one at `path`. The new name
-/// swaps one suffix for the other and goes in `field` of the manifest.
-fn add_half(
+/// swaps one suffix for the other and also goes in the manifest.
+pub fn add_half(
     input: &[u8],
     path: &str,
-    [old_suffix, new_suffix]: [&str; 2],
-    field: &str,
+    plan: &Plan,
     limits: &Limits,
-    convert: impl FnOnce(&[u8], &str) -> Result<Vec<u8>>,
+    report: &mut Report,
 ) -> Result<Vec<u8>> {
+    let (old_suffix, new_suffix, field) = match plan.to {
+        Platform::Windows => ("_android", "_pc", "pcFileName"),
+        Platform::Android => ("_pc", "_android", "androidFileName"),
+    };
     refuse_vivify_map(path)?;
     let mut archive = ZipArchive::new(Cursor::new(input)).map_err(malformed)?;
     if archive.index_for_name(MANIFEST).is_none() {
@@ -214,7 +158,8 @@ fn add_half(
         .map_err(|error| Error::Malformed(format!("{MANIFEST}: {error}")))?;
     // The bundle's own name has no folder.
     let own = name.rsplit('/').next().unwrap_or(&name);
-    let converted = convert(&source, own)?;
+    let source = Bundle::parse(&source, limits)?;
+    let (converted, _) = bundle::convert(source, plan, Some(own), limits, report)?;
 
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..archive.len() {
@@ -303,6 +248,8 @@ fn thumbnail(
 
 #[cfg(test)]
 mod tests {
+    use bundle_fairy_core::TargetProfile;
+
     use super::*;
 
     /// Tries to add a second bundle to an archive that only has the one at `path`.
@@ -310,11 +257,10 @@ mod tests {
         let mut input = ZipWriter::new(Cursor::new(Vec::new()));
         add(&mut input, path, b"bundle").unwrap();
         let input = input.finish().unwrap().into_inner();
-        let suffixes = ["_pc", "_android"];
-        let limits = Limits::default();
-        add_half(&input, path, suffixes, "field", &limits, |_, _| {
-            Ok(b"new".to_vec())
-        })
+        let target = TargetProfile::by_id("quest-birp-multiview").unwrap();
+        let plan = Plan::new(Platform::Windows, target).unwrap();
+        let mut report = Report::new(target.id);
+        add_half(&input, path, &plan, &Limits::default(), &mut report)
     }
 
     #[test]

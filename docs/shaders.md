@@ -351,7 +351,7 @@ Where Direct3D and GLSL differ:
 ### Quest to PC
 
 `crates/engine/src/d3d11.rs` makes `pc-birp-sp` and `pc-birp-spi` shaders from Quest ones, by
-way of the parser and `emit/` above, and `windows.rs` converts the rest of the bundle. This is
+way of the parser and `emit/` above, and `data.rs` converts the rest of the bundle. This is
 only for assets without a PC bundle: Quest shaders often have less detail than PC ones, and
 the report says so for each shader. The result has the shape of the PC half of each pair:
 

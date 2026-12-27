@@ -56,6 +56,13 @@ load everywhere, it becomes a profile field.
 5. **Map the format,** such as saber descriptors and trails to `.whacker` metadata.
 6. **Write** the bundle, read it back, and check it before returning.
 
+What step 4 does depends on the platform of the source and on the target. `Plan::new` in
+`crates/engine/src/plan.rs` turns these into a list of `Step`s, and is the only place that
+decides their order. `bundle.rs` carries out any plan: it applies the steps to each serialized
+file, writes the bundle, reads it back and lets each step check the result. For example, a PC
+bundle for `quest-urp-multiview` gets `ToGles3`, `ToUniversal` and `Data(Android)`. A new kind of
+conversion is a new `Step`, with its `apply` and `check`, and a place for it in the plan.
+
 A bundle stays unpacked from identification through conversion, also inside a ZIP if it is already
 for the target's platform. The writer takes unchanged resources and large unchanged objects straight
 from the unpacked source as it compresses. Reading the result back reuses the source's buffer.

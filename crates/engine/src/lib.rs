@@ -2,19 +2,19 @@
 //!
 //! This crate does no file, network or thread work. Heads own all of that.
 
-mod android;
+mod bundle;
 mod convert;
 mod d3d11;
 mod data;
 mod inspect;
 mod multiview;
 mod package;
+mod plan;
 mod shader_object;
 mod shaderlab;
 mod stereo;
 mod urp;
 mod whacker;
-mod windows;
 
 pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,

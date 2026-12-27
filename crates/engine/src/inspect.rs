@@ -139,12 +139,16 @@ pub(crate) fn bundle_info(path: Option<String>, bundle: &Bundle) -> Result<Bundl
     Ok(BundleInfo {
         path,
         unity_version: header.unity_version,
-        platform: match header.target {
-            BuildTarget::Windows => Some(Platform::Windows),
-            BuildTarget::Android => Some(Platform::Android),
-            BuildTarget::Other(_) => None,
-        },
+        platform: platform(header.target),
     })
+}
+
+pub(crate) fn platform(target: BuildTarget) -> Option<Platform> {
+    match target {
+        BuildTarget::Windows => Some(Platform::Windows),
+        BuildTarget::Android => Some(Platform::Android),
+        BuildTarget::Other(_) => None,
+    }
 }
 
 #[cfg(test)]
