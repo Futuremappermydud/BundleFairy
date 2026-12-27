@@ -12,14 +12,14 @@ use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
 use bundle_fairy_shader::urp::{BuiltInInput, ConstantOverride, stereo_view_row, to_built_in};
 use bundle_fairy_unity::{
     ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
-    ShaderParameter, ShaderProgram, StructParameter, Value,
+    ShaderProgram, Value,
 };
 
 use super::{
     D3D11, GLES3, GRAB_PASS, GRAB_TEXTURE, LIGHT_MODE, OPAQUE_TEXTURE, RENDER_PIPELINE,
     SHADOW_CASTER, STEREO_GLOBALS, STEREO_GLOBALS_SIZE, STEREO_VIEW_BUFFER, ShaderOutcome,
-    UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, rewrite_glsl_identifiers, set_tag_ci,
-    tag_value, tag_value_ci,
+    UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, only, rename::Renames, set_tag_ci,
+    tag_value, tag_value_ci, used_entries,
 };
 use crate::shader_object::{
     Blob, GLES3_PROGRAMS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, blob_index,
@@ -74,14 +74,8 @@ pub fn convert_to_built_in(
 struct Stats {
     dropped_passes: usize,
     added_grab_passes: usize,
-    remapped_lighting: bool,
-    remapped_opaque: bool,
-    remapped_screen_params: bool,
     remapped_stereo_view: bool,
     folded_constants: bool,
-    has_urp_additional_lights: bool,
-    has_urp_shadows: bool,
-    has_urp_features: bool,
 }
 
 /// Hashable key for deduplicating D3D11 bytecode edits on shared blob entries.
@@ -324,7 +318,7 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
     }
 
     // Build deterministic URP -> BiRP rename table.
-    let renames = build_renames(grab_name == GRAB_TEXTURE);
+    let mut renames = Renames::new(build_renames(grab_name == GRAB_TEXTURE));
 
     // Apply renames to every kept pass's `m_NameIndices` (with collision-safe
     // merging if a target name like `_ScreenParams` is already present).
@@ -332,23 +326,19 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
         let form = shader.field_mut("m_ParsedForm")?;
         for sub in array_mut(form.field_mut("m_SubShaders")?)? {
             for pass in array_mut(sub.field_mut("m_Passes")?)? {
-                apply_pass_renames(pass, &renames, &mut stats)?;
+                renames.pass(pass)?;
             }
         }
     }
 
     // Apply renames (and GLES3 GLSL constant/identifier rewrites) to blobs.
+    let used = used_entries(shader)?;
     if let Some(mut blob) = player_blob.take() {
-        for entry in &mut blob.programs.programs {
-            match entry {
-                ShaderEntry::Program(program) => {
-                    rename_program(program, api, &renames, &mut stats);
-                }
-                ShaderEntry::Parameters(params) => {
-                    rename_buffers(&mut params.buffers, &renames, &mut stats);
-                    rename_bindings(&mut params.bindings, &renames, &mut stats);
-                }
+        for entry in only(&mut blob.programs.programs, &used) {
+            if let ShaderEntry::Program(program) = entry {
+                stats.folded_constants |= fold_constants(program, api);
             }
+            renames.entry(entry, api)?;
         }
         if stats.dropped_passes > 0 && modern {
             compact_player_blob(shader, &mut blob)?;
@@ -359,13 +349,14 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
             blob.write(shader)?;
         }
     } else if let Some(mut blob) = legacy_blob.take() {
-        for program in &mut blob.programs.programs {
-            rename_program(program, api, &renames, &mut stats);
+        for program in only(&mut blob.programs.programs, &used) {
+            stats.folded_constants |= fold_constants(program, api);
+            renames.program(program, api)?;
         }
         blob.write(shader)?;
     }
 
-    Ok(ShaderOutcome::Converted(format_note(&stats)))
+    Ok(ShaderOutcome::Converted(format_note(&stats, &renames)))
 }
 
 fn build_renames(rename_opaque_to_grab: bool) -> BTreeMap<String, String> {
@@ -954,116 +945,16 @@ fn make_grab_pass(template: &Value, texture_name: &str) -> Result<Value> {
     Ok(grab)
 }
 
-fn apply_pass_renames(
-    pass: &mut Value,
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) -> Result<()> {
-    if pass.get("m_NameIndices").is_none() {
-        return Ok(());
-    }
-    let existing: Vec<(String, i32)> = pass
-        .field("m_NameIndices")?
-        .as_map()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str()?.to_owned(), i32::try_from(v.as_i64()?).ok()?)))
-        .collect();
-
-    let mut map: BTreeMap<String, i32> = existing.iter().cloned().collect();
-    let mut merged_indices: Vec<(i32, i32)> = Vec::new();
-    let mut changed = false;
-
-    for (old, old_idx) in existing {
-        watch_urp_uniform(&old, stats);
-        if let Some(new) = renames.get(&old) {
-            record_rename_stat(&old, stats);
-            map.remove(&old);
-            if let Some(&new_idx) = map.get(new) {
-                merged_indices.push((old_idx, new_idx));
-            } else {
-                map.insert(new.clone(), old_idx);
-            }
-            changed = true;
-        }
-    }
-
-    if changed {
-        *pass.field_mut("m_NameIndices")? = Value::Map(
-            map.into_iter()
-                .map(|(k, v)| (Value::String(k.into_bytes()), Value::I32(v)))
-                .collect(),
-        );
-        if !merged_indices.is_empty() {
-            replace_name_indices_in_pass(pass, &merged_indices)?;
-        }
-    }
-    Ok(())
-}
-
-/// Replaces `m_NameIndex` values inside `m_CommonParameters` and legacy
-/// `m_SubPrograms` when a rename merges into an already-existing name.
-fn replace_name_indices_in_pass(pass: &mut Value, merged: &[(i32, i32)]) -> Result<()> {
-    for stage in STAGES.into_iter().chain(["progRayTracing"]) {
-        let Some(prog) = pass.get_mut(stage) else {
-            continue;
-        };
-        if let Some(common) = prog.get_mut("m_CommonParameters") {
-            replace_name_indices_value(common, merged)?;
-        }
-        if let Some(records) = prog.get_mut("m_SubPrograms") {
-            for record in array_mut(records)? {
-                replace_name_indices_value(record, merged)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn replace_name_indices_value(value: &mut Value, merged: &[(i32, i32)]) -> Result<()> {
-    match value {
-        Value::Struct(fields) => {
-            for (name, field) in fields.iter_mut() {
-                if name.as_ref() == "m_NameIndex"
-                    && let Some(raw) = field.as_i64()
-                    && let Ok(idx) = i32::try_from(raw)
-                    && let Some(&(_, new_idx)) = merged.iter().find(|&&(old, _)| old == idx)
-                {
-                    set_integer(field, i64::from(new_idx))?;
-                } else {
-                    replace_name_indices_value(field, merged)?;
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                replace_name_indices_value(item, merged)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn rename_program(
-    program: &mut ShaderProgram,
-    api: u64,
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) {
-    rename_buffers(&mut program.buffers, renames, stats);
-    rename_bindings(&mut program.bindings, renames, stats);
+/// Returns whether the program is GLSL with any of these uniforms.
+fn fold_constants(program: &mut ShaderProgram, api: u64) -> bool {
     if api == GLES3
-        && !program.code.is_empty()
         && let Ok(source) = std::str::from_utf8(&program.code)
+        && let (folded, true) = rewrite_gles3_urp_constants(source)
     {
-        let (folded, did_fold) = rewrite_gles3_urp_constants(source);
-        stats.folded_constants |= did_fold;
-        let rewritten = rewrite_glsl_identifiers(&folded, renames);
-        if rewritten != source {
-            program.code = rewritten.into_bytes();
-        }
+        program.code = folded.into_bytes();
+        return true;
     }
+    false
 }
 
 /// Replaces loose GLSL ES uniform declarations of URP-only uniforms with
@@ -1106,104 +997,11 @@ fn gles3_constant_line(trimmed: &str) -> Option<&'static str> {
     }
 }
 
-fn rename_buffers(
-    buffers: &mut [ConstantBufferInfo],
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) {
-    for buffer in buffers {
-        if let Some(new) = renames.get(&buffer.name) {
-            record_rename_stat(&buffer.name, stats);
-            buffer.name = new.clone();
-        }
-        rename_params(&mut buffer.parameters, renames, stats);
-        rename_structs(&mut buffer.structs, renames, stats);
-    }
-}
-
-fn rename_params(
-    params: &mut [ShaderParameter],
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) {
-    for param in params {
-        watch_urp_uniform(&param.name, stats);
-        if let Some(new) = renames.get(&param.name) {
-            record_rename_stat(&param.name, stats);
-            param.name = new.clone();
-        }
-    }
-}
-
-fn rename_structs(
-    structs: &mut [StructParameter],
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) {
-    for item in structs {
-        rename_params(&mut item.members, renames, stats);
-    }
-}
-
-fn rename_bindings(
-    bindings: &mut [ShaderBinding],
-    renames: &BTreeMap<String, String>,
-    stats: &mut Stats,
-) {
-    for binding in bindings {
-        watch_urp_uniform(&binding.name, stats);
-        if let Some(new) = renames.get(&binding.name) {
-            record_rename_stat(&binding.name, stats);
-            binding.name = new.clone();
-        }
-    }
-}
-
-fn watch_urp_uniform(name: &str, stats: &mut Stats) {
-    match name {
-        "_AdditionalLightsCount"
-        | "_AdditionalLightsPosition"
-        | "_AdditionalLightsColor"
-        | "_AdditionalLightsAttenuation"
-        | "_AdditionalLightsSpotDir" => {
-            stats.has_urp_additional_lights = true;
-        }
-        "_MainLightShadowmapTexture"
-        | "_MainLightWorldToShadow"
-        | "_MainLightShadowParams"
-        | "_AdditionalLightsShadowmapTexture"
-        | "_LightDirection"
-        | "_ShadowBias" => {
-            stats.has_urp_shadows = true;
-        }
-        "_DBufferTexture0"
-        | "_DBufferTexture1"
-        | "_DBufferTexture2"
-        | "_ScreenSpaceOcclusionTexture" => {
-            stats.has_urp_features = true;
-        }
-        _ => {}
-    }
-}
-
-fn record_rename_stat(old: &str, stats: &mut Stats) {
-    match old {
-        "_MainLightPosition" | "_MainLightColor" | "UnityUrpLighting" => {
-            stats.remapped_lighting = true;
-        }
-        "_ScaledScreenParams" => {
-            stats.remapped_screen_params = true;
-        }
-        STEREO_VIEW_BUFFER => {
-            stats.remapped_stereo_view = true;
-        }
-        _ => {
-            stats.remapped_opaque = true;
-        }
-    }
-}
-
-fn format_note(stats: &Stats) -> String {
+fn format_note(stats: &Stats, renames: &Renames) -> String {
+    const LIGHTING: [&str; 3] = ["_MainLightPosition", "_MainLightColor", "UnityUrpLighting"];
+    const SCREEN: &str = "_ScaledScreenParams";
+    let [position, color, lighting] = LIGHTING;
+    let not_opaque = [position, color, lighting, SCREEN, STEREO_VIEW_BUFFER];
     let mut parts = vec!["converted from URP to built-in pipeline".to_owned()];
     if stats.dropped_passes > 0 {
         parts.push(format!(
@@ -1211,28 +1009,46 @@ fn format_note(stats: &Stats) -> String {
             stats.dropped_passes
         ));
     }
-    if stats.added_grab_passes > 0 || stats.remapped_opaque {
+    if stats.added_grab_passes > 0 || renames.replaced_besides(&not_opaque) {
         parts.push("mapped _CameraOpaqueTexture to GrabPass/_GrabTexture".into());
     }
-    if stats.remapped_stereo_view {
+    if stats.remapped_stereo_view || renames.saw(&[STEREO_VIEW_BUFFER]) {
         parts.push("remapped UnityStereoViewBuffer to UnityStereoGlobals".into());
     }
-    if stats.remapped_lighting {
+    if renames.saw(&LIGHTING) {
         parts.push("mapped URP main light to BiRP _WorldSpaceLightPos0/_LightColor0".into());
     }
-    if stats.remapped_screen_params {
+    if renames.saw(&[SCREEN]) {
         parts.push("mapped _ScaledScreenParams to _ScreenParams".into());
     }
     if stats.folded_constants {
         parts.push("replaced URP-only screen/mip uniforms with built-in defaults".into());
     }
-    if stats.has_urp_additional_lights {
+    if renames.saw(&[
+        "_AdditionalLightsCount",
+        "_AdditionalLightsPosition",
+        "_AdditionalLightsColor",
+        "_AdditionalLightsAttenuation",
+        "_AdditionalLightsSpotDir",
+    ]) {
         parts.push("URP additional lights are not populated in the built-in pipeline".into());
     }
-    if stats.has_urp_shadows {
+    if renames.saw(&[
+        "_MainLightShadowmapTexture",
+        "_MainLightWorldToShadow",
+        "_MainLightShadowParams",
+        "_AdditionalLightsShadowmapTexture",
+        "_LightDirection",
+        "_ShadowBias",
+    ]) {
         parts.push("URP shadow uniforms are not populated in the built-in pipeline".into());
     }
-    if stats.has_urp_features {
+    if renames.saw(&[
+        "_DBufferTexture0",
+        "_DBufferTexture1",
+        "_DBufferTexture2",
+        "_ScreenSpaceOcclusionTexture",
+    ]) {
         parts.push("URP decals/SSAO textures are not populated in the built-in pipeline".into());
     }
     parts.join("; ")
@@ -1258,7 +1074,10 @@ fn remove_tag_ci(tag_map: &mut Value, key: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use bundle_fairy_shader::glsl;
+
     use super::*;
+    use crate::d3d11::tests::player::{UNITYS, shader_drawing};
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {
         Value::Struct(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -1460,6 +1279,29 @@ mod tests {
         assert!(out.contains("const vec4 _ScaleBiasRt = vec4(1.0, 0.0, 0.0, 0.0);"));
     }
 
+    /// URP has two sizes of the screen, and the built-in pipeline one.
+    #[test]
+    fn glsl_declares_the_size_of_the_screen_once() {
+        let uniforms = "uniform \tvec4 _ScreenParams;\nuniform \tvec4 _ScaledScreenParams;\n";
+        let color = "_ScreenParams + _ScaledScreenParams";
+        let mut shader = shader_drawing(UNITYS, &[&[]], uniforms, color);
+        let form = shader.field_mut("m_ParsedForm").unwrap();
+        let sub_shaders = array_mut(form.field_mut("m_SubShaders").unwrap()).unwrap();
+        *sub_shaders[0].field_mut("m_Tags").unwrap() =
+            tag_map(&[("RenderPipeline", "UniversalPipeline")]);
+
+        convert_shader(&mut shader, GLES3, &Limits::default()).unwrap();
+        let blob = Blob::read_player(&shader, GLES3, &Limits::default()).unwrap();
+        let ShaderEntry::Program(program) = &blob.programs.programs[0] else {
+            panic!("the first entry is a program");
+        };
+        let source = std::str::from_utf8(&program.code).unwrap();
+        let parsed = glsl::parse::parse(source, &Limits::default()).unwrap();
+        let uniforms = parsed.fragment.uniforms.iter();
+        let names: Vec<_> = uniforms.map(|uniform| uniform.name.as_str()).collect();
+        assert_eq!(names, ["_ScreenParams"]);
+    }
+
     #[test]
     fn merges_colliding_scaled_screen_params_into_screen_params() {
         let mut pass = fields(vec![
@@ -1485,9 +1327,7 @@ mod tests {
                 )]),
             ),
         ]);
-        let renames = build_renames(true);
-        let mut stats = Stats::default();
-        apply_pass_renames(&mut pass, &renames, &mut stats).unwrap();
+        Renames::new(build_renames(true)).pass(&mut pass).unwrap();
         let names = pass.field("m_NameIndices").unwrap().as_map().unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names[0].0.as_str(), Some("_ScreenParams"));

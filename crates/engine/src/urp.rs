@@ -8,18 +8,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
-use bundle_fairy_unity::{
-    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderEntry, ShaderParameter, ShaderProgram,
-    StructParameter, Value,
-};
+use bundle_fairy_unity::{SerializedFile, ShaderEntry, Value};
 
 use crate::shader_object::{
-    Blob, D3D11, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut,
-    in_shader, integer, keep_programs, set_integer, set_platform,
+    Blob, D3D11, GLES3_PROGRAMS, GRAB_PASS, PlayerBlob, SHADER_CLASS, STAGES, array_mut,
+    blob_index, in_shader, integer, keep_programs, passes, set_integer, set_platform,
+    stage_variants,
 };
 
 mod built_in;
+mod rename;
 pub use built_in::convert_to_built_in;
+use rename::Renames;
 
 const GLES3: u64 = 9;
 const USE_PASS: i64 = 1;
@@ -31,7 +31,6 @@ const SRP_DEFAULT_UNLIT: &str = "SRPDefaultUnlit";
 const SHADOW_CASTER: &str = "ShadowCaster";
 const OPAQUE_TEXTURE: &str = "_CameraOpaqueTexture";
 const GRAB_TEXTURE: &str = "_GrabTexture";
-const HLSLCC_ZCMP: &str = "hlslcc_zcmp";
 const STEREO_VIEW_BUFFER: &str = "UnityStereoViewBuffer";
 const STEREO_GLOBALS: &str = "UnityStereoGlobals";
 const STEREO_GLOBALS_SIZE: i32 = 68 * 16;
@@ -129,10 +128,6 @@ enum ShaderOutcome {
 struct ShaderStats {
     grab_passes: usize,
     dropped_passes: usize,
-    remapped_lighting: bool,
-    remapped_grab: bool,
-    has_birp_vertex_lights: bool,
-    has_birp_shadows: bool,
 }
 
 fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<ShaderOutcome> {
@@ -273,30 +268,23 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
     }
 
     // Build deterministic BiRP -> URP rename table for this shader.
-    let renames = build_renames(&grabbed_textures);
+    let mut renames = Renames::new(build_renames(&grabbed_textures));
 
-    // Apply renames to every kept pass's m_NameIndices and note watched BiRP uniforms.
+    // Apply renames to every kept pass's m_NameIndices.
     {
         let form = shader.field_mut("m_ParsedForm")?;
         for sub in array_mut(form.field_mut("m_SubShaders")?)? {
             for pass in array_mut(sub.field_mut("m_Passes")?)? {
-                apply_pass_renames(pass, &renames, &mut stats)?;
+                renames.pass(pass)?;
             }
         }
     }
 
     // Apply renames to compiled shader blob metadata (and GLSL source for GLES3).
+    let used = used_entries(shader)?;
     if let Some(mut blob) = player_blob.take() {
-        for entry in &mut blob.programs.programs {
-            match entry {
-                ShaderEntry::Program(program) => {
-                    rename_program(program, api, &renames, &mut stats);
-                }
-                ShaderEntry::Parameters(params) => {
-                    rename_buffers(&mut params.buffers, &renames, &mut stats);
-                    rename_bindings(&mut params.bindings, &renames, &mut stats);
-                }
-            }
+        for entry in only(&mut blob.programs.programs, &used) {
+            renames.entry(entry, api)?;
         }
         if stats.dropped_passes > 0 && modern {
             compact_player_blob(shader, &mut blob)?;
@@ -307,13 +295,33 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
             blob.write(shader)?;
         }
     } else if let Some(mut blob) = legacy_blob.take() {
-        for program in &mut blob.programs.programs {
-            rename_program(program, api, &renames, &mut stats);
+        for program in only(&mut blob.programs.programs, &used) {
+            renames.program(program, api)?;
         }
         blob.write(shader)?;
     }
 
-    Ok(ShaderOutcome::Converted(format_note(&stats)))
+    Ok(ShaderOutcome::Converted(format_note(&stats, &renames)))
+}
+
+/// The programs and parameters that the passes of a shader use. The blob still
+/// has those of dropped passes, which must not decide how the rest converts.
+fn used_entries(shader: &Value) -> Result<BTreeSet<usize>> {
+    let mut used = BTreeSet::new();
+    for pass in passes(shader.field("m_ParsedForm")?)? {
+        for stage in STAGES.into_iter().chain(["progRayTracing"]) {
+            for variant in stage_variants(pass, stage)? {
+                used.insert(blob_index(variant.record)?);
+                used.extend(variant.parameter_index);
+            }
+        }
+    }
+    Ok(used)
+}
+
+fn only<'a, T>(entries: &'a mut [T], used: &BTreeSet<usize>) -> impl Iterator<Item = &'a mut T> {
+    let entries = entries.iter_mut().enumerate();
+    entries.filter_map(|(index, entry)| used.contains(&index).then_some(entry))
 }
 
 fn compact_player_blob(shader: &mut Value, blob: &mut PlayerBlob) -> Result<()> {
@@ -414,123 +422,10 @@ fn insert_grab_renames(renames: &mut BTreeMap<String, String>, name: &str) {
     renames.insert(format!("{name}_ST"), format!("{OPAQUE_TEXTURE}_ST"));
 }
 
-fn apply_pass_renames(
-    pass: &mut Value,
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) -> Result<()> {
-    if pass.get("m_NameIndices").is_none() {
-        return Ok(());
-    }
-    let mut names = Names::new(pass)?;
-    let existing: Vec<String> = pass
-        .field("m_NameIndices")?
-        .as_map()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(k, _)| k.as_str().map(str::to_owned))
-        .collect();
-    let mut changed = false;
-    for old in existing {
-        if old == "unity_4LightPosX0" || old == "unity_LightColor" {
-            stats.has_birp_vertex_lights = true;
-        }
-        if old == "_ShadowMapTexture" || old == "unity_WorldToShadow" {
-            stats.has_birp_shadows = true;
-        }
-        if let Some(new) = renames.get(&old) {
-            record_rename_stat(&old, stats);
-            names.rename(&old, new)?;
-            changed = true;
-        }
-    }
-    if changed {
-        names.write(pass)?;
-    }
-    Ok(())
-}
-
-fn rename_program(
-    program: &mut ShaderProgram,
-    api: u64,
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) {
-    rename_buffers(&mut program.buffers, renames, stats);
-    rename_bindings(&mut program.bindings, renames, stats);
-    if api == GLES3
-        && !program.code.is_empty()
-        && let Ok(source) = std::str::from_utf8(&program.code)
-    {
-        let rewritten = rewrite_glsl_identifiers(source, renames);
-        if rewritten != source {
-            program.code = rewritten.into_bytes();
-        }
-    }
-}
-
-fn rename_buffers(
-    buffers: &mut [ConstantBufferInfo],
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) {
-    for buffer in buffers {
-        if let Some(new) = renames.get(&buffer.name) {
-            record_rename_stat(&buffer.name, stats);
-            buffer.name = new.clone();
-        }
-        rename_params(&mut buffer.parameters, renames, stats);
-        rename_structs(&mut buffer.structs, renames, stats);
-    }
-}
-
-fn rename_params(
-    params: &mut [ShaderParameter],
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) {
-    for param in params {
-        if let Some(new) = renames.get(&param.name) {
-            record_rename_stat(&param.name, stats);
-            param.name = new.clone();
-        }
-    }
-}
-
-fn rename_structs(
-    structs: &mut [StructParameter],
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) {
-    for item in structs {
-        rename_params(&mut item.members, renames, stats);
-    }
-}
-
-fn rename_bindings(
-    bindings: &mut [ShaderBinding],
-    renames: &BTreeMap<String, String>,
-    stats: &mut ShaderStats,
-) {
-    for binding in bindings {
-        if let Some(new) = renames.get(&binding.name) {
-            record_rename_stat(&binding.name, stats);
-            binding.name = new.clone();
-        }
-    }
-}
-
-fn record_rename_stat(old: &str, stats: &mut ShaderStats) {
-    if old == "_WorldSpaceLightPos0" || old == "_LightColor0" || old == "UnityLighting" {
-        stats.remapped_lighting = true;
-    } else {
-        stats.remapped_grab = true;
-    }
-}
-
-fn format_note(stats: &ShaderStats) -> String {
+fn format_note(stats: &ShaderStats, renames: &Renames) -> String {
+    const LIGHTING: [&str; 3] = ["_WorldSpaceLightPos0", "_LightColor0", "UnityLighting"];
     let mut parts = vec!["converted to URP".to_owned()];
-    if stats.grab_passes > 0 || stats.remapped_grab {
+    if stats.grab_passes > 0 || renames.replaced_besides(&LIGHTING) {
         parts.push("mapped GrabPass to _CameraOpaqueTexture (captures opaques only)".into());
     }
     if stats.dropped_passes > 0 {
@@ -539,97 +434,16 @@ fn format_note(stats: &ShaderStats) -> String {
             stats.dropped_passes
         ));
     }
-    if stats.remapped_lighting {
+    if renames.saw(&LIGHTING) {
         parts.push("mapped BiRP main light to URP _MainLightPosition/_MainLightColor".into());
     }
-    if stats.has_birp_vertex_lights {
+    if renames.saw(&["unity_4LightPosX0", "unity_LightColor"]) {
         parts.push("BiRP vertex lights are not populated in URP".into());
     }
-    if stats.has_birp_shadows {
+    if renames.saw(&["_ShadowMapTexture", "unity_WorldToShadow"]) {
         parts.push("BiRP shadow uniforms may differ in URP".into());
     }
     parts.join("; ")
-}
-
-/// Replaces complete GLSL identifiers matching `renames` (and `hlslcc_zcmp<old>`),
-/// skipping line/block comments and preserving all other source bytes.
-fn rewrite_glsl_identifiers(source: &str, renames: &BTreeMap<String, String>) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        // Skip line comments.
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            let start = i;
-            i += 2;
-            while let Some(&c) = bytes.get(i) {
-                i += 1;
-                if c == b'\n' {
-                    break;
-                }
-            }
-            if let Some(slice) = source.get(start..i) {
-                out.push_str(slice);
-            }
-            continue;
-        }
-        // Skip block comments.
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            while i < bytes.len() {
-                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            if let Some(slice) = source.get(start..i) {
-                out.push_str(slice);
-            }
-            continue;
-        }
-        // Identifier token.
-        if is_ident_start(b) {
-            let start = i;
-            i += 1;
-            while bytes.get(i).copied().is_some_and(is_ident_continue) {
-                i += 1;
-            }
-            if let Some(ident) = source.get(start..i) {
-                if let Some(new) = renames.get(ident) {
-                    out.push_str(new);
-                } else if let Some(rest) = ident.strip_prefix(HLSLCC_ZCMP)
-                    && let Some(new) = renames.get(rest)
-                {
-                    out.push_str(HLSLCC_ZCMP);
-                    out.push_str(new);
-                } else {
-                    out.push_str(ident);
-                }
-            }
-            continue;
-        }
-        // Copy UTF-8 char.
-        if let Some(ch) = source.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 fn tag_value<'a>(tag_map: &'a Value, key: &str) -> Option<&'a str> {
@@ -689,9 +503,11 @@ fn set_tag_ci(tag_map: &mut Value, key: &str, value: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use bundle_fairy_shader::glsl;
+
     use super::*;
     use crate::{
-        d3d11::tests::player::{UNITYS, shader},
+        d3d11::tests::player::{UNITYS, shader, shader_drawing},
         shader_object::{passes, stage_variants, variant_keywords},
     };
 
@@ -825,6 +641,115 @@ mod tests {
         assert_eq!(names.get("UnityUrpLighting"), Some(&3));
     }
 
+    /// The names of a pass, and the numbers that its textures refer to them by.
+    fn textures(pass: &Value) -> (Vec<(&str, i64)>, Vec<i64>) {
+        let names = pass.field("m_NameIndices").unwrap().as_map().unwrap();
+        let names = names.iter();
+        let common = pass.field("progFragment").unwrap();
+        let common = common.field("m_CommonParameters").unwrap();
+        let textures = common.field("m_TextureParams").unwrap().as_array().unwrap();
+        let textures = textures.iter();
+        (
+            names
+                .map(|(name, index)| (name.as_str().unwrap(), index.as_i64().unwrap()))
+                .collect(),
+            textures
+                .map(|texture| integer(texture, "m_NameIndex").unwrap())
+                .collect(),
+        )
+    }
+
+    /// URP keeps one image of the screen, however many a pass reads.
+    #[test]
+    fn two_grab_textures_in_one_pass_become_one() {
+        let texture = |index| fields(vec![("m_NameIndex", Value::I32(index))]);
+        let list = Value::Array(vec![texture(4), texture(7)]);
+        let common = fields(vec![("m_TextureParams", list)]);
+        let names = [("_GrabTexture", 4), ("_SceneColor", 7)];
+        let Value::Struct(mut pass) = make_pass(0, &[], "", &names) else {
+            panic!("a pass is a struct");
+        };
+        let stage = fields(vec![
+            ("m_SubPrograms", Value::Array(vec![])),
+            ("m_CommonParameters", common),
+        ]);
+        pass.push(("progFragment".into(), stage));
+        let grab = |name| make_pass(2, &[], name, &[]);
+        let all = vec![grab(""), grab("_SceneColor"), Value::Struct(pass)];
+        let sub_shader = fields(vec![
+            ("m_Tags", tag_map(&[])),
+            ("m_Passes", Value::Array(all)),
+        ]);
+        let form = fields(vec![("m_SubShaders", Value::Array(vec![sub_shader]))]);
+        let mut shader = fields(vec![
+            ("platforms", Value::Array(Vec::new())),
+            ("m_ParsedForm", form),
+        ]);
+
+        convert_shader(&mut shader, D3D11, &Limits::default()).unwrap();
+        let passes = passes(shader.field("m_ParsedForm").unwrap()).unwrap();
+        assert_eq!(passes.len(), 1);
+        let expected = (vec![("_CameraOpaqueTexture", 4)], vec![4, 4]);
+        assert_eq!(textures(passes[0]), expected);
+    }
+
+    /// The GLSL of each program for OpenGL ES.
+    fn sources(shader: &Value) -> Vec<String> {
+        let blob = Blob::read_player(shader, GLES3, &Limits::default()).unwrap();
+        let programs = blob.programs.programs.into_iter();
+        programs
+            .filter_map(|entry| match entry {
+                ShaderEntry::Program(program) => Some(String::from_utf8(program.code).unwrap()),
+                ShaderEntry::Parameters(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn glsl_declares_two_grab_textures_once() {
+        let uniforms = "uniform vec4 _GrabTexture_TexelSize;\n\
+             uniform vec4 _SceneColor_TexelSize;\n\
+             uniform mediump sampler2D _GrabTexture;\n\
+             uniform highp sampler2D _SceneColor;\n";
+        let color = "texture(_GrabTexture, _GrabTexture_TexelSize.xy) \
+             + texture(_SceneColor, _SceneColor_TexelSize.xy)";
+        let mut shader = shader_drawing(UNITYS, &[&[]], uniforms, color);
+        let form = shader.field_mut("m_ParsedForm").unwrap();
+        let sub_shaders = array_mut(form.field_mut("m_SubShaders").unwrap()).unwrap();
+        let passes = array_mut(sub_shaders[0].field_mut("m_Passes").unwrap()).unwrap();
+        passes.insert(0, make_pass(2, &[], "_SceneColor", &[]));
+
+        convert_shader(&mut shader, GLES3, &Limits::default()).unwrap();
+        let sources = sources(&shader);
+        assert_eq!(sources.len(), 1);
+        let parsed = glsl::parse::parse(&sources[0], &Limits::default()).unwrap();
+        let textures = parsed.fragment.textures.iter();
+        let names: Vec<_> = textures.map(|texture| texture.name.as_str()).collect();
+        assert_eq!(names, ["_CameraOpaqueTexture"]);
+    }
+
+    /// A pass that URP does not draw cannot make a shader fail to convert.
+    #[test]
+    fn programs_of_dropped_passes_are_left_alone() {
+        let uniforms = "uniform highp sampler2D _GrabTexture;\n\
+             uniform highp sampler2DArray _SceneColor;\n";
+        let convert = |mode: &str| {
+            let mut shader = shader_drawing(UNITYS, &[&[]], uniforms, "vec4(1.0)");
+            let form = shader.field_mut("m_ParsedForm").unwrap();
+            let sub_shaders = array_mut(form.field_mut("m_SubShaders").unwrap()).unwrap();
+            let passes = array_mut(sub_shaders[0].field_mut("m_Passes").unwrap()).unwrap();
+            let state = passes[0].field_mut("m_State").unwrap();
+            *state.field_mut("m_Tags").unwrap() = tag_map(&[("LIGHTMODE", mode)]);
+            passes.push(make_pass(2, &[], "_SceneColor", &[]));
+            convert_shader(&mut shader, GLES3, &Limits::default())
+        };
+        assert!(matches!(convert("FORWARDBASE"), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            convert("FORWARDADD"),
+            Ok(ShaderOutcome::Converted(_))
+        ));
+    }
+
     #[test]
     fn keeps_the_programs_of_one_graphics_api() {
         let record = |kind| fields(vec![("m_GpuProgramType", Value::I8(kind))]);
@@ -873,20 +798,5 @@ mod tests {
         // Nothing is left to do.
         let again = convert_shader(&mut converted, GLES3, &limits).unwrap();
         assert!(matches!(again, ShaderOutcome::Unchanged));
-    }
-
-    #[test]
-    fn rewrites_glsl_identifiers_without_touching_comments_or_substrings() {
-        let mut grabs = BTreeSet::new();
-        grabs.insert("_SceneColor".into());
-        let renames = build_renames(&grabs);
-        let src = "// _WorldSpaceLightPos0 in comment\nuniform vec4 _WorldSpaceLightPos0;\nuniform vec4 _WorldSpaceLightPos0Extra;\nuniform sampler2DArray _SceneColor;\nuniform sampler2DShadow hlslcc_zcmp_SceneColor;\n/* _LightColor0 */ col = _LightColor0.rgb;\n";
-        let out = rewrite_glsl_identifiers(src, &renames);
-        assert!(out.contains("// _WorldSpaceLightPos0 in comment"));
-        assert!(out.contains("uniform vec4 _MainLightPosition;"));
-        assert!(out.contains("uniform vec4 _WorldSpaceLightPos0Extra;"));
-        assert!(out.contains("uniform sampler2DArray _CameraOpaqueTexture;"));
-        assert!(out.contains("uniform sampler2DShadow hlslcc_zcmp_CameraOpaqueTexture;"));
-        assert!(out.contains("/* _LightColor0 */ col = _MainLightColor.rgb;"));
     }
 }

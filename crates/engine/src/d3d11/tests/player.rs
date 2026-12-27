@@ -17,12 +17,14 @@ fn list(items: Vec<Value>) -> Value {
     Value::Array(items)
 }
 
-fn glsl(multiview: bool, color: &str) -> String {
+/// `uniforms` are the declarations that the fragment stage has, and `color` is
+/// what it draws.
+fn glsl(multiview: bool, uniforms: &str, color: &str) -> String {
     let views = "#extension GL_OVR_multiview2 : require\nlayout(num_views = 2) in;\n";
     format!(
         "#ifdef VERTEX\n#version 300 es\n{}in highp vec4 in_POSITION0;\nvoid main()\n{{\n    \
          gl_Position = in_POSITION0;\n    return;\n}}\n#endif\n\
-         #ifdef FRAGMENT\n#version 300 es\nprecision highp float;\nuniform vec4 {color};\n\
+         #ifdef FRAGMENT\n#version 300 es\nprecision highp float;\n{uniforms}\
          layout(location = 0) out highp vec4 SV_Target0;\nvoid main()\n{{\n    \
          SV_Target0 = {color};\n    return;\n}}\n#endif\n",
         if multiview { views } else { "" },
@@ -100,13 +102,18 @@ pub const UNITYS: Shape = Shape {
 
 /// A shader with a variant for each list of keywords.
 pub fn shader(shape: Shape, variants: &[&[u16]]) -> Value {
+    shader_drawing(shape, variants, "uniform vec4 _Color;\n", "_Color")
+}
+
+/// The same with other uniforms and another color, as [`glsl`] takes them.
+pub fn shader_drawing(shape: Shape, variants: &[&[u16]], uniforms: &str, color: &str) -> Value {
     let mut programs = Vec::new();
     // The records of each stage, and the places of their parameters.
     let mut stages = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
     let used = if shape.is_unitys { 1 } else { 2 };
     for words in variants {
         // `STEREO_MULTIVIEW_ON` is at place 2 of each list of names.
-        let code = glsl(words.contains(&2), "_Color");
+        let code = glsl(words.contains(&2), uniforms, color);
         for ((records, parameters), code) in stages.iter_mut().zip([&code, ""]).take(used) {
             records.push(record(4, programs.len(), words));
             programs.push(program(code, words));

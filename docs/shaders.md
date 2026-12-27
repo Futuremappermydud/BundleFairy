@@ -421,6 +421,17 @@ for both D3D11 and GLES3:
 These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
 than two forward passes in one SubShader, and unknown `LightMode` tags.
 
+`crates/engine/src/urp/rename.rs` does the renaming in both directions, and only for programs that
+a kept pass uses. Two old names can become one, such as two grab textures in a pass:
+
+- The pass keeps one number for the name, and everything that had the other number gets that one.
+- GLSL refuses a second declaration, and does not link stages that give a uniform another
+  precision or location. All stages get the declaration with the lowest location, and texture
+  bindings for other locations are removed. If types or array sizes differ, or a uniform is in a
+  block, the shader is `Unsupported`.
+- D3D11 bytecode still reads both registers, so both keep a binding with the new name. No corpus
+  asset has this, and nobody has tested it in Unity.
+
 ### URP to BiRP
 
 `crates/engine/src/urp/built_in.rs` and `crates/shader/src/urp.rs` reverse the rewrite when a
@@ -437,8 +448,8 @@ shader has no built-in SubShader of its own (every SubShader targets `UniversalP
   in use) when a SubShader samples `_CameraOpaqueTexture`, and renames `_CameraOpaqueTexture`
   (with `_TexelSize` / `_ST`) to `_GrabTexture` so stereo passes recognise it as a screen texture.
 - Renames `_MainLightPosition` → `_WorldSpaceLightPos0`, `_MainLightColor` → `_LightColor0`,
-  `UnityUrpLighting` → `UnityLighting`, and `_ScaledScreenParams` → `_ScreenParams`, merging
-  colliding pass name indices when `_ScreenParams` is already present.
+  `UnityUrpLighting` → `UnityLighting`, and `_ScaledScreenParams` → `_ScreenParams`, which can
+  already be present.
 - Remaps URP's `UnityStereoViewBuffer` (66 rows, measured in Unity 6000.4.7f1 / URP 17.4.0) into
   BiRP's `UnityStereoGlobals` (68 rows) in both metadata and D3D11 bytecode, shifting
   `unity_StereoMatrixV` / `unity_StereoMatrixInvV` / `unity_StereoMatrixVP` (-8 rows) and
