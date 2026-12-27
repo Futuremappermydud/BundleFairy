@@ -4,6 +4,7 @@
 //! come from. Expressions are trees with a type at every node. The IR covers
 //! only what the corpus uses.
 
+mod depth;
 mod eye;
 mod flow;
 mod lower;
@@ -12,6 +13,7 @@ mod opengl;
 #[cfg(test)]
 mod tests;
 
+pub use depth::adapt_camera_depth;
 pub use eye::{eye_outputs, reads_eye};
 pub use lower::{
     BufferLayout, MemberLayout, Pipeline, StageInput, check_geometry_link, lower, lower_pipeline,

@@ -60,6 +60,21 @@ pub unsafe extern "C" fn bf_convert(
     input_len: usize,
     target: *const c_char,
 ) -> *mut BfResult {
+    // SAFETY: same input and target, no extra bindings.
+    unsafe { bf_convert_with_depth(input, input_len, target, ptr::null(), 0) }
+}
+
+/// # Safety
+/// As [`bf_convert`]. The extra UTF-8 buffer follows the same rules as input.
+/// One global device depth binding per line.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_convert_with_depth(
+    input: *const u8,
+    input_len: usize,
+    target: *const c_char,
+    depth: *const u8,
+    depth_len: usize,
+) -> *mut BfResult {
     guard(|| {
         // SAFETY: guaranteed by the caller.
         let input = unsafe { bytes(input, input_len) }?;
@@ -69,7 +84,16 @@ pub unsafe extern "C" fn bf_convert(
         // SAFETY: non-null, and NUL-terminated as guaranteed by the caller.
         let target = unsafe { CStr::from_ptr(target) }.to_string_lossy();
         let target = TargetProfile::by_id(&target).map_err(failure)?;
-        let output = engine::convert(input, target, &Limits::default()).map_err(failure)?;
+        // SAFETY: guaranteed by the caller.
+        let depth = unsafe { bytes(depth, depth_len) }?;
+        let names = std::str::from_utf8(depth)
+            .map_err(|_| (BF_INVALID_ARGUMENT, "invalid depth binding list".into()))?
+            .lines()
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let output = engine::convert_with_depth(input, target, &Limits::default(), &names)
+            .map_err(failure)?;
         let report = json(&output.report)?;
         Ok((output.bytes, report))
     })

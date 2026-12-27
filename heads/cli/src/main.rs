@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, bail};
-use bundle_fairy::{Limits, TargetProfile, convert, inspect};
+use bundle_fairy::{Limits, TargetProfile, convert_with_depth, inspect};
 use clap::{Parser, Subcommand};
 
 /// Convert Beat Saber assets between platforms and rendering setups.
@@ -27,6 +27,9 @@ enum Command {
         /// Replace the output file if it exists.
         #[arg(long)]
         force: bool,
+        /// Global raw device-depth sampler supplied externally (repeatable, Quest BiRP).
+        #[arg(long)]
+        depth_texture: Vec<String>,
     },
     /// List target profiles as JSON.
     Profiles,
@@ -43,6 +46,7 @@ fn main() -> anyhow::Result<()> {
             target,
             output,
             force,
+            depth_texture,
         } => {
             let target = TargetProfile::by_id(&target)?;
             if output.exists() {
@@ -53,7 +57,12 @@ fn main() -> anyhow::Result<()> {
                     bail!("{output:?} exists; pass --force to replace it");
                 }
             }
-            let converted = convert(&read(&input)?, target, &limits)?;
+            let converted = convert_with_depth(
+                &read(&input)?,
+                target,
+                &limits,
+                &depth_texture.into_iter().collect(),
+            )?;
             fs::write(&output, converted.bytes).with_context(|| format!("writing {output:?}"))?;
             print_json(&converted.report)
         }

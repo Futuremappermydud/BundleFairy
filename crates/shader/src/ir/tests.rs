@@ -5,6 +5,7 @@ use bundle_fairy_core::Error;
 
 use super::*;
 
+mod camera_depth;
 mod geometry;
 mod stages;
 mod tessellation;

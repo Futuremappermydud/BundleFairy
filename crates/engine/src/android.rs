@@ -24,6 +24,7 @@ pub fn convert_bundle(
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
+    depth: &std::collections::BTreeSet<String>,
 ) -> Result<(Vec<u8>, Bundle)> {
     let closed = pipeline == Pipeline::BuiltIn
         && bundle
@@ -51,6 +52,7 @@ pub fn convert_bundle(
             &mut report.entries,
             defaults.as_mut(),
             closed.then_some(&bundle),
+            depth,
         )?;
         if let Some(defaults) = defaults {
             // Apply all changes to the same material before serializing it.

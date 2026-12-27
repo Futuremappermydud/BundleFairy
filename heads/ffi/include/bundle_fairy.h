@@ -32,6 +32,11 @@ uint32_t bf_translator_revision(void);
 BfResult *bf_inspect(const uint8_t *input, size_t input_len);
 BfResult *bf_convert(const uint8_t *input, size_t input_len, const char *target);
 
+/* Like bf_convert, plus UTF-8 global device-depth samplers, one per line.
+ * depth may be NULL when depth_len is zero. */
+BfResult *bf_convert_with_depth(const uint8_t *input, size_t input_len, const char *target,
+                                const uint8_t *depth, size_t depth_len);
+
 int32_t bf_result_status(const BfResult *result);
 /* Converted bytes. Valid until the result is freed. */
 const uint8_t *bf_result_data(const BfResult *result, size_t *len);

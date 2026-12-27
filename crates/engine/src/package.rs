@@ -40,6 +40,7 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
 /// Maps a saber to a whacker. Other assets stay bare bundles.
 pub fn to_quest(
     bundle: Bundle,
+    depth: &std::collections::BTreeSet<String>,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
@@ -84,12 +85,18 @@ pub fn to_quest(
         break;
     }
     let Some((path, bytes, descriptor, thumbnail, [pc_name, android_name])) = mapped else {
-        return Ok(android::convert_bundle(bundle, None, pipeline, limits, report)?.0);
+        return Ok(android::convert_bundle(bundle, None, pipeline, limits, report, depth)?.0);
     };
     let pc = bundle.write_replacing(Compression::Lz4, BTreeMap::from([(path, bytes)]))?;
     let checked = bundle.reparse(&pc, limits)?;
-    let (android, verified) =
-        android::convert_bundle(checked, Some(&android_name), pipeline, limits, report)?;
+    let (android, verified) = android::convert_bundle(
+        checked,
+        Some(&android_name),
+        pipeline,
+        limits,
+        report,
+        depth,
+    )?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
     // Verification is finished. Its unpacked bytes can now hold the ZIP.
@@ -128,6 +135,7 @@ pub fn add_android(
                 pipeline,
                 limits,
                 report,
+                &Default::default(),
             )
             .map(|(bytes, _)| bytes)
         },

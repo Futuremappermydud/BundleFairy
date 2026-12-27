@@ -21,6 +21,7 @@ use bundle_fairy_unity::{
 use crate::shader_object::*;
 
 mod arrays;
+mod depth;
 mod fullscreen;
 mod geometry;
 pub(crate) mod instancing;
@@ -106,7 +107,13 @@ pub fn convert_shaders(
     entries: &mut Vec<ReportEntry>,
     mut defaults: Option<&mut crate::bump::BumpDefaults>,
     closed: Option<&bundle_fairy_unity::Bundle>,
+    external_depth: &BTreeSet<String>,
 ) -> Result<(BTreeSet<i64>, BTreeSet<i64>)> {
+    let depth_targets = if defaults.is_some() {
+        depth::inspect(file, limits)
+    } else {
+        BTreeMap::new()
+    };
     let mut ordinary = BTreeSet::new();
     let fullscreen = closed
         .and_then(|_| fullscreen::inspect(file, limits))
@@ -127,6 +134,10 @@ pub fn convert_shaders(
             .unwrap_or_default()
             .to_owned();
         let defaults_for_shader = unbound.get(&object.path_id).cloned().unwrap_or_default();
+        let depth = DepthInputs {
+            targets: depth_targets.get(&object.path_id),
+            globals: external_depth,
+        };
         let blit = fullscreen
             .get(&object.path_id)
             .and_then(|&dep| fullscreen::eligible(&shader, dep));
@@ -137,6 +148,7 @@ pub fn convert_shaders(
             blit,
             &defaults_for_shader,
             &BTreeMap::new(),
+            depth,
         )
         .map_err(|error| in_shader(&name, error))?;
         // Never change the material or re-encode its textures if ordinary
@@ -152,6 +164,7 @@ pub fn convert_shaders(
                 None,
                 &defaults_for_shader,
                 &groups,
+                depth,
             )
             && retry.2.need.save == 0
         {
@@ -234,6 +247,12 @@ struct Draws {
     need: arrays::Need,
 }
 
+#[derive(Clone, Copy)]
+struct DepthInputs<'a> {
+    targets: Option<&'a BTreeSet<String>>,
+    globals: &'a BTreeSet<String>,
+}
+
 fn convert_shader(
     shader: &mut Value,
     limits: &Limits,
@@ -241,6 +260,7 @@ fn convert_shader(
     blit: Option<fullscreen::Mode>,
     defaults: &samplers::Defaults,
     groups: &BTreeMap<String, Vec<String>>,
+    depth: DepthInputs<'_>,
 ) -> Result<(Fidelity, String, Draws)> {
     let form = shader.field("m_ParsedForm")?;
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
@@ -252,7 +272,19 @@ fn convert_shader(
             grabbed.insert(name.to_owned());
         }
     }
-    let global_depth = birp && camera_depth_is_global(form, &grabbed);
+    let mut depth_names = BTreeSet::new();
+    if birp {
+        depth_names.extend(depth.targets.into_iter().flatten().map(String::as_str));
+        depth_names.extend(
+            depth
+                .globals
+                .iter()
+                .map(String::as_str)
+                .chain([CAMERA_DEPTH])
+                .filter(|name| is_global(form, &grabbed, name)),
+        );
+    }
+    let global_depth = birp && is_global(form, &grabbed, CAMERA_DEPTH);
     let source = Blob::read_player(shader, D3D11, limits)?;
     let keyword_form = match form.get("m_KeywordNames") {
         Some(_) => {
@@ -271,6 +303,7 @@ fn convert_shader(
     let mut output = Output {
         blit: if birp { blit } else { None },
         defaults: birp.then_some(defaults),
+        depth_names,
         groups,
         need: arrays::Need::default(),
         source: &source,
@@ -329,8 +362,8 @@ fn convert_shader(
 }
 
 // A named grab or a material property can supply the same name locally.
-fn camera_depth_is_global(form: &Value, grabbed: &BTreeSet<String>) -> bool {
-    !grabbed.contains(CAMERA_DEPTH)
+fn is_global(form: &Value, grabbed: &BTreeSet<String>, name: &str) -> bool {
+    !grabbed.contains(name)
         && form
             .get("m_PropInfo")
             .and_then(|info| info.get("m_Props"))
@@ -338,7 +371,7 @@ fn camera_depth_is_global(form: &Value, grabbed: &BTreeSet<String>) -> bool {
             .is_some_and(|props| {
                 !props
                     .iter()
-                    .any(|prop| prop.get("m_Name").and_then(Value::as_str) == Some(CAMERA_DEPTH))
+                    .any(|prop| prop.get("m_Name").and_then(Value::as_str) == Some(name))
             })
 }
 
@@ -425,6 +458,7 @@ fn fragment_keys(vertices: &[Variant], fragments: &[Variant]) -> Result<bool> {
 }
 
 struct Output<'a> {
+    depth_names: BTreeSet<&'a str>,
     blit: Option<fullscreen::Mode>,
     defaults: Option<&'a samplers::Defaults>,
     groups: &'a BTreeMap<String, Vec<String>>,
@@ -925,6 +959,11 @@ impl Output<'_> {
                 Origin::Instanced => check_eye_independent(module)?,
             }
             ir::direct3d_clip_space(module, &PROJECTIONS, PROJECTION_PARAMETERS);
+            if !self.depth_names.is_empty()
+                && ir::adapt_camera_depth(module, |name| self.depth_names.contains(name))
+            {
+                notes.insert("adapted raw device depth consumers to reversed D3D depth");
+            }
         }
         let is_grabbed = |name: &str| self.grabbed.contains(name);
         if modules
@@ -973,13 +1012,30 @@ impl Output<'_> {
                 glsl::write_pipeline(pipeline, &fragment_module, multiview)?,
             ),
         };
-        let code = linked.source.clone().into_bytes();
+        let code = program_code(&linked.source, self.defaults.is_some());
         let mut output = vertex.program.with_code(kind, code);
         // Unity's own value for Direct3D has extra bits, so work it out.
         output.source_map = channel_map(&vertex.program);
         describe(&mut output, &linked, &sources)?;
         Ok((output, notes))
     }
+}
+
+/// Each stage is a separate source at Unity's compile hook. Emit the
+/// capability only for linked D3D11 -> GLES BiRP programs, after #version.
+fn program_code(source: &str, birp: bool) -> Vec<u8> {
+    const READY: &str = "#define BUNDLE_FAIRY_BIRP_READY 1\n";
+    if !birp {
+        return source.as_bytes().to_owned();
+    }
+    let mut code = Vec::with_capacity(source.len() + 2 * READY.len());
+    for line in source.split_inclusive('\n') {
+        code.extend_from_slice(line.as_bytes());
+        if line.starts_with("#version ") {
+            code.extend_from_slice(READY.as_bytes());
+        }
+    }
+    code
 }
 
 /// The variants that go into one program.
@@ -2296,6 +2352,19 @@ mod tests {
     }
 
     #[test]
+    fn ready_contract_is_scoped_to_each_birp_stage() {
+        let input =
+            "#ifdef VERTEX\n#version 310 es\n#endif\n#ifdef FRAGMENT\n#version 310 es\n#endif\n";
+        assert_eq!(program_code(input, false), input.as_bytes());
+        let code = String::from_utf8(program_code(input, true)).unwrap();
+        assert_eq!(
+            code.matches("#version 310 es\n#define BUNDLE_FAIRY_BIRP_READY 1\n")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn camera_depth_requires_linked_2d_or_array_binding() {
         let mut program = variant(&[], &[]).program;
         program.bindings = vec![texture(CAMERA_DEPTH, 0, TEXTURE_2D, false)];
@@ -2326,10 +2395,12 @@ mod tests {
             fields(vec![("m_PropInfo", info)])
         };
         let mut grabs = BTreeSet::from(["_GrabTexture".into()]);
-        assert!(camera_depth_is_global(&form("_MainTex"), &grabs));
-        assert!(!camera_depth_is_global(&form(CAMERA_DEPTH), &grabs));
+        assert!(is_global(&form("_MainTex"), &grabs, "_SecondaryZ"));
+        assert!(!is_global(&form("_SecondaryZ"), &grabs, "_SecondaryZ"));
+        assert!(is_global(&form("_MainTex"), &grabs, CAMERA_DEPTH));
+        assert!(!is_global(&form(CAMERA_DEPTH), &grabs, CAMERA_DEPTH));
         grabs.insert(CAMERA_DEPTH.into());
-        assert!(!camera_depth_is_global(&form("_MainTex"), &grabs));
+        assert!(!is_global(&form("_MainTex"), &grabs, CAMERA_DEPTH));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Cursor, Write},
 };
 
@@ -29,6 +29,26 @@ pub const IS_SERIALIZED: u32 = 4;
 /// back as a `.whacker`. An asset that already suits the target comes back
 /// unchanged. The bundles of a Vivify map can only be converted one by one.
 pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<Conversion> {
+    convert_with_depth(input, target, limits, &BTreeSet::new())
+}
+
+/// Additional global samplers whose producer supplies raw device depth.
+/// Local material properties and grabbed textures take precedence.
+pub fn convert_with_depth(
+    input: &[u8],
+    target: &TargetProfile,
+    limits: &Limits,
+    depth: &BTreeSet<String>,
+) -> Result<Conversion> {
+    if !depth.is_empty()
+        && (!input.starts_with(Bundle::MAGIC)
+            || target.platform != Platform::Android
+            || target.pipeline != Pipeline::BuiltIn)
+    {
+        return Err(Error::Unsupported(
+            "external depth bindings require a bare Quest BiRP bundle".into(),
+        ));
+    }
     match (
         target.platform,
         target.graphics,
@@ -85,6 +105,7 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
             },
             (Platform::Android, _) => Some(package::to_quest(
                 bundle,
+                depth,
                 target.pipeline,
                 limits,
                 &mut report,

@@ -44,4 +44,11 @@ inline Result convert(std::string_view input, const std::string &target) {
                            target.c_str()));
 }
 
+inline Result convert(std::string_view input, const std::string &target,
+                      std::string_view depth) {
+  return Result(bf_convert_with_depth(
+      reinterpret_cast<const uint8_t *>(input.data()), input.size(), target.c_str(),
+      reinterpret_cast<const uint8_t *>(depth.data()), depth.size()));
+}
+
 }  // namespace bundle_fairy

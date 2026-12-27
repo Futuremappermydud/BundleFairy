@@ -379,6 +379,10 @@ fn convert_for_test(shader: &mut Value, limits: &Limits) -> Result<Fidelity> {
         None,
         &Default::default(),
         &Default::default(),
+        DepthInputs {
+            targets: None,
+            globals: &BTreeSet::new(),
+        },
     )
     .map(|result| result.0)
 }
