@@ -14,20 +14,7 @@ use crate::{
 use super::{EmittedStage, Options, SharedBuffer, Stereo, emit};
 
 fn module(stage: Stage) -> Module {
-    Module {
-        stage,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
-        body: Vec::new(),
-        uses_clip_space: false,
-        is_direct3d_position: false,
-    }
+    Module::new(stage)
 }
 
 fn varying(name: &str, index: u32, width: u8) -> Varying {

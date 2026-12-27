@@ -29,18 +29,20 @@ const MODES: [Stereo; 3] = [Stereo::Mono, Stereo::Instanced, Stereo::SinglePass]
 
 struct Variant {
     name: String,
-    before: [Option<ShaderProgram>; 4],
+    before: Stages,
     screens: BTreeSet<String>,
     stereo_source: bool,
-    tessellated: bool,
+    /// The first stage of the pass that cannot be written.
+    other_stage: Option<&'static str>,
 }
 
 struct DrawCase<'a> {
     source: &'a Variant,
-    after: [Option<ShaderProgram>; 4],
+    after: Stages,
 }
 
-pub fn run() -> Result<()> {
+/// Draws the variants whose name contains `only`.
+pub fn run(only: &str) -> Result<()> {
     let root = crate::root().canonicalize()?;
     let work = root.join("target/render");
     fs::create_dir_all(&work)?;
@@ -48,13 +50,14 @@ pub fn run() -> Result<()> {
     let mut variants = Vec::new();
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
-    let manifest = fs::read_to_string(root.join("corpus/manifest.toml"))?;
-    for asset in toml::from_str::<crate::Manifest>(&manifest)?.asset {
-        let data = crate::verified(&asset)?;
+    for asset in crate::corpus::assets()? {
+        let data = asset.read()?;
         for (_, bundle) in crate::rewrite::bundles(&data)? {
             collect(&bundle, asset.id, &mut variants, &mut seen, &mut failures)?;
         }
     }
+    variants.retain(|variant| variant.name.contains(only));
+    ensure!(!variants.is_empty(), "no variant's name contains {only:?}");
     println!(
         "{} distinct pairs, {} shader blobs excluded",
         variants.len(),
@@ -102,7 +105,7 @@ fn collect(
     failures: &mut Vec<String>,
 ) -> Result<()> {
     let limits = Limits::default();
-    let shaders = BTreeMap::from_iter(shaders(bundle)?);
+    let shaders = shaders(bundle)?;
     for shader in shaders.values() {
         let platform = shader.field("platforms")?.as_array().unwrap_or_default();
         if !platform.iter().any(|platform| platform.as_u64() == Some(4)) {
@@ -134,8 +137,12 @@ fn collect(
         for (index, pass) in passes.into_iter().enumerate() {
             let vertex = by_keywords(pass, "progVertex", &programs)?;
             let pixel = by_keywords(pass, "progFragment", &programs)?;
-            let tessellated = !by_keywords(pass, "progHull", &programs)?.is_empty()
-                || !by_keywords(pass, "progDomain", &programs)?.is_empty();
+            let mut other_stage = None;
+            for stage in ["progHull", "progDomain", "progGeometry"] {
+                if other_stage.is_none() && !by_keywords(pass, stage, &programs)?.is_empty() {
+                    other_stage = Some(stage);
+                }
+            }
             let combinations: BTreeSet<_> = vertex.keys().chain(pixel.keys()).collect();
             for words in combinations {
                 let (Some(vs), Some(ps)) = (matching(&vertex, words), matching(&pixel, words))
@@ -157,10 +164,10 @@ fn collect(
                 let words = words.iter().cloned().collect::<Vec<_>>().join(" ");
                 variants.push(Variant {
                     name: format!("{id} {name} pass {index} [{words}]"),
-                    before: [Some(vs.clone()), None, None, Some(ps.clone())],
+                    before: [Some(vs.clone()), None, None, None, Some(ps.clone())],
                     screens,
                     stereo_source,
-                    tessellated,
+                    other_stage,
                 });
             }
         }
@@ -269,14 +276,13 @@ fn lower(program: &ShaderProgram) -> Result<Module> {
     })?)
 }
 
-fn translate(variant: &Variant, mode: Stereo) -> Result<[Option<ShaderProgram>; 4]> {
+fn translate(variant: &Variant, mode: Stereo) -> Result<Stages> {
     let vertex = variant.before[0].as_ref().context("no vertex stage")?;
-    let pixel = variant.before[3].as_ref().context("no pixel stage")?;
+    let pixel = variant.before[PIXEL].as_ref().context("no pixel stage")?;
     let (mut vs, mut ps) = (lower(vertex)?, lower(pixel)?);
-    ensure!(
-        !variant.tessellated,
-        "tessellation requires hull and domain stages"
-    );
+    if let Some(stage) = variant.other_stage {
+        bail!("{stage} cannot be written");
+    }
     if mode != Stereo::Mono {
         let screen = |name: &str| variant.screens.contains(name);
         ir::multiview(&mut vs, &CAMERAS, screen)?;
@@ -337,6 +343,7 @@ fn translate(variant: &Variant, mode: Stereo) -> Result<[Option<ShaderProgram>; 
     )?;
     Ok([
         Some(metadata(vertex, emitted.vertex)?),
+        None,
         None,
         None,
         Some(metadata(pixel, emitted.pixel)?),
@@ -413,44 +420,25 @@ fn draw_all(
 ) -> Result<()> {
     let mut selected: Vec<_> = (0..cases.len()).collect();
     let mut outcomes = BTreeMap::new();
+    let mut nudges = BTreeMap::new();
     let mut setup = BTreeMap::new();
     for seed in 0..SEEDS {
-        let batches: Vec<_> = selected.chunks(32).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        thread::scope(|scope| -> Result<()> {
-            let workers: Vec<_> = (0..WORKERS)
-                .map(|worker| {
-                    let (next, batches) = (&next, &batches);
-                    scope.spawn(move || -> Result<_> {
-                        let mut results = Vec::new();
-                        while let Some(batch) =
-                            batches.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                        {
-                            results.extend(draw_batch(
-                                program, work, cases, mode, batch, seed, worker,
-                            )?);
-                        }
-                        Ok(results)
-                    })
-                })
-                .collect();
-            for worker in workers {
-                for (index, result) in worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("render worker panicked"))??
-                {
-                    match result {
-                        Ok(outcome) => {
-                            outcomes.insert(index, outcome);
-                        }
-                        Err(error) => {
-                            setup.insert(index, error);
-                        }
+        let mut different = Vec::new();
+        for (index, result) in draw_batches(program, work, cases, mode, &selected, (seed, false))? {
+            match result {
+                Ok(outcome) => {
+                    if outcome.different != [0, 0] {
+                        different.push(index);
                     }
+                    outcomes.insert(index, outcome);
+                }
+                Err(error) => {
+                    setup.insert(index, error);
                 }
             }
-            Ok(())
-        })?;
+        }
+        let nudged = draw_batches(program, work, cases, mode, &different, (seed, true))?;
+        nudges.extend(nudged);
         selected.retain(|index| {
             outcomes.get(index).is_some_and(|outcome| {
                 outcome.error.is_none()
@@ -462,7 +450,7 @@ fn draw_all(
             break;
         }
     }
-    let (mut accepted, mut matched, mut blank, mut different) = (0, 0, 0, 0);
+    let (mut accepted, mut matched, mut blank, mut unstable, mut different) = (0, 0, 0, 0, 0);
     let mut rejected = BTreeMap::new();
     for (index, case) in cases.iter().enumerate() {
         if let Some(error) = setup.get(&index).map(String::as_str).or_else(|| {
@@ -476,10 +464,22 @@ fn draw_all(
         } else if let Some(outcome) = outcomes.get(&index) {
             accepted += 1;
             if outcome.different != [0, 0] {
-                different += 1;
+                let nudged = match nudges.get(&index) {
+                    Some(Ok(nudged)) if nudged.error.is_none() => nudged.different,
+                    _ => [0, 0],
+                };
+                let sum = |pixels: [u32; 2]| pixels[0] + pixels[1];
+                let is_unstable = 2 * sum(nudged) >= sum(outcome.different);
+                unstable += usize::from(is_unstable);
+                different += usize::from(!is_unstable);
                 failures.push(format!(
-                    "{mode:?} {}: {:?} of {:?} pixels differ, by up to {:?}",
-                    case.source.name, outcome.different, outcome.covered, outcome.largest
+                    "{mode:?} {}: {:?} of {:?} pixels differ, by up to {:?}; {nudged:?} when the \
+                     original is drawn with nudged settings{}",
+                    case.source.name,
+                    outcome.different,
+                    outcome.covered,
+                    outcome.largest,
+                    if is_unstable { "" } else { ": NOT EXPLAINED" }
                 ));
             } else if outcome.covered.contains(&0) {
                 blank += 1;
@@ -490,7 +490,8 @@ fn draw_all(
         }
     }
     println!(
-        "{mode:?}: {accepted} accepted by D3D11, {matched} matched at 0.1%, {blank} blank, {different} differed"
+        "{mode:?}: {accepted} accepted by D3D11, {matched} matched at 0.1%, {blank} blank, \
+         {unstable} as unstable as the original, {different} differed"
     );
     for (reason, count) in rejected {
         println!("  {count} {reason}");
@@ -500,19 +501,34 @@ fn draw_all(
 
 type DrawResult = (usize, Result<Outcome, String>);
 
+/// Draws the chosen cases in several processes at once. If nudged, compares the
+/// original with itself after [`Nudge::Settings`].
+fn draw_batches(
+    program: &Path,
+    work: &Path,
+    cases: &[DrawCase<'_>],
+    mode: Stereo,
+    selected: &[usize],
+    look: (u64, bool),
+) -> Result<Vec<DrawResult>> {
+    in_batches(selected, 32, |batch, worker| {
+        draw_batch(program, work, cases, mode, batch, look, worker)
+    })
+}
+
 fn draw_batch(
     program: &Path,
     work: &Path,
     cases: &[DrawCase<'_>],
     mode: Stereo,
     selected: &[usize],
-    seed: u64,
+    look: (u64, bool),
     worker: usize,
 ) -> Result<Vec<DrawResult>> {
     let mut jobs = String::new();
     let mut results = Vec::new();
     for index in selected {
-        match job(&cases[*index], *index, mode, seed) {
+        match job(&cases[*index], *index, mode, look) {
             Ok(job) => writeln!(jobs, "{job}")?,
             Err(error) => results.push((*index, Err(error.to_string()))),
         }
@@ -534,21 +550,28 @@ fn draw_batch(
     Ok(results)
 }
 
-fn job(case: &DrawCase<'_>, index: usize, mode: Stereo, seed: u64) -> Result<serde_json::Value> {
+fn job(
+    case: &DrawCase<'_>,
+    index: usize,
+    mode: Stereo,
+    (seed, nudged): (u64, bool),
+) -> Result<serde_json::Value> {
     let screen = |_: usize, _: u32, name: &str| case.source.screens.contains(name);
-    let describe_eye = |programs, view| {
+    let describe_nudged = |programs, view, nudge| {
         describe(
             programs,
             Scene {
                 view,
                 seed,
                 depth: Depth::Forward,
-                nudged: false,
+                nudge,
+                split: true,
             },
             false,
             &screen,
         )
     };
+    let describe_eye = |programs, view| describe_nudged(programs, view, Nudge::Nothing);
     let source_layout = if case.source.stereo_source {
         Layout::Packed
     } else {
@@ -558,6 +581,15 @@ fn job(case: &DrawCase<'_>, index: usize, mode: Stereo, seed: u64) -> Result<ser
         describe_eye(&case.source.before, View::Eye(0, source_layout))?,
         describe_eye(&case.source.before, View::Eye(1, source_layout))?,
     ];
+    if nudged {
+        let nudged = |eye| {
+            let view = View::Eye(eye, source_layout);
+            describe_nudged(&case.source.before, view, Nudge::Settings)
+        };
+        return Ok(json!({
+            "name": index.to_string(), "eyes": before, "separate": [nudged(0)?, nudged(1)?],
+        }));
+    }
     Ok(if mode == Stereo::Instanced {
         json!({ "name": index.to_string(), "eyes": before, "stereo": describe_eye(&case.after, View::Both)? })
     } else {

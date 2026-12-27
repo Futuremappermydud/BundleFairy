@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Unity's vertex shaders pass the eye to geometry shaders by this name. It stays
+/// there as an ordinary value.
+const VERTEX_EYE: &str = "BLENDINDICES";
+
 #[derive(Debug, Clone, Default)]
 pub struct SinglePassInput {
     /// Binding of UnityStereoGlobals, when it is present.
@@ -19,58 +23,20 @@ pub struct SinglePassOutput {
     pub added_globals: Option<u32>,
 }
 
-#[derive(Clone, Copy)]
-struct Lane(u32, Component);
-
-impl Lane {
-    fn from_element(element: &SignatureElement) -> Result<Self> {
-        let register = element
-            .register
-            .ok_or_else(|| Error::Malformed("stereo semantic without a register".into()))?;
-        let mut components = element.mask.components();
-        match (components.next(), components.next()) {
-            (Some(component), None) => Ok(Self(register, component)),
-            _ => Err(unsupported("stereo semantic with several components")),
-        }
-    }
-
-    fn overlaps(self, operand: &Operand, file: RegisterFile) -> bool {
-        let OperandKind::Register {
-            file: actual,
-            indices,
-        } = &operand.kind
-        else {
-            return false;
-        };
-        if *actual != file {
-            return false;
-        }
-        let same_register = match indices.last() {
-            Some(Index::Immediate(slot)) => *slot == self.0,
-            _ => true,
-        };
-        same_register
-            && match operand.components {
-                Components::Select(component) => component == self.1,
-                Components::Mask(mask) => mask.contains(self.1),
-                Components::Swizzle(components) => components.contains(&self.1),
-                _ => true,
-            }
-    }
-}
-
 /// Rewrites one Unity SPI program for a per-eye draw on a double-wide target.
 pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePassOutput> {
     let chunks = dxbc::chunks(container)?;
     let mut program = decode_program(&chunks)?;
-    if matches!(program.stage, Stage::Geometry | Stage::Compute) {
-        return Err(unsupported(format!(
-            "single-pass stereo for {}",
-            program.stage
-        )));
+    match program.stage {
+        Stage::Compute => return Err(unsupported("single-pass stereo for cs")),
+        Stage::Geometry => {
+            check_geometry(&program)?;
+        }
+        _ => {}
     }
     let mut signatures = Vec::new();
     let mut input_eye = None;
+    let mut vertex_eye = None;
     let mut output_eye = None;
     let mut instance = None;
     let mut instance_output = None;
@@ -100,14 +66,17 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                 || item.name.eq_ignore_ascii_case("SV_InstanceID")
             {
                 match (program.stage, direction) {
-                    (Stage::Vertex | Stage::Pixel, SignatureDirection::Input) => {
-                        instance = Some(Lane::from_element(&item)?)
-                    }
-                    (Stage::Vertex, SignatureDirection::Output) => {
-                        instance_output = Some(Lane::from_element(&item)?)
-                    }
+                    (_, SignatureDirection::Input) => instance = Some(Lane::from_element(&item)?),
+                    (
+                        Stage::Vertex | Stage::Domain | Stage::Geometry,
+                        SignatureDirection::Output,
+                    ) => instance_output = Some(Lane::from_element(&item)?),
                     _ => {}
                 }
+            }
+            if direction == SignatureDirection::Input && item.name.eq_ignore_ascii_case(VERTEX_EYE)
+            {
+                vertex_eye = Lane::from_element(&item).ok();
             }
             keep_feature |= item.system == SignatureSemantic::ViewportArrayIndex;
             elements.push(item);
@@ -115,11 +84,15 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
         signature.elements = elements;
         signatures.push((chunk.tag, direction, signature));
     }
-    let input_file = if matches!(program.stage, Stage::Hull | Stage::Domain) {
-        RegisterFile::InputControlPoint
-    } else {
-        RegisterFile::Input
-    };
+    // Outside of the control point phase, which is refused, a hull shader's
+    // outputs belong to the patch.
+    let output_eye = output_eye.filter(|_| program.stage != Stage::Hull);
+    check_computed(
+        &program,
+        [input_eye, instance],
+        [output_eye, instance_output],
+    )?;
+    let input_file = input_file(program.stage);
     let first_slot = next_slot(&program);
     let mut rewrite = Rewrite {
         input_eye,
@@ -168,6 +141,12 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                 *dimension = Dimension::Texture2d;
             }
             Instruction::Operation(operation) => {
+                // It reads its inputs from another register file.
+                if operation.opcode == Opcode::HsControlPointPhase {
+                    return Err(unsupported(
+                        "single-pass stereo for a hull control point phase",
+                    ));
+                }
                 if let Some(lane) = output_eye
                     && operation
                         .operands
@@ -189,6 +168,18 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                         .first()
                         .is_some_and(|operand| operand.components == Components::Mask(mask(lane.1)))
                     {
+                        // A temporary is taken to hold the eye.
+                        let is_eye = |source: &Operand| {
+                            matches!(source.register(), Some((RegisterFile::Temp, _)))
+                                || [input_eye, instance, vertex_eye]
+                                    .iter()
+                                    .flatten()
+                                    .any(|lane| lane.is(source, input_file))
+                        };
+                        if !writes_zero(operation) && !operation.operands.iter().skip(1).any(is_eye)
+                        {
+                            return Err(unsupported("output slice other than the eye"));
+                        }
                         continue;
                     }
                     return Err(unsupported("combined output write of the stereo eye"));
@@ -238,7 +229,11 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
         code.push(instruction);
     }
     drop(instructions);
-    if !used_instance && let Some(lane) = instance {
+    // The other stages have to keep matching the one before them.
+    if !used_instance
+        && matches!(program.stage, Stage::Vertex | Stage::Pixel)
+        && let Some(lane) = instance
+    {
         code.retain(|instruction| {
             !matches!(instruction, Instruction::Declaration(Declaration::Input { register, .. })
                 if register.components == Components::Mask(mask(lane.1))
@@ -255,10 +250,16 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
         }
     }
     if let (Some(temp), Some(lane)) = (inst_temp, instance) {
+        // Each of its phases has temporaries of its own.
+        if program.stage == Stage::Hull {
+            return Err(unsupported(
+                "computing with the instance id in a hull shader",
+            ));
+        }
         let eye = eye_index(rewrite.eye_slot()?, Components::Select(Component::X));
         let dst_write = write(RegisterFile::Temp, temp, Component::X);
         let dst_read = read(RegisterFile::Temp, temp, Component::X);
-        let src = read(RegisterFile::Input, lane.0, lane.1);
+        let src = lane.read(program.stage);
         let start = code
             .iter()
             .position(|item| matches!(item, Instruction::Operation(_)))
@@ -398,8 +399,7 @@ impl Rewrite {
         let OperandKind::Immediate(shift) = amount.kind else {
             return Ok(false);
         };
-        if shift == 0 || shift >= 32 || *source != read(RegisterFile::Input, instance.0, instance.1)
-        {
+        if shift == 0 || shift >= 32 || !instance.is(source, self.input_file) {
             return Ok(false);
         }
         let Some((RegisterFile::Temp, Some(temp))) = dest.register() else {
@@ -436,10 +436,18 @@ impl Rewrite {
         let mut used_instance = false;
         let mut matched_fast = false;
         if let Some(lane) = self.instance {
-            let opcode = operation.opcode;
+            let (opcode, file) = (operation.opcode, self.input_file);
+            // Unity also writes `and dst, l(1), id`.
+            if opcode == Opcode::And
+                && let [_, one, operand] = operation.operands.as_mut_slice()
+                && *one == scalar(1)
+                && lane.is(operand, file)
+            {
+                std::mem::swap(one, operand);
+            }
             match operation.operands.as_mut_slice() {
                 [_, operand, bit]
-                    if *operand == read(RegisterFile::Input, lane.0, lane.1)
+                    if lane.is(operand, file)
                         && *bit == scalar(1)
                         && matches!(opcode, Opcode::And | Opcode::Ushr) =>
                 {
@@ -455,7 +463,7 @@ impl Rewrite {
                 [dest, width, offset, source, base]
                     if opcode == Opcode::Bfi
                         && *width == scalar(1)
-                        && *source == read(RegisterFile::Input, lane.0, lane.1)
+                        && lane.is(source, file)
                         && *base == scalar(0)
                         && matches!(offset.kind, OperandKind::Immediate(shift) if shift < 32) =>
                 {
@@ -475,11 +483,9 @@ impl Rewrite {
                     matched_fast = true;
                 }
                 [dest, source]
-                    if opcode == Opcode::Mov
-                        && *source == read(RegisterFile::Input, lane.0, lane.1)
-                        && self
-                            .instance_output
-                            .is_some_and(|out| out.overlaps(dest, RegisterFile::Output)) =>
+                    if self
+                        .instance_output
+                        .is_some_and(|out| lane.passes_to(out, opcode, dest, source, file)) =>
                 {
                     used_instance = true;
                     matched_fast = true;
@@ -494,19 +500,24 @@ impl Rewrite {
                         if let OperandKind::Register { indices, .. } = &mut operand.kind {
                             for idx in indices {
                                 if let Index::Relative { base, .. } = idx {
-                                    used_instance |=
-                                        replace_instance_operand(base, lane, inst_temp, alloc)?;
+                                    used_instance |= replace_instance_operand(
+                                        base, lane, file, inst_temp, alloc,
+                                    )?;
                                 }
                             }
                         }
-                        if lane.overlaps(operand, RegisterFile::Input) {
+                        if lane.overlaps(operand, file) {
                             return Err(unsupported("write to the instance ID input"));
                         }
                     } else {
-                        used_instance |= replace_instance_operand(operand, lane, inst_temp, alloc)?;
+                        used_instance |=
+                            replace_instance_operand(operand, lane, file, inst_temp, alloc)?;
                     }
                 }
             }
+        }
+        if !matched_fast && let Some(lane) = self.instance_output {
+            lane.check_made_up(operation)?;
         }
         for operand in &mut operation.operands {
             self.eye_operand(operand)?;
@@ -641,6 +652,7 @@ fn screen_resource(input: &SinglePassInput, operand: &Operand) -> bool {
 fn replace_instance_operand(
     operand: &mut Operand,
     lane: Lane,
+    file: RegisterFile,
     temp: &mut Option<u32>,
     alloc: &mut impl FnMut() -> Result<u32>,
 ) -> Result<bool> {
@@ -648,11 +660,11 @@ fn replace_instance_operand(
     if let OperandKind::Register { indices, .. } = &mut operand.kind {
         for index in indices {
             if let Index::Relative { base, .. } = index {
-                replaced |= replace_instance_operand(base, lane, temp, alloc)?;
+                replaced |= replace_instance_operand(base, lane, file, temp, alloc)?;
             }
         }
     }
-    if !lane.overlaps(operand, RegisterFile::Input) {
+    if !lane.overlaps(operand, file) {
         return Ok(replaced);
     }
     let components = match operand.components {

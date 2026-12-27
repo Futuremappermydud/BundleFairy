@@ -1,6 +1,6 @@
-//! Writes linked shader stages as one GLSL ES program.
+//! Writes the stages of a pass as one GLSL ES program.
 //!
-//! The text follows what Unity 2019.3 stores for Quest: both stages in one
+//! The text follows what Unity 2019.3 stores for Quest: all stages in one
 //! string, separated by `#ifdef`, with the same macros at the top. Unity's
 //! player may edit those macros for the device it finds, so they are kept as
 //! they are. Names are Unity's too, because the player binds by name.
@@ -8,14 +8,15 @@
 use std::{collections::BTreeSet, fmt::Write as _};
 
 mod array_blocks;
-mod geometry;
 pub mod parse;
-mod tessellation;
+mod pipeline;
+
 pub use array_blocks::ArrayBlock;
-pub use geometry::write_geometry;
-pub use tessellation::write_tessellated_geometry;
+pub use pipeline::write_pipeline;
 
 use bundle_fairy_core::{Error, Result};
+
+use crate::sm5::Stage;
 
 use crate::ir::{
     Binary, Block, Comparison, Expr, ExprKind, Function, Module, Place, Sample, SampleMode, Scalar,
@@ -26,7 +27,7 @@ use crate::ir::{
 pub struct Options {
     /// Write GLSL ES 3.10, which structured buffers need, instead of 3.00.
     pub es31: bool,
-    /// Draw both eyes with OVR multiview and explicit layers on geometry passes.
+    /// Draw both eyes at once through `GL_OVR_multiview2`.
     pub multiview: bool,
 }
 
@@ -36,9 +37,8 @@ pub struct Linked {
     pub source: String,
     pub fragment_uniforms: Vec<Uniform>,
     pub vertex_uniforms: Vec<Uniform>,
-    pub hull_uniforms: Vec<Uniform>,
-    pub domain_uniforms: Vec<Uniform>,
-    pub geometry_uniforms: Vec<Uniform>,
+    /// Those of the hull, domain and geometry stages, if there are any.
+    pub other_uniforms: Vec<Vec<Uniform>>,
     /// In binding order.
     pub textures: Vec<Texture>,
     /// Uniform blocks in binding order. `None` is `UnityStereoGlobals`.
@@ -48,6 +48,16 @@ pub struct Linked {
     /// Binding and name of each storage buffer.
     pub buffers: Vec<(u32, String)>,
 }
+
+const MULTIVIEW: &str = "#extension GL_OVR_multiview2 : require\n";
+
+/// Prefixes of values that stages pass on, by the stage that writes them.
+const VS: &str = "vs";
+const HS: &str = "hs";
+const DS: &str = "ds";
+const GS: &str = "gs";
+/// For values that are kept until they can be passed on.
+const HELD: &str = "bf_out";
 
 const MACROS: &str = "\
 #define HLSLCC_ENABLE_UNIFORM_BUFFERS 1
@@ -93,32 +103,112 @@ vec4 bf_toDirect3d(vec4 row)
 }
 ";
 
+/// Writes the position for OpenGL's clip space.
+const TO_OPENGL: &str = "    gl_Position = vec4(bf_position.x, -bf_position.y, \
+    bf_position.w - 2.0 * bf_position.z, bf_position.w);\n";
+
 /// Links two stages. Interfaces are matched by semantic, as Direct3D does.
 pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
-    write_stages(vertex, None, None, fragment, options)
+    write_pair(vertex, fragment, options, false)
 }
 
-fn write_stages(
+/// Like [`write`], but allow an intermediate fragment stage to exceed the
+/// sampler budget while planning texture packing. All other checks still apply.
+pub fn write_for_packing(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
+    write_pair(vertex, fragment, options, true)
+}
+
+fn write_pair(
     vertex: &Module,
-    tessellation: Option<&crate::ir::Tessellation>,
-    geometry: Option<&crate::ir::Geometry>,
     fragment: &Module,
     options: Options,
+    defer_fragment_limit: bool,
 ) -> Result<Linked> {
-    let producer = geometry.map_or(vertex, |g| &g.module);
-    let mut outputs = producer.outputs.clone();
+    if vertex.stage != Stage::Vertex || fragment.stage != Stage::Pixel {
+        return Err(Error::Unsupported("stages other than two".into()));
+    }
+    let (outputs, inputs) = link(&vertex.outputs, &fragment.inputs)?;
+    let linked_widths: Vec<u8> = inputs.iter().map(|(_, input)| input.ty.width).collect();
+    let mut vertex_writer = Writer::new(vertex, options, &[]);
+    let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
+    vertex_writer.body();
+    fragment_writer.body();
+    let stereo = vertex_writer.stereo || fragment_writer.stereo;
+    let Resources {
+        textures,
+        blocks,
+        array_blocks,
+        buffers,
+    } = resources(&[fragment, vertex], stereo, defer_fragment_limit)?;
+    if !buffers.is_empty() && !options.es31 {
+        return Err(Error::Unsupported(
+            "structured buffer in GLSL ES 3.00".into(),
+        ));
+    }
+
+    let shared = Shared {
+        options,
+        textures: &textures,
+        blocks: &blocks,
+        array_blocks: &array_blocks,
+        passes_eye: options.multiview && (fragment_writer.eye || fragment_writer.stereo),
+        eye_location: outputs.len(),
+    };
+    let mut source = String::from("#ifdef VERTEX\n");
+    shared.header(&mut source, vertex);
+    if options.multiview {
+        source.push_str("layout(num_views = 2) in;\n");
+    }
+    for input in &vertex.inputs {
+        let (ty, name) = (type_name(input.ty), attribute(input));
+        line(&mut source, format_args!("in highp {ty} {name};"));
+    }
+    for (location, output) in outputs.iter().enumerate() {
+        shared.varying(&mut source, "out", location, output, &passed(VS, output));
+    }
+    shared.eye(&mut source, "out");
+    vertex_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n#ifdef FRAGMENT\n");
+
+    shared.header(&mut source, fragment);
+    for (location, input) in &inputs {
+        match location {
+            Some(location) => {
+                shared.varying(&mut source, "in", *location, input, &passed(VS, input));
+            }
+            None => declare_missing(&mut source, input, VS),
+        }
+    }
+    shared.eye(&mut source, "in");
+    declare_targets(&mut source, fragment);
+    fragment_writer.finish(&mut source, &shared);
+    source.push_str("\n#endif\n");
+
+    Ok(Linked {
+        source,
+        fragment_uniforms: shared.loose(fragment),
+        vertex_uniforms: shared.loose(vertex),
+        other_uniforms: Vec::new(),
+        textures,
+        blocks,
+        array_blocks,
+        buffers,
+    })
+}
+
+/// A value that a stage gets, and the location of the output it comes from.
+type LinkedInput = (Option<usize>, Varying);
+
+/// Finds the output for each input. What is returned is declared alike on both
+/// sides, so an input can be wider than the stage asked for.
+fn link(outputs: &[Varying], wanted: &[Varying]) -> Result<(Vec<Varying>, Vec<LinkedInput>)> {
+    let mut outputs = outputs.to_vec();
     let mut inputs = Vec::new();
-    for input in &fragment.inputs {
+    for input in wanted {
         let mut candidates = outputs.iter_mut().enumerate();
         let found = candidates
             .find(|(_, output)| (&output.name, output.index) == (&input.name, input.index));
         let Some((location, output)) = found else {
-            if geometry.is_some() {
-                return Err(Error::Unsupported(format!(
-                    "geometry output missing for {}",
-                    input.name
-                )));
-            }
             // Direct3D leaves this undefined. Zero is at least stable.
             inputs.push((None, input.clone()));
             continue;
@@ -137,49 +227,37 @@ fn write_stages(
     for (_, input) in &mut inputs {
         input.flat |= input.ty.scalar != Scalar::Float;
     }
+    Ok((outputs, inputs))
+}
 
-    let linked_widths: Vec<u8> = inputs.iter().map(|(_, input)| input.ty.width).collect();
+/// Textures in one stage. OpenGL ES 3 guarantees no more, and a program with more
+/// may not link.
+const MAX_TEXTURES: usize = 16;
+
+/// What a host has to bind, as in [`Linked`].
+struct Resources {
+    textures: Vec<Texture>,
+    blocks: Vec<Option<Block>>,
+    array_blocks: Vec<ArrayBlock>,
+    buffers: Vec<(u32, String)>,
+}
+
+/// Lists what the stages need. `stereo` says if any reads `UnityStereoGlobals`.
+fn resources(modules: &[&Module], stereo: bool, defer_fragment_limit: bool) -> Result<Resources> {
     let mut textures: Vec<Texture> = Vec::new();
     let mut blocks: Vec<Option<Block>> = Vec::new();
     let mut buffers: Vec<(u32, String)> = Vec::new();
-    let mut vertex_writer = Writer::new(vertex, options, &[]);
-    vertex_writer.corner_helper = geometry.is_some() && tessellation.is_none();
-    vertex_writer.patch_output = tessellation.map(|_| tessellation::VERTEX_OUT);
-    let mut fragment_writer = Writer::new(fragment, options, &linked_widths);
-    vertex_writer.body(None)?;
-    fragment_writer.body(None)?;
-    let passes_eye = fragment_writer.eye || fragment_writer.stereo;
-    let patch = tessellation
-        .map(|t| tessellation::Writers::new(&vertex_writer, t, options))
-        .transpose()?;
-    let upstream = patch.as_ref().map_or(&vertex_writer, |p| &p.domain);
-    let geometry_writer = geometry
-        .map(|g| {
-            let inline_emit = options
-                .multiview
-                .then(|| geometry::emit(&g.module, passes_eye, true));
-            geometry::writer(
-                upstream.module,
-                &g.module,
-                options,
-                upstream.patch_output,
-                None,
-                inline_emit.as_deref(),
-            )
-        })
-        .transpose()?;
-    if vertex_writer.stereo
-        || patch.as_ref().is_some_and(|p| p.hull.stereo)
-        || fragment_writer.stereo
-        || geometry_writer.as_ref().is_some_and(|w| w.stereo)
-    {
+    if stereo {
         blocks.push(None);
     }
-    let stages = [fragment, vertex]
-        .into_iter()
-        .chain(tessellation.into_iter().flat_map(|t| [&t.hull, &t.domain]))
-        .chain(geometry.map(|g| &g.module));
-    for module in stages.clone() {
+    for module in modules {
+        if module.textures.len() > MAX_TEXTURES
+            && !(defer_fragment_limit && module.stage == Stage::Pixel)
+        {
+            return Err(Error::Unsupported(format!(
+                "more than {MAX_TEXTURES} textures in one stage"
+            )));
+        }
         for texture in &module.textures {
             match textures.iter_mut().find(|known| known.name == texture.name) {
                 Some(known) if known.shape == texture.shape => known.shadow |= texture.shadow,
@@ -194,18 +272,14 @@ fn write_stages(
             }
         }
         for block in &module.blocks {
-            if geometry.is_some()
-                && blocks
-                    .iter()
-                    .flatten()
-                    .any(|b| b.name == block.name && b != block)
-            {
-                return Err(Error::Unsupported(format!(
-                    "incompatible layouts of {}",
-                    block.name
-                )));
-            }
-            if !blocks.contains(&Some(block.clone())) {
+            if let Some(previous) = blocks.iter().flatten().find(|item| item.name == block.name) {
+                if previous != block {
+                    return Err(Error::Unsupported(format!(
+                        "incompatible layouts of {}",
+                        block.name
+                    )));
+                }
+            } else {
                 blocks.push(Some(block.clone()));
             }
         }
@@ -213,105 +287,17 @@ fn write_stages(
             if buffers.contains(buffer) {
                 continue;
             }
-            if buffers
-                .iter()
-                .any(|(slot, name)| *slot == buffer.0 || (geometry.is_some() && *name == buffer.1))
-            {
+            if buffers.iter().any(|(slot, _)| *slot == buffer.0) {
                 return Err(Error::Unsupported("two buffers in one slot".into()));
+            }
+            if buffers.iter().any(|(_, name)| *name == buffer.1) {
+                return Err(Error::Unsupported("one buffer in two slots".into()));
             }
             buffers.push(buffer.clone());
         }
     }
-    if !buffers.is_empty() && !options.es31 {
-        return Err(Error::Unsupported(
-            "structured buffer in GLSL ES 3.00".into(),
-        ));
-    }
-
-    let array_blocks = array_blocks::plan(stages, &textures)?;
-    let shared = Shared {
-        options,
-        textures: &textures,
-        blocks: &blocks,
-        array_blocks: &array_blocks,
-        passes_eye,
-        eye_location: outputs.len(),
-    };
-    let mut source = String::from("#ifdef VERTEX\n");
-    shared.header(&mut source, vertex);
-    // A layered GS still draws into Unity's two-view OVR framebuffer.
-    if options.multiview {
-        source.push_str("layout(num_views = 2) in;\n");
-    }
-    for input in &vertex.inputs {
-        let (ty, name) = (type_name(input.ty), attribute(input));
-        line(&mut source, format_args!("in highp {ty} {name};"));
-    }
-    let mut geometry_source = String::new();
-    if let (Some(g), Some(writer)) = (geometry, geometry_writer) {
-        if let Some(writers) = &patch {
-            writers.stages(
-                &mut source,
-                &mut geometry_source,
-                &vertex_writer,
-                g.input,
-                &shared,
-            );
-        }
-        geometry::stages(
-            &mut source,
-            &mut geometry_source,
-            g,
-            &writer,
-            upstream,
-            &outputs,
-            &shared,
-        )?;
-    } else {
-        for (location, output) in outputs.iter().enumerate() {
-            shared.varying(&mut source, "out", location, output);
-        }
-        shared.eye(&mut source, "out");
-        vertex_writer.finish(&mut source, &shared);
-    }
-    source.push_str("\n#endif\n#ifdef FRAGMENT\n");
-
-    shared.header(&mut source, fragment);
-    for (location, input) in &inputs {
-        match location {
-            Some(location) => shared.varying(&mut source, "in", *location, input),
-            None => {
-                let (ty, name) = (type_name(input.ty), passed(input));
-                line(&mut source, format_args!("const {ty} {name} = {ty}(0);"));
-            }
-        }
-    }
-    shared.eye(&mut source, "in");
-    for output in &fragment.outputs {
-        let (ty, index) = (type_name(output.ty), output.index);
-        let name = target(output);
-        line(
-            &mut source,
-            format_args!("layout(location = {index}) out highp {ty} {name};"),
-        );
-    }
-    fragment_writer.finish(&mut source, &shared);
-    source.push_str("\n#endif\n");
-    source.push_str(&geometry_source);
-
-    Ok(Linked {
-        source,
-        fragment_uniforms: shared.loose(fragment),
-        vertex_uniforms: shared.loose(vertex),
-        hull_uniforms: tessellation
-            .map(|t| shared.loose(&t.hull))
-            .unwrap_or_default(),
-        domain_uniforms: tessellation
-            .map(|t| shared.loose(&t.domain))
-            .unwrap_or_default(),
-        geometry_uniforms: geometry
-            .map(|g| shared.loose(&g.module))
-            .unwrap_or_default(),
+    let array_blocks = array_blocks::plan(modules.iter().copied(), &textures)?;
+    Ok(Resources {
         textures,
         blocks,
         array_blocks,
@@ -319,7 +305,7 @@ fn write_stages(
     })
 }
 
-/// What both stages declare alike.
+/// What all stages declare alike.
 struct Shared<'a> {
     options: Options,
     textures: &'a [Texture],
@@ -347,31 +333,34 @@ impl Shared<'_> {
 
     fn header(&self, out: &mut String, module: &Module) {
         let version = if self.options.es31 { "310" } else { "300" };
+        let extension = match module.stage {
+            Stage::Vertex if self.options.multiview => MULTIVIEW,
+            _ => "",
+        };
+        Self::start(out, module, version, extension);
+    }
+
+    fn start(out: &mut String, module: &Module, version: &str, extension: &str) {
         line(out, format_args!("#version {version} es"));
-        let vertex = module.stage == crate::sm5::Stage::Vertex;
-        if vertex && self.options.multiview {
-            out.push_str("#extension GL_OVR_multiview2 : require\n");
-        }
-        if module.stage == crate::sm5::Stage::Geometry {
-            out.push_str("#extension GL_EXT_geometry_shader : require\n");
-        }
-        if matches!(
-            module.stage,
-            crate::sm5::Stage::Hull | crate::sm5::Stage::Domain
-        ) {
-            out.push_str("#extension GL_EXT_tessellation_shader : require\n");
-        }
+        out.push_str(extension);
         if !module.blocks.is_empty() {
             out.push_str(INSTANCING_SIZE);
         }
         out.push('\n');
-        if !vertex {
+        if module.stage == Stage::Pixel {
             out.push_str("precision highp float;\nprecision highp int;\n");
         }
         out.push_str(MACROS);
     }
 
-    fn varying(&self, out: &mut String, direction: &str, location: usize, item: &Varying) {
+    fn varying(
+        &self,
+        out: &mut String,
+        direction: &str,
+        location: usize,
+        item: &Varying,
+        name: &str,
+    ) {
         if self.options.es31 {
             let _ = write!(out, "layout(location = {location}) ");
         }
@@ -380,7 +369,7 @@ impl Shared<'_> {
             (false, true) => "centroid ",
             (false, false) => "",
         };
-        let (ty, name) = (type_name(item.ty), passed(item));
+        let ty = type_name(item.ty);
         line(out, format_args!("{how}{direction} highp {ty} {name};"));
     }
 
@@ -404,7 +393,17 @@ fn line(out: &mut String, text: std::fmt::Arguments) {
 struct Writer<'a> {
     module: &'a Module,
     options: Options,
+    /// Components that each input has in the stage before, where it is known.
+    /// Zero if that stage does not write it.
     linked_widths: &'a [u8],
+    /// Prefixes of the values this stage reads and writes.
+    reads: &'static str,
+    writes: &'static str,
+    /// Values that are different for each eye. In a vertex program these are
+    /// outputs, and in a geometry program inputs.
+    by_eye: &'a [bool],
+    /// Tells the pixel program which eye it is drawing.
+    passes_eye: bool,
     body: String,
     temps: BTreeSet<(u32, bool)>,
     /// Reads `UnityStereoGlobals`.
@@ -412,13 +411,6 @@ struct Writer<'a> {
     /// Reads the eye itself.
     eye: bool,
     converts: bool,
-    corner_helper: bool,
-    patch_input: Option<&'static str>,
-    patch_output: Option<&'static str>,
-    vertex_id: bool,
-    instance_id: bool,
-    geometry_inputs: Vec<(usize, &'static str)>,
-    invalid_geometry_io: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -427,57 +419,56 @@ impl<'a> Writer<'a> {
             module,
             options,
             linked_widths,
+            reads: VS,
+            writes: VS,
+            by_eye: &[],
+            passes_eye: false,
             body: String::new(),
             temps: BTreeSet::new(),
             stereo: false,
             eye: false,
             converts: false,
-            corner_helper: false,
-            patch_input: None,
-            patch_output: None,
-            vertex_id: false,
-            instance_id: false,
-            geometry_inputs: Vec::new(),
-            invalid_geometry_io: false,
         }
     }
 
     fn is_vertex(&self) -> bool {
-        self.module.stage == crate::sm5::Stage::Vertex
+        self.module.stage == Stage::Vertex
     }
 
-    fn body(&mut self, inline_emit: Option<&str>) -> Result<()> {
+    /// Whether the position is kept until it can be written.
+    fn holds_position(&self) -> bool {
+        self.module.is_direct3d_position || self.module.stage == Stage::Geometry
+    }
+
+    fn body(&mut self) {
         let module = self.module;
         for statement in &module.body {
-            if let (Statement::Emit, Some(block)) = (statement, inline_emit) {
-                self.body.push_str(block);
-                continue;
-            }
             let text = self.statement(statement);
             self.body.push_str(&text);
         }
-        if self.invalid_geometry_io {
-            return Err(Error::Unsupported(
-                "invalid geometry stage input or output".into(),
-            ));
-        }
-        Ok(())
     }
 
-    fn declarations(&self, out: &mut String, shared: &Shared, prior: Option<&Module>) {
-        for uniform in &self.module.uniforms {
-            if shared.packed(uniform) || prior.is_some_and(|m| m.uniforms.contains(uniform)) {
-                continue;
-            }
-            declare_uniform(out, uniform, "uniform \t");
+    fn finish(self, out: &mut String, shared: &Shared) {
+        self.declarations(out, shared);
+        out.push_str("void main()\n{\n");
+        if self.is_vertex() && shared.passes_eye {
+            out.push_str("    bf_Eye = int(gl_ViewID_OVR);\n");
         }
-        if self.stereo && prior.is_none() {
+        out.push_str(&self.body);
+        out.push_str("}\n");
+    }
+
+    /// Everything before `main` that is not passed between stages.
+    fn declarations(&self, out: &mut String, shared: &Shared) {
+        for uniform in &self.module.uniforms {
+            if !shared.packed(uniform) {
+                declare_uniform(out, uniform, "uniform \t");
+            }
+        }
+        if self.stereo {
             declare_stereo(out);
         }
         for block in &self.module.blocks {
-            if prior.is_some_and(|m| m.blocks.contains(block)) {
-                continue;
-            }
             let known = shared.blocks.iter();
             let binding = known
                 .take_while(|item| item.as_ref() != Some(block))
@@ -493,8 +484,12 @@ impl<'a> Writer<'a> {
             block_end(out);
         }
         for (index, block) in shared.array_blocks.iter().enumerate() {
-            let uses = |m: &Module| m.uniforms.iter().any(|u| block.members.contains(u));
-            if uses(self.module) && !prior.is_some_and(uses) {
+            if self
+                .module
+                .uniforms
+                .iter()
+                .any(|u| block.members.contains(u))
+            {
                 block_start(out, shared.blocks.len() + index, &block.name);
                 for member in &block.members {
                     declare_uniform(out, member, "\tUNITY_UNIFORM ");
@@ -503,9 +498,6 @@ impl<'a> Writer<'a> {
             }
         }
         for texture in &self.module.textures {
-            if prior.is_some_and(|m| m.textures.contains(texture)) {
-                continue;
-            }
             let known = shared.textures.iter();
             let index = known.take_while(|item| item.name != texture.name).count();
             let shape = match texture.shape {
@@ -532,9 +524,6 @@ impl<'a> Writer<'a> {
             }
         }
         for (slot, name) in &self.module.buffers {
-            if prior.is_some_and(|m| m.buffers.iter().any(|(s, _)| s == slot)) {
-                continue;
-            }
             line(
                 out,
                 format_args!(
@@ -542,9 +531,6 @@ impl<'a> Writer<'a> {
                 ),
             );
         }
-    }
-
-    fn locals(&self, out: &mut String) {
         if !self.module.immediates.is_empty() {
             let count = self.module.immediates.len();
             let rows: Vec<String> = self
@@ -568,23 +554,12 @@ impl<'a> Writer<'a> {
                 false => line(out, format_args!("vec4 bf_r{register};")),
             }
         }
-    }
-
-    fn finish(self, out: &mut String, shared: &Shared) {
-        self.declarations(out, shared, None);
-        self.locals(out);
-        if self.module.is_direct3d_position {
+        if self.holds_position() {
             out.push_str("vec4 bf_position;\n");
         }
         if self.converts {
             out.push_str(TO_DIRECT3D);
         }
-        out.push_str("void main()\n{\n");
-        if self.is_vertex() && shared.passes_eye {
-            out.push_str("    bf_Eye = int(gl_ViewID_OVR);\n");
-        }
-        out.push_str(&self.body);
-        out.push_str("}\n");
     }
 
     fn statement(&mut self, statement: &Statement) -> String {
@@ -628,26 +603,12 @@ impl<'a> Writer<'a> {
             Statement::Break => "    break;\n".into(),
             Statement::Continue => "    continue;\n".into(),
             Statement::Discard => "    discard;\n".into(),
-            Statement::Emit | Statement::Cut => {
-                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
-                if matches!(statement, Statement::Emit) {
-                    "    bf_emit();\n".into()
-                } else {
-                    "    EndPrimitive();\n".into()
-                }
-            }
-            Statement::Return
-                if self.is_vertex()
-                    && !self.corner_helper
-                    && self.patch_output.is_none()
-                    && self.module.is_direct3d_position =>
-            {
-                "    \
-                gl_Position = vec4(bf_position.x, -bf_position.y, \
-                bf_position.w - 2.0 * bf_position.z, bf_position.w);\n    return;\n"
-                    .into()
+            Statement::Return if self.module.is_direct3d_position && self.is_vertex() => {
+                format!("{TO_OPENGL}    return;\n")
             }
             Statement::Return => "    return;\n".into(),
+            Statement::Emit => self.emit(),
+            Statement::EndPrimitive => "    EndPrimitive();\n".into(),
         }
     }
 
@@ -831,82 +792,25 @@ impl<'a> Writer<'a> {
             Place::Scratch(id) => format!("bf_s{id}"),
             Place::Indexable { register, row } => format!("bf_x{register}[{}]", self.expr(row)),
             Place::Immediates(row) => format!("bf_icb[{}]", self.expr(row)),
-            Place::GeometryInput { input, corner } => {
-                self.invalid_geometry_io |=
-                    self.module.stage != crate::sm5::Stage::Geometry && self.patch_input.is_none();
-                let corner = self.expr(corner);
-                match input {
-                    None if self.patch_input.is_some() => format!("gl_in[{corner}].gl_Position"),
-                    None => format!("bf_cornerPosition[{corner}]"),
-                    Some(index) => match self.geometry_inputs.get(*index) {
-                        Some((binding, suffix)) => {
-                            let name = self.patch_input.unwrap_or("bf_cornerOut");
-                            format!("{name}{binding}[{corner}]{suffix}")
-                        }
-                        None => {
-                            self.invalid_geometry_io = true;
-                            String::new()
-                        }
-                    },
-                }
-            }
-            Place::TessCoord => {
-                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Domain;
-                "gl_TessCoord".into()
-            }
-            Place::PrimitiveId | Place::GsInstanceId => {
-                self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Geometry;
-                match place {
-                    Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
-                    // The low bit selects the layer. Preserve the source SV_GSInstanceID.
-                    Place::GsInstanceId if self.options.multiview => {
-                        "(gl_InvocationID >> 1)".into()
-                    }
-                    _ => "gl_InvocationID".into(),
-                }
-            }
-            Place::Input(index) if self.corner_helper => format!("bf_input{index}[bf_corner]"),
             Place::Input(index) => match self.module.inputs.get(*index) {
                 Some(input) if self.is_vertex() => attribute(input),
                 Some(input) => {
-                    let mut name = passed(input);
-                    let linked = self
-                        .linked_widths
-                        .get(*index)
-                        .copied()
-                        .unwrap_or(input.ty.width);
-                    if linked > input.ty.width
-                        && let Some(suffix) = match input.ty.width {
-                            1 => Some(".x"),
-                            2 => Some(".xy"),
-                            3 => Some(".xyz"),
-                            _ => None,
-                        }
-                    {
-                        name.push_str(suffix);
-                    }
-                    name
+                    let name = passed(self.reads, input);
+                    format!("{name}{}", self.narrow(*index, input))
                 }
                 None => String::new(),
             },
-            Place::Output(index) if self.corner_helper => format!("bf_cornerOut{index}[bf_corner]"),
-            Place::Output(index) if self.module.stage == crate::sm5::Stage::Geometry => {
-                format!("bf_output{index}")
-            }
-            Place::Output(index) => match (self.patch_output, self.module.outputs.get(*index)) {
-                (Some(name), _) => format!("{name}{index}"),
-                (_, Some(output)) if self.is_vertex() => passed(output),
-                (_, Some(output)) => target(output),
-                (_, None) => String::new(),
+            Place::Output(index) => match self.module.outputs.get(*index) {
+                Some(output) if self.module.stage == Stage::Pixel => target(output),
+                // Geometry output registers survive EmitVertex in DXBC, unlike GLSL outputs.
+                Some(output) if self.module.stage == Stage::Geometry => passed(HELD, output),
+                Some(output) if self.by_eye.get(*index) == Some(&true) && self.is_vertex() => {
+                    passed(HELD, output)
+                }
+                Some(output) => passed(self.writes, output),
+                None => String::new(),
             },
-            Place::Position if self.corner_helper => "bf_cornerPosition[bf_corner]".into(),
-            Place::Position if self.patch_output.is_some() => "gl_Position".into(),
-            Place::Position
-                if self.module.is_direct3d_position
-                    || self.module.stage == crate::sm5::Stage::Geometry =>
-            {
-                "bf_position".into()
-            }
+            Place::Position if self.holds_position() => "bf_position".into(),
             Place::Position => "gl_Position".into(),
             // Depth as Direct3D measures it, and w before the division.
             Place::FragCoord => {
@@ -915,14 +819,6 @@ impl<'a> Writer<'a> {
             Place::GlFragCoord => "gl_FragCoord".into(),
             Place::FragDepth => "gl_FragDepth".into(),
             Place::FrontFacing => "(gl_FrontFacing ? -1 : 0)".into(),
-            Place::VertexId if self.corner_helper => {
-                self.vertex_id = true;
-                "bf_vertexID[bf_corner]".into()
-            }
-            Place::InstanceId if self.corner_helper => {
-                self.instance_id = true;
-                "bf_instanceID[bf_corner]".into()
-            }
             Place::VertexId => "gl_VertexID".into(),
             Place::InstanceId => "gl_InstanceID".into(),
             Place::Eye => {
@@ -945,24 +841,14 @@ impl<'a> Writer<'a> {
                 format!("bf_{name}[{}]", self.expr(row))
             }
             Place::StereoMatrix { name, row } => {
-                self.invalid_geometry_io |= self.patch_output.is_some();
                 self.stereo = true;
                 format!("hlslcc_mtx4x4{name}[{}]", self.expr(row))
             }
             Place::StereoPosition => {
-                self.invalid_geometry_io |= self.patch_output.is_some();
                 self.stereo = true;
                 format!("unity_StereoWorldSpaceCameraPos[{}]", self.eye_text())
             }
             Place::StereoPositionAt(eye) => {
-                // The hull runs before GS duplicates the views. It may use a
-                // proven fixed camera for its shared LOD, never a per-eye read.
-                if self.patch_output.is_some() {
-                    self.invalid_geometry_io |= self.module.stage != crate::sm5::Stage::Hull
-                        || !self.options.multiview
-                        || eye.ty != Type::new(Scalar::Int, 1)
-                        || !matches!(&eye.kind, ExprKind::Literal(bits) if matches!(bits.as_slice(), [0 | 1]));
-                }
                 self.stereo = true;
                 format!("unity_StereoWorldSpaceCameraPos[{}]", self.expr(eye))
             }
@@ -971,17 +857,42 @@ impl<'a> Writer<'a> {
                 let name = buffer.map_or("", |(_, name)| name.as_str());
                 format!("{name}_buf[{}]", self.expr(index))
             }
+            Place::VertexInput { vertex, input } => {
+                let vertex = self.expr(vertex);
+                self.vertex_input(*input, &vertex)
+            }
+            Place::PrimitiveId => "gl_PrimitiveIDIn".into(),
+            // Each authored geometry instance gets two invocations in stereo.
+            Place::GsInstanceId if self.options.multiview => "(gl_InvocationID >> 1)".into(),
+            Place::GsInstanceId => "gl_InvocationID".into(),
+            Place::DomainPoint => "gl_TessCoord".into(),
+            Place::Patch(row) => format!("bf_patch[{}]", self.expr(row)),
         }
     }
 
     fn eye_text(&self) -> String {
-        if self.corner_helper || self.module.stage == crate::sm5::Stage::Geometry {
-            return "bf_targetEye".into();
-        }
-        match (self.options.multiview, self.is_vertex()) {
+        let by_eye = !self.by_eye.is_empty();
+        match (self.options.multiview, self.module.stage) {
             (false, _) => "0".into(),
-            (true, true) => "int(gl_ViewID_OVR)".into(),
-            (true, false) => "bf_Eye".into(),
+            (true, Stage::Vertex) if !by_eye => "int(gl_ViewID_OVR)".into(),
+            (true, Stage::Pixel) => "bf_Eye".into(),
+            (true, Stage::Geometry) => "bf_targetEye".into(),
+            (true, _) => "bf_view".into(),
+        }
+    }
+
+    /// Picks the components of an input that this stage knows of, if there are
+    /// more.
+    fn narrow(&self, index: usize, input: &Varying) -> &'static str {
+        let linked = self.linked_widths.get(index);
+        if linked.is_none_or(|linked| *linked <= input.ty.width) {
+            return "";
+        }
+        match input.ty.width {
+            1 => ".x",
+            2 => ".xy",
+            3 => ".xyz",
+            _ => "",
         }
     }
 }
@@ -1036,18 +947,39 @@ fn attribute(item: &Varying) -> String {
     format!("in_{}{}", item.name, item.index)
 }
 
-fn passed(item: &Varying) -> String {
+fn passed(prefix: &str, item: &Varying) -> String {
     // GLSL reserves consecutive underscores. These links are private to the
     // stage pair, so escape the complete semantic in our own namespace and
     // keep the index separate. Unity still receives its usual attributes.
     if item.name.starts_with('_') || item.name.contains("__") {
-        let mut name = format!("bf_varying_{}_", item.index);
+        let mut name = if prefix == VS {
+            format!("bf_varying_{}_", item.index)
+        } else {
+            format!("bf_varying_{prefix}_{}_", item.index)
+        };
         for byte in item.name.bytes() {
             let _ = write!(name, "{byte:02x}");
         }
         return name;
     }
-    format!("vs_{}{}", item.name, item.index)
+    format!("{prefix}_{}{}", item.name, item.index)
+}
+
+/// Declares an input that the stage before does not write.
+fn declare_missing(out: &mut String, input: &Varying, prefix: &str) {
+    let (ty, name) = (type_name(input.ty), passed(prefix, input));
+    line(out, format_args!("const {ty} {name} = {ty}(0);"));
+}
+
+fn declare_targets(out: &mut String, fragment: &Module) {
+    for output in &fragment.outputs {
+        let (ty, index) = (type_name(output.ty), output.index);
+        let name = target(output);
+        line(
+            out,
+            format_args!("layout(location = {index}) out highp {ty} {name};"),
+        );
+    }
 }
 
 fn target(item: &Varying) -> String {
@@ -1128,6 +1060,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_fragment_sampler_budget_can_be_deferred_for_packing() {
+        let options = Options {
+            es31: true,
+            multiview: false,
+        };
+        let mut vertex = Module::new(Stage::Vertex);
+        let mut fragment = Module::new(Stage::Pixel);
+        fragment
+            .textures
+            .extend((0..=MAX_TEXTURES).map(|index| Texture {
+                name: format!("Image{index}"),
+                shape: TextureShape::D2,
+                shadow: false,
+            }));
+        assert!(write(&vertex, &fragment, options).is_err());
+        let packing = write_for_packing(&vertex, &fragment, options).unwrap();
+        assert_eq!(packing.textures, fragment.textures);
+        vertex.textures.clone_from(&fragment.textures);
+        assert!(write_for_packing(&vertex, &fragment, options).is_err());
+        vertex.textures.clear();
+        fragment.textures[0].shape = TextureShape::CubeArray;
+        assert!(write_for_packing(&vertex, &fragment, options).is_err());
+    }
+
+    #[test]
     fn largest_finite_literals_preserve_exact_bits_without_overflow() {
         for value in [f32::MAX, f32::MIN] {
             let bits = value.to_bits();
@@ -1148,8 +1105,8 @@ mod tests {
 
     #[test]
     fn ordinary_links_and_unity_attributes_keep_their_names() {
-        assert_eq!(passed(&varying("TEXCOORD", 3)), "vs_TEXCOORD3");
-        assert_eq!(passed(&varying("LIGHT_COLOR", 2)), "vs_LIGHT_COLOR2");
+        assert_eq!(passed(VS, &varying("TEXCOORD", 3)), "vs_TEXCOORD3");
+        assert_eq!(passed(VS, &varying("LIGHT_COLOR", 2)), "vs_LIGHT_COLOR2");
         assert_eq!(attribute(&varying("_COLOR", 0)), "in__COLOR0");
     }
 
@@ -1164,7 +1121,7 @@ mod tests {
             ("_A1", 2),
             ("_A", 12),
         ];
-        let names = cases.map(|(name, index)| passed(&varying(name, index)));
+        let names = cases.map(|(name, index)| passed(VS, &varying(name, index)));
         assert!(names.iter().all(|s| !s.contains("__")));
         assert_eq!(
             names.into_iter().collect::<BTreeSet<_>>().len(),

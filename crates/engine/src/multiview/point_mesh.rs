@@ -3,7 +3,7 @@
 //! affected static MeshFilters a private point-list copy of its index stream.
 use super::*;
 use crate::bump::local_path;
-use bundle_fairy_shader::sm5::InputPrimitive;
+use bundle_fairy_shader::ir::Primitive as InputPrimitive;
 
 const GAME_OBJECT: i32 = 1;
 const MATERIAL: i32 = 21;
@@ -12,10 +12,9 @@ const MESH_FILTER: i32 = 33;
 const MESH: i32 = 43;
 const ASSET_BUNDLE: i32 = 142;
 
-pub(super) fn direct_input(mask: i64, tessellated: bool, primitive: InputPrimitive) -> bool {
+pub(super) fn direct_input(tessellated: bool, primitive: InputPrimitive) -> bool {
     // With a hull and domain stage the tessellator supplies the points.
-    const VERTEX_FRAGMENT_GEOMETRY: i64 = 0x0e;
-    mask == VERTEX_FRAGMENT_GEOMETRY && !tessellated && primitive == InputPrimitive::Point
+    !tessellated && primitive == InputPrimitive::Point
 }
 
 fn material(renderer: &Value) -> Option<i64> {
@@ -233,11 +232,10 @@ mod tests {
 
     #[test]
     fn only_direct_point_stages_need_mesh_changes() {
-        assert!(direct_input(14, false, InputPrimitive::Point));
-        assert!(!direct_input(14, false, InputPrimitive::Triangle));
-        assert!(!direct_input(62, true, InputPrimitive::Point));
-        assert!(!direct_input(14, true, InputPrimitive::Point));
-        assert!(!direct_input(6, false, InputPrimitive::Point));
+        assert!(direct_input(false, InputPrimitive::Point));
+        assert!(!direct_input(false, InputPrimitive::Triangle));
+        assert!(!direct_input(true, InputPrimitive::Point));
+        assert!(!direct_input(true, InputPrimitive::Point));
     }
 
     #[test]

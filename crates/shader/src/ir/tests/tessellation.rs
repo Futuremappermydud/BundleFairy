@@ -108,6 +108,11 @@ fn stage(kind: Stage, instructions: Vec<Instruction>) -> Vec<u8> {
     let mut result = Signature::decode(*b"ISGN", &input).unwrap();
     result.elements[0].usage = ComponentMask::NONE;
     let output = result.encode().unwrap();
+    let input = if kind == Stage::Vertex {
+        signature(&[("POSITION", SignatureSemantic::None)])
+    } else {
+        input
+    };
     let mut patches = Vec::new();
     for index in 0..4 {
         let outer = index < 3;
@@ -165,10 +170,7 @@ fn stage(kind: Stage, instructions: Vec<Instruction>) -> Vec<u8> {
     dxbc::build(&chunks).unwrap()
 }
 
-fn lower_patch(
-    hs: Vec<Instruction>,
-    ds: Vec<Instruction>,
-) -> bundle_fairy_core::Result<Tessellation> {
+fn lower_patch(hs: Vec<Instruction>, ds: Vec<Instruction>) -> bundle_fairy_core::Result<Pipeline> {
     let input = |container| StageInput {
         container,
         ..Default::default()
@@ -189,12 +191,20 @@ fn lower_patch(
             array_size: 0,
         }],
     });
-    lower_tessellated_geometry(
+    let geometry = stage(
+        Stage::Geometry,
+        vec![
+            Declare(D::GsInputPrimitive(crate::sm5::InputPrimitive::Triangle)),
+            Declare(D::GsOutputTopology(
+                crate::sm5::OutputTopology::TriangleStrip,
+            )),
+            Declare(D::GsMaxOutputVertices(3)),
+        ],
+    );
+    lower_pipeline(
         &input(&stage(Stage::Vertex, vec![])),
-        &header,
-        &input(&stage(Stage::Domain, ds)),
-        &input(&stage(Stage::Geometry, vec![])),
-        &input(&stage(Stage::Pixel, vec![])),
+        Some((&header, &input(&stage(Stage::Domain, ds)))),
+        &input(&geometry),
     )
 }
 
@@ -283,7 +293,12 @@ fn adaptive(row: u32, axis: Component) -> Vec<Instruction> {
 #[test]
 fn adaptive_patch_requires_matching_stereo_math_and_a_proven_camera_index() {
     let mono = lower_patch(adaptive(4, Component::Y), domain()).unwrap();
-    assert_eq!(mono.partitioning, TessPartitioning::FractionalOdd);
+    assert_eq!(
+        mono.patch.as_ref().unwrap().1.layout,
+        Layout::Domain {
+            spacing: Spacing::FractionalOdd
+        }
+    );
     let mut candidate = mono.clone();
     assert!(multiview_hull(&mut candidate, None, &NAMES).is_err());
     assert_eq!(candidate, mono);
@@ -305,15 +320,17 @@ fn adaptive_patch_requires_matching_stereo_math_and_a_proven_camera_index() {
             assert!(result.unwrap());
             let mut cameras = Vec::new();
             let mut levels = Vec::new();
-            for statement in &mut candidate.hull.body {
+            let hull = &mut candidate.patch.as_mut().unwrap().0;
+            assert!(!reads_eye(hull));
+            for statement in &mut hull.body {
                 statement.walk_mut(&mut |expr| match &expr.kind {
                     ExprKind::Read(Place::StereoPositionAt(index)) => cameras.push(*index.clone()),
-                    ExprKind::Read(Place::Output(i)) => levels.push(*i),
+                    ExprKind::Read(Place::Patch(index)) => levels.push(*index.clone()),
                     _ => {}
                 });
             }
             assert_eq!(cameras, vec![Expr::int(eye as i32); 3]);
-            assert_eq!(levels, [0, 1, 2]);
+            assert_eq!(levels, [Expr::int(0), Expr::int(1), Expr::int(2)]);
         }
     }
 }
@@ -321,27 +338,40 @@ fn adaptive_patch_requires_matching_stereo_math_and_a_proven_camera_index() {
 #[test]
 fn keeps_patch_levels_and_barycentric_weights() {
     let mut tess = lower_patch(hull(), domain()).unwrap();
-    assert_eq!(tess.partitioning, TessPartitioning::Integer);
-    assert_eq!(tess.hull.uniforms[0].name, "Density");
-    assert_eq!(tess.hull.body.len(), 5);
-    for i in 0..4 {
-        assert!(matches!(
-            &tess.hull.body[i],
+    assert!(!multiview_hull(&mut tess, None, &NAMES).unwrap());
+    let (hull, domain) = tess.patch.as_mut().unwrap();
+    assert_eq!(
+        domain.layout,
+        Layout::Domain {
+            spacing: Spacing::Equal
+        }
+    );
+    assert_eq!(hull.uniforms[0].name, "Density");
+    let levels = hull.body.iter().filter(|statement| {
+        matches!(
+            statement,
             Statement::Assign {
-                place: Place::Output(slot),
-                value: Expr { kind: ExprKind::Read(Place::Uniform { uniform: 0, row: None }), .. },
+                place: Place::Patch(_),
+                value: Expr {
+                    kind: ExprKind::Read(Place::Uniform {
+                        uniform: 0,
+                        row: None
+                    }),
+                    ..
+                },
                 ..
-            } if i == *slot
-        ));
-    }
+            }
+        )
+    });
+    assert_eq!(levels.count(), 4);
     let mut coordinates = 0;
     let mut corners = Vec::new();
-    for statement in &mut tess.domain.body {
+    for statement in &mut domain.body {
         statement.walk_mut(&mut |expr| match &expr.kind {
-            ExprKind::Read(Place::TessCoord) => coordinates += 1,
-            ExprKind::Read(Place::GeometryInput {
-                input: None,
-                corner,
+            ExprKind::Read(Place::DomainPoint) => coordinates += 1,
+            ExprKind::Read(Place::VertexInput {
+                input: 0,
+                vertex: corner,
             }) => corners.push(*corner.clone()),
             _ => {}
         });
@@ -355,16 +385,15 @@ fn rejects_other_hull_phases_and_wrong_patch_sizes() {
     let mut control_points = hull();
     control_points.push(operation(O::HsControlPointPhase, vec![]));
     assert!(lower_patch(control_points, domain()).is_err());
-    let mut wrong_index = hull();
-    for op in &mut wrong_index {
-        if let Instruction::Operation(op) = op
-            && op.opcode == O::Mov
-            && op.operands[1].register() == Some((R::ForkInstanceId, None))
+    let mut wrong_index = domain();
+    for instruction in &mut wrong_index {
+        if let Instruction::Operation(op) = instruction
+            && op.opcode == O::Mul
         {
-            op.operands[1].negate = true;
+            op.operands[1] = all(R::InputControlPoint, &[3, 0]);
         }
     }
-    assert!(lower_patch(wrong_index, domain()).is_err());
+    assert!(lower_patch(hull(), wrong_index).is_err());
     let mut wrong_size = domain();
     wrong_size[0] = Declare(D::InputControlPoints(4));
     assert!(lower_patch(hull(), wrong_size).is_err());

@@ -14,8 +14,8 @@ use bundle_fairy_unity::{
 };
 
 use crate::shader_object::{
-    Blob, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, in_shader, integer,
-    set_integer,
+    Blob, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, in_shader,
+    integer, keep_programs, set_integer,
 };
 
 const GLES3: u64 = 9;
@@ -139,12 +139,18 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
         .field("m_ParsedForm")?
         .get("m_KeywordNames")
         .is_some();
-    let mut player_blob = if has_programs && modern {
+    // Quest files of older Unity versions can have GLES2 programs too, which URP
+    // cannot use.
+    let several = !modern && shader.field("platforms")?.as_array().map_or(0, <[_]>::len) > 1;
+    if several && api != GLES3 {
+        return Err(Error::Unsupported("several graphics APIs".into()));
+    }
+    let mut player_blob = if has_programs && (modern || several) {
         Some(Blob::read_player(shader, api, limits)?)
     } else {
         None
     };
-    let mut legacy_blob = if has_programs && !modern {
+    let mut legacy_blob = if has_programs && !modern && !several {
         Some(Blob::read(shader, api, limits)?)
     } else {
         None
@@ -168,6 +174,9 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
 
             for mut pass in passes.drain(..) {
                 let kind = integer(&pass, "m_Type")?;
+                if several {
+                    keep_programs(&mut pass, GLES3_PROGRAMS)?;
+                }
                 if kind == GRAB_PASS {
                     let tex = pass
                         .get("m_TextureName")
@@ -211,7 +220,11 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
                     }
                     Some(
                         "FORWARDADD" | "DEFERRED" | "META" | "PREPASSBASE" | "PREPASSFINAL"
-                        | "VERTEX" | "VERTEXLM" | "VERTEXLMRGBM",
+                        | "VERTEX" | "VERTEXLM" | "VERTEXLMRGBM"
+                        // For the editor's scene view.
+                        | "SCENESELECTIONPASS" | "PICKING"
+                        // URP draws this one, but the built-in pipeline never does.
+                        | "DEPTHONLY",
                     ) => {
                         stats.dropped_passes += 1;
                     }
@@ -252,10 +265,14 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
                 }
             }
         }
-        if stats.dropped_passes > 0 {
-            compact_player_blob(shader, &mut blob)?;
+        if several {
+            blob.write_only(shader, GLES3 as u32)?;
+        } else {
+            if stats.dropped_passes > 0 {
+                compact_player_blob(shader, &mut blob)?;
+            }
+            blob.write(shader)?;
         }
-        blob.write(shader)?;
     } else if let Some(mut blob) = legacy_blob.take() {
         for program in &mut blob.programs.programs {
             rename_program(program, api, &renames, &mut stats);
@@ -702,6 +719,8 @@ mod tests {
                                         ],
                                     ),
                                     make_pass(0, &[("LIGHTMODE", "FORWARDADD")], "", &[]),
+                                    make_pass(0, &[("LIGHTMODE", "SceneSelectionPass")], "", &[]),
+                                    make_pass(0, &[("LIGHTMODE", "DepthOnly")], "", &[]),
                                     make_pass(0, &[], "", &[]),
                                     make_pass(0, &[("LIGHTMODE", "SHADOWCASTER")], "", &[]),
                                 ]),
@@ -731,7 +750,7 @@ mod tests {
             Some(UNIVERSAL_PIPELINE)
         );
         let passes = sub.field("m_Passes").unwrap().as_array().unwrap();
-        // GrabPass and FORWARDADD dropped; 3 passes remain: UniversalForward, SRPDefaultUnlit, ShadowCaster.
+        // GrabPass, FORWARDADD and the two that are never drawn dropped; 3 passes remain: UniversalForward, SRPDefaultUnlit, ShadowCaster.
         assert_eq!(passes.len(), 3);
         assert_eq!(
             tag_value(
@@ -767,6 +786,21 @@ mod tests {
         assert_eq!(names.get("_MainLightPosition"), Some(&1));
         assert_eq!(names.get("_MainLightColor"), Some(&2));
         assert_eq!(names.get("UnityUrpLighting"), Some(&3));
+    }
+
+    #[test]
+    fn keeps_the_programs_of_one_graphics_api() {
+        let record = |kind| fields(vec![("m_GpuProgramType", Value::I8(kind))]);
+        let pass = |kinds: &[i8]| {
+            let records = kinds.iter().copied().map(record).collect();
+            let stage = fields(vec![("m_SubPrograms", Value::Array(records))]);
+            fields(vec![("progVertex", stage)])
+        };
+        let mut mixed = pass(&[5, 4, 5, 3]);
+        keep_programs(&mut mixed, GLES3_PROGRAMS).unwrap();
+        assert_eq!(mixed, pass(&[4, 3]));
+        assert!(keep_programs(&mut pass(&[5]), GLES3_PROGRAMS).is_err());
+        assert!(keep_programs(&mut pass(&[]), GLES3_PROGRAMS).is_ok());
     }
 
     #[test]

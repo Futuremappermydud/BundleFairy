@@ -68,6 +68,11 @@ fn stage(container: &[u8]) -> StageInput<'_> {
     }
 }
 
+fn lower_geometry(input: &StageInput) -> bundle_fairy_core::Result<Module> {
+    let vertex = shader(Stage::Vertex, vec![], vec![], vec![]);
+    lower_pipeline(&stage(&vertex), None, input).map(|pipeline| pipeline.geometry)
+}
+
 fn geometry(primitive: InputPrimitive, body: Vec<Instruction>) -> Vec<u8> {
     let mut instructions = vec![
         Declare(Declaration::GsInputPrimitive(primitive)),
@@ -107,14 +112,21 @@ fn relative_corner_is_an_integer_and_emit_stays_inside_the_loop() {
         ],
     );
     let mut gs = lower_geometry(&stage(&code)).unwrap();
-    assert_eq!((gs.max_vertices, gs.invocations), (3, 1));
+    assert!(matches!(
+        gs.layout,
+        Layout::Geometry {
+            max_vertices: 3,
+            invocations: 1,
+            ..
+        }
+    ));
     let mut relative = false;
     let mut fixed = false;
-    for statement in &mut gs.module.body {
+    for statement in &mut gs.body {
         statement.walk_mut(&mut |expr| match &expr.kind {
-            ExprKind::Read(Place::GeometryInput {
-                input: Some(0),
-                corner,
+            ExprKind::Read(Place::VertexInput {
+                input: 0,
+                vertex: corner,
             }) => {
                 fixed |= **corner == Expr::int(2);
             }
@@ -127,14 +139,14 @@ fn relative_corner_is_an_integer_and_emit_stays_inside_the_loop() {
     }
     assert!(relative && fixed);
     assert!(matches!(
-        gs.module.body.as_slice(),
+        gs.body.as_slice(),
         [
             ..,
             Statement::Loop,
             Statement::Assign {
                 place: Place::Position,
                 value: Expr {
-                    kind: ExprKind::Read(Place::GeometryInput { input: None, .. }),
+                    kind: ExprKind::Read(Place::VertexInput { input: 1, .. }),
                     ..
                 },
                 ..
@@ -142,7 +154,7 @@ fn relative_corner_is_an_integer_and_emit_stays_inside_the_loop() {
             Statement::Emit,
             Statement::Break,
             Statement::EndLoop,
-            Statement::Cut,
+            Statement::EndPrimitive,
             Statement::Return,
         ]
     ));
@@ -174,20 +186,27 @@ fn stream_zero_preserves_primitive_and_instance_ids_and_strip_boundaries() {
         ],
     );
     let mut gs = lower_geometry(&stage(&code)).unwrap();
-    assert_eq!((gs.input, gs.invocations), (InputPrimitive::Point, 2));
+    assert!(matches!(
+        gs.layout,
+        Layout::Geometry {
+            input: Primitive::Point,
+            invocations: 2,
+            ..
+        }
+    ));
     let (mut primitive, mut instance) = (false, false);
-    for statement in &mut gs.module.body {
+    for statement in &mut gs.body {
         statement.walk_mut(&mut |expr| {
             primitive |= matches!(expr.kind, ExprKind::Read(Place::PrimitiveId));
             instance |= matches!(expr.kind, ExprKind::Read(Place::GsInstanceId));
         });
     }
     assert!(primitive && instance);
-    assert!(gs.module.body.ends_with(&[
+    assert!(gs.body.ends_with(&[
         Statement::Emit,
         Statement::Emit,
-        Statement::Cut,
-        Statement::Cut,
+        Statement::EndPrimitive,
+        Statement::EndPrimitive,
         Statement::Return,
     ]));
 }
@@ -201,7 +220,12 @@ fn rejects_unrepresentable_geometry_and_invalid_corner_indices() {
             operation(Opcode::EmitStream, vec![stream(1)]),
         ],
         vec![operation(Opcode::CutStream, vec![stream(0)])],
+        vec![Declare(Declaration::GsInstances(0))],
         vec![Declare(Declaration::GsInstances(17))],
+        vec![
+            Declare(Declaration::GsInstances(2)),
+            Declare(Declaration::GsInstances(3)),
+        ],
         vec![Declare(Declaration::GsMaxOutputVertices(2))],
         vec![operation(
             Opcode::Mov,
@@ -210,7 +234,8 @@ fn rejects_unrepresentable_geometry_and_invalid_corner_indices() {
     ] {
         assert!(lower_geometry(&stage(&geometry(InputPrimitive::Point, body))).is_err());
     }
-    assert!(lower_geometry(&stage(&geometry(InputPrimitive::LineAdjacency, vec![]))).is_err());
+    // The upstream stage writer also supports adjacency primitives.
+    assert!(lower_geometry(&stage(&geometry(InputPrimitive::LineAdjacency, vec![]))).is_ok());
 }
 
 #[test]

@@ -1,19 +1,291 @@
-# Reference assets, pinned by BeatMods id and hash. Files are fetched, never committed.
+# Reference assets, pinned by id and hash. Files are fetched, never committed.
 # `cargo xtask corpus fetch` downloads them to corpus/files/.
+#
+# id        BeatMods' number. For a bundle from a Vivify map, the CRC of its contents,
+#           which is also its name on LunarRepo (https://repo.totalbs.dev).
+# inside    The bundle's name in the zip at `url`, for a map from BeatSaver.
+# uploaded  When it was published, according to the site it comes from.
+# pair      The same saber for the other platform.
+# map       The BeatSaver key of the map a bundle belongs to. Its bundles are made from
+#           one Unity project.
+# refused   Targets it cannot be converted to yet, each with part of the reason.
+#           `cargo xtask corpus` fails if one starts to work, or fails differently.
+
+[[asset]]
+id = 3940
+name = "Indianapolis"
+kind = "avatar_avatar"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "16495d3eebedab5dbf483bf6642a58a9"
+url = "https://beatmods.com/files/3940/Indianapolis.avatar"
+
+[[asset]]
+id = 3942
+name = "Magic Wands"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "036cb54e756ea598a62664bc6305662c"
+url = "https://beatmods.com/files/3942/Magic Wands.saber"
+
+[[asset]]
+id = 3943
+name = "HYPE TRIANGLE Minimal"
+kind = "platform_plat"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "f1dc9ab0880f816f2e8f33468598b1a8"
+url = "https://beatmods.com/files/3943/HYPE TRIANGLE Minimal.plat"
+
+[[asset]]
+id = 3947
+name = "Classic Style - Classic Trails"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "23ca745868153fcdf7f94945dd5524c9"
+url = "https://beatmods.com/files/3947/Classic Style - Classic Trails.saber"
+
+[[asset]]
+id = 3949
+name = "Mandalorian DarkSaber"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "0824099f242bede7e396a93999da010e"
+url = "https://beatmods.com/files/3949/Mandalorian DarkSaber.saber"
+
+[[asset]]
+id = 3950
+name = "Rune Axe"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "78ae03017a1fa6916916266248354ed0"
+url = "https://beatmods.com/files/3950/Rune Axe.saber"
+
+[[asset]]
+id = 3951
+name = "Clockwork"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "b27d408b9b553ec9d73c589e1514f7d4"
+url = "https://beatmods.com/files/3951/Clockwork.saber"
+
+[[asset]]
+id = 3952
+name = "AshBringer"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "abc7e765d23c3cd71a8734764a87f486"
+url = "https://beatmods.com/files/3952/AshBringer.saber"
+
+[[asset]]
+id = 3953
+name = "Genji Dragon Blade"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "911e6a8be60bf456dec59c6b4ee43c59"
+url = "https://beatmods.com/files/3953/Genji Dragon Blade.saber"
+
+[[asset]]
+id = 3955
+name = "Buster Sword"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "964bb251d8d7edefccb1efbbc12b1cb5"
+url = "https://beatmods.com/files/3955/Buster Sword.saber"
+
+[[asset]]
+id = 3956
+name = "Kanan's Lightsaber"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "4fcddde0db49a1c2e440c4baec137f80"
+url = "https://beatmods.com/files/3956/Kanan's Lightsaber.saber"
+
+[[asset]]
+id = 3958
+name = "Spear Flower"
+kind = "platform_plat"
+uploaded = 2018-12-30
+rendering = "birp_sp"
+license = "custom"
+md5 = "70bc19ac3c89aa9660d42d7964e0243e"
+url = "https://beatmods.com/files/3958/Spear Flower.plat"
+
+[[asset]]
+id = 3961
+name = "Una Otomachi Sugar"
+kind = "avatar_avatar"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "431019b004049e97d98954f7b216c010"
+url = "https://beatmods.com/files/3961/Una Otomachi Sugar.avatar"
+
+[[asset]]
+id = 3964
+name = "Chainsawd"
+kind = "saber_saber"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "029ecd2f56e0c2f40627538919c34e4a"
+url = "https://beatmods.com/files/3964/Chainsawd.saber"
+
+[[asset]]
+id = 3966
+name = "Sora Final Form"
+kind = "avatar_avatar"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "9931e28241a9046cb04d8ad7840d8dd5"
+url = "https://beatmods.com/files/3966/Sora Final Form.avatar"
 
 [[asset]]
 id = 3968
 name = "Sol"
 kind = "saber_saber"
+uploaded = 2019-01-02
 rendering = "birp_sp"
 license = "custom"
 md5 = "a093914acfa0c15b438ec547fdae5ff1"
 url = "https://beatmods.com/files/3968/Sol.saber"
 
 [[asset]]
+id = 3976
+name = "Blade Of Broken Timelines"
+kind = "saber_saber"
+uploaded = 2018-12-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "2bd44388400f23db9e9b8e39e6c4561b"
+url = "https://beatmods.com/files/3976/Blade Of Broken Timelines.saber"
+
+[[asset]]
+id = 3977
+name = "Lexichi V3"
+kind = "avatar_avatar"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "5e61b4ae3d688bedbcadec1670b0deb2"
+url = "https://beatmods.com/files/3977/Lexichi V3.avatar"
+
+[[asset]]
+id = 3978
+name = "Ronin's Broadsword"
+kind = "saber_saber"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "c48485891d25ed4d8ba4eef62b9e8103"
+url = "https://beatmods.com/files/3978/Ronin's Broadsword.saber"
+
+[[asset]]
+id = 3979
+name = "Delta's Recharge"
+kind = "platform_plat"
+uploaded = 2018-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "1077704e2ac3fb74f254a5b0329687fa"
+url = "https://beatmods.com/files/3979/Delta's Recharge.plat"
+
+[[asset]]
+id = 3981
+name = "Protein Bloqs"
+kind = "note_bloq"
+uploaded = 2020-03-17
+rendering = "birp_sp"
+license = "custom"
+md5 = "0b431e2118dd7d5726da6062b16ae532"
+url = "https://beatmods.com/files/3981/Protein Bloqs.bloq"
+
+[[asset]]
+id = 4037
+name = "Punisher's saber"
+kind = "saber_saber"
+uploaded = 2020-03-23
+rendering = "birp_sp"
+license = "custom"
+md5 = "01c943f98eec4a84d37d0c90d8bf4d86"
+url = "https://beatmods.com/files/4037/Punisher's saber.saber"
+
+[[asset]]
+id = 4090
+name = "Kendo Shinai"
+kind = "saber_saber"
+uploaded = 2019-02-08
+rendering = "birp_sp"
+license = "custom"
+md5 = "1726e387513133eb13e7840a6cc8933a"
+url = "https://beatmods.com/files/4090/Kendo Shinai.saber"
+
+[[asset]]
+id = 4108
+name = "Pyra"
+kind = "avatar_avatar"
+uploaded = 2019-02-07
+rendering = "birp_sp"
+license = "custom"
+md5 = "13e7211a2bacc3deba5cb4fb7bc215d4"
+url = "https://beatmods.com/files/4108/Pyra.avatar"
+
+[[asset]]
+id = 4164
+name = "DOOM Crucible"
+kind = "saber_saber"
+uploaded = 2020-03-25
+rendering = "birp_sp"
+license = "custom"
+md5 = "7519c09d4a9de6572513434d6f584572"
+url = "https://beatmods.com/files/4164/DOOM Crucible.saber"
+
+[[asset]]
+id = 4176
+name = "Battlefield"
+kind = "platform_plat"
+uploaded = 2020-04-14
+rendering = "birp_sp"
+license = "custom"
+md5 = "d475bcbed31338da01dca6d9dc14e4de"
+url = "https://beatmods.com/files/4176/Battlefield.plat"
+
+[[asset]]
+id = 4203
+name = "Final Destination"
+kind = "platform_plat"
+uploaded = 2019-03-05
+rendering = "birp_sp"
+license = "custom"
+md5 = "019419bff505c4f0809267ce212bfe96"
+url = "https://beatmods.com/files/4203/Final Destination.plat"
+
+[[asset]]
 id = 4282
 name = "Stylised v2.0"
 kind = "saber_saber"
+uploaded = 2019-03-26
 rendering = "birp_sp"
 license = "custom"
 md5 = "fcd9d3b52f7122ac0e67494899fa9ef0"
@@ -23,15 +295,27 @@ url = "https://beatmods.com/files/4282/Stylised v2.0.saber"
 id = 4297
 name = "Gnomers"
 kind = "saber_saber"
+uploaded = 2019-03-26
 rendering = "birp_sp"
 license = "custom"
 md5 = "a94717dc99351cc472877497ca3cddbf"
 url = "https://beatmods.com/files/4297/Gnomers.saber"
 
 [[asset]]
+id = 4321
+name = "Stardust"
+kind = "platform_plat"
+uploaded = 2020-04-12
+rendering = "birp_sp"
+license = "custom"
+md5 = "5946405a2f125c01854e40fbb4ff54c6"
+url = "https://beatmods.com/files/4321/Stardust.plat"
+
+[[asset]]
 id = 4388
 name = "Kurikara Katana"
 kind = "saber_saber"
+uploaded = 2019-05-27
 rendering = "birp_sp"
 license = "custom"
 md5 = "dc0fdb2b07500737fce6be7fe1facc40"
@@ -41,15 +325,37 @@ url = "https://beatmods.com/files/4388/Kurikara Katana.saber"
 id = 4467
 name = "Rezed Elucidator"
 kind = "saber_saber"
+uploaded = 2019-06-23
 rendering = "birp_sp"
 license = "custom"
 md5 = "37a8b71fb051cbdbf15f0d7f61d901d0"
 url = "https://beatmods.com/files/4467/Rezed Elucidator.saber"
 
 [[asset]]
+id = 4505
+name = "Big Mirror V2"
+kind = "platform_plat"
+uploaded = 2019-06-24
+rendering = "birp_sp"
+license = "custom"
+md5 = "0811b77d81ae58f61e37962126b63c68"
+url = "https://beatmods.com/files/4505/Big Mirror V2.plat"
+
+[[asset]]
+id = 4524
+name = "Zealot Psi Blades"
+kind = "saber_saber"
+uploaded = 2019-06-26
+rendering = "birp_sp"
+license = "custom"
+md5 = "5b50f0ffd6fda2535165322a4cbbceb4"
+url = "https://beatmods.com/files/4524/Zealot Psi Blades.saber"
+
+[[asset]]
 id = 4535
 name = "Ninja Katanas"
 kind = "saber_saber"
+uploaded = 2019-07-13
 rendering = "birp_sp"
 license = "custom"
 md5 = "f77733eaa3feb69e7f627a899d165c88"
@@ -59,6 +365,7 @@ url = "https://beatmods.com/files/4535/Ninja Katanas.saber"
 id = 4586
 name = "Shadow Daggers"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "c5167006c0b81dd1c38d9ac0209cd60c"
@@ -68,15 +375,27 @@ url = "https://beatmods.com/files/4586/Shadow Daggers.saber"
 id = 4622
 name = "Nepgear's Weapon"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "eb50ced39f65811e7561131ad1cb3e65"
 url = "https://beatmods.com/files/4622/Nepgear's Weapon.saber"
 
 [[asset]]
+id = 4634
+name = "Master Sword"
+kind = "saber_saber"
+uploaded = 2019-08-05
+rendering = "birp_sp"
+license = "custom"
+md5 = "03e93ab37f4dc3a97b74ab31f7e6e0a2"
+url = "https://beatmods.com/files/4634/Master Sword.saber"
+
+[[asset]]
 id = 4666
 name = "Fractalization Fractal"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "770f7a122f35dc3364377cc71e5719ce"
@@ -86,6 +405,7 @@ url = "https://beatmods.com/files/4666/Fractalization Fractal.saber"
 id = 4690
 name = "Infinity Blades"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "e3b7a96d59a0cc68a106400eb4945eea"
@@ -95,6 +415,7 @@ url = "https://beatmods.com/files/4690/Infinity Blades.saber"
 id = 4721
 name = "Dancer's Enchanted Swords"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "357643d7b51d751fabc4e5f6713aaa61"
@@ -104,6 +425,7 @@ url = "https://beatmods.com/files/4721/Dancer's Enchanted Swords.saber"
 id = 4791
 name = "Scepter of Ainz Ooal Gown"
 kind = "saber_saber"
+uploaded = 2019-08-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "d7ea1c5ceaeb121a451a289edbc703fa"
@@ -113,6 +435,7 @@ url = "https://beatmods.com/files/4791/Scepter of Ainz Ooal Gown.saber"
 id = 4879
 name = "C-Sabers Mk.2"
 kind = "saber_saber"
+uploaded = 2019-08-07
 rendering = "birp_sp"
 license = "custom"
 md5 = "31df15bb30c92e31fcb06d71af4d7107"
@@ -122,78 +445,413 @@ url = "https://beatmods.com/files/4879/C-Sabers Mk.2.saber"
 id = 4882
 name = "Sulfuras"
 kind = "saber_saber"
+uploaded = 2019-08-07
 rendering = "birp_sp"
 license = "custom"
 md5 = "9dc6fd1bb2f9e9e02c4c2313b39be447"
 url = "https://beatmods.com/files/4882/Sulfuras.saber"
 
 [[asset]]
+id = 4937
+name = "Cuboid"
+kind = "platform_plat"
+uploaded = 2019-08-12
+rendering = "birp_sp"
+license = "custom"
+md5 = "018db407ccecd658e81c85ede93f265f"
+url = "https://beatmods.com/files/4937/Cuboid.plat"
+
+[[asset]]
+id = 4975
+name = "Crossroads"
+kind = "platform_plat"
+uploaded = 2019-08-13
+rendering = "birp_sp"
+license = "custom"
+md5 = "071361fac07beb64ade268b073aead09"
+url = "https://beatmods.com/files/4975/Crossroads.plat"
+
+[[asset]]
 id = 4999
 name = "Fishy Elite Saber Pro"
 kind = "saber_saber"
+uploaded = 2019-08-17
 rendering = "birp_sp"
 license = "custom"
 md5 = "7e87b8d53f3140f254ec56ad9272d998"
 url = "https://beatmods.com/files/4999/Fishy Elite Saber Pro.saber"
 
 [[asset]]
+id = 5016
+name = "Attack on Titan Steel Blades"
+kind = "saber_saber"
+uploaded = 2019-09-08
+rendering = "birp_sp"
+license = "custom"
+md5 = "24c3df879c6cf43b5b852e9d2d776a15"
+url = "https://beatmods.com/files/5016/Attack on Titan Steel Blades.saber"
+
+[asset.refused]
+pc-birp-spi = "several graphics APIs"
+pc-urp-spi = "several graphics APIs"
+quest-birp-multiview = "shader program version 201609010"
+quest-urp-multiview = "shader program version 201609010"
+
+[[asset]]
+id = 5033
+name = "Genji Ryuugekiken"
+kind = "saber_saber"
+uploaded = 2019-09-08
+rendering = "birp_sp"
+license = "custom"
+md5 = "aad6f7909482cd18cfa78a7093e24257"
+url = "https://beatmods.com/files/5033/Genji Ryuugekiken.saber"
+
+[asset.refused]
+pc-birp-spi = "several graphics APIs"
+pc-urp-spi = "several graphics APIs"
+quest-birp-multiview = "shader program version 201609010"
+quest-urp-multiview = "shader program version 201609010"
+
+[[asset]]
+id = 5056
+name = "VR Headset"
+kind = "avatar_avatar"
+uploaded = 2019-10-18
+rendering = "birp_sp"
+license = "custom"
+md5 = "05e633b2150f1bf4bdacaf564aafc7cd"
+url = "https://beatmods.com/files/5056/VR Headset.avatar"
+
+[[asset]]
+id = 5062
+name = "Pajama Ukon"
+kind = "avatar_avatar"
+uploaded = 2019-10-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "1efbbdfe5b952b396ea69c3dd942333c"
+url = "https://beatmods.com/files/5062/Pajama Ukon.avatar"
+
+[[asset]]
+id = 5218
+name = "Hwando beta"
+kind = "saber_saber"
+uploaded = 2020-01-09
+rendering = "birp_sp"
+license = "custom"
+md5 = "059906d4fde09f6096a3d698247ba3a6"
+url = "https://beatmods.com/files/5218/Hwando beta.saber"
+
+[[asset]]
+id = 5230
+name = "Judy Hopps Public v3"
+kind = "avatar_avatar"
+uploaded = 2019-11-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "acf501f685dcc85cb21b8b0cbc201e0f"
+url = "https://beatmods.com/files/5230/Judy Hopps Public v3.avatar"
+
+[[asset]]
 id = 5319
 name = "Milk Crown"
 kind = "saber_saber"
+uploaded = 2020-02-20
 rendering = "birp_sp"
 license = "custom"
 md5 = "91307c717976b5344381ee5cfa7fc95c"
 url = "https://beatmods.com/files/5319/Milk Crown.saber"
 
 [[asset]]
+id = 5365
+name = "TeslaBloq Remake"
+kind = "saber_saber"
+uploaded = 2020-05-06
+rendering = "birp_sp"
+license = "custom"
+md5 = "1127c8296fd6fe0420a6dee7a9cc37eb"
+url = "https://beatmods.com/files/5365/TeslaBloq Remake.saber"
+
+[[asset]]
+id = 5443
+name = "Bliss"
+kind = "note_bloq"
+uploaded = 2023-10-14
+rendering = "birp_sp"
+license = "custom"
+md5 = "140eae53ae586ac62eb48927f861e88b"
+url = "https://beatmods.com/files/5443/Bliss.bloq"
+
+[[asset]]
+id = 5452
+name = "Mr. DragonFlame"
+kind = "avatar_avatar"
+uploaded = 2020-05-23
+rendering = "birp_sp"
+license = "custom"
+md5 = "04b0e7f9a7b5cd669fb314b060d790b1"
+url = "https://beatmods.com/files/5452/Mr. DragonFlame.avatar"
+
+[[asset]]
 id = 5459
 name = "dotNight"
 kind = "saber_saber"
+uploaded = 2020-05-26
 rendering = "birp_sp"
 license = "custom"
 md5 = "a963cf5c4b1e95047bf0457533e5f804"
 url = "https://beatmods.com/files/5459/dotNight.saber"
 
 [[asset]]
+id = 5557
+name = "DOOM Eternal"
+kind = "avatar_avatar"
+uploaded = 2020-07-21
+rendering = "birp_sp"
+license = "custom"
+md5 = "0a9d406ddbb4e316dcd9fbf24ce407bb"
+url = "https://beatmods.com/files/5557/DOOM Eternal.avatar"
+
+[[asset]]
+id = 5567
+name = "Phase Katana"
+kind = "saber_saber"
+uploaded = 2020-07-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "01da2d0d15c8d07d75980f87310a28f4"
+url = "https://beatmods.com/files/5567/Phase Katana.saber"
+
+[[asset]]
+id = 5577
+name = "Rick's Portal Gun"
+kind = "saber_saber"
+uploaded = 2020-07-13
+rendering = "birp_sp"
+license = "custom"
+md5 = "004c3cfb2977c994c838089d3c633272"
+url = "https://beatmods.com/files/5577/Rick's Portal Gun.saber"
+
+[[asset]]
+id = 5610
+name = "MC 01 - Black Hole"
+kind = "platform_plat"
+uploaded = 2020-08-20
+rendering = "birp_sp"
+license = "custom"
+md5 = "063c7f04426e04c9efd505ca3c857c3d"
+url = "https://beatmods.com/files/5610/MC 01 - Black Hole.plat"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 5638
+name = "True Acc Bloq"
+kind = "note_bloq"
+uploaded = 2020-08-22
+rendering = "birp_sp"
+license = "custom"
+md5 = "058f721a069d5aea997d65ea85ce2c88"
+url = "https://beatmods.com/files/5638/True Acc Bloq.bloq"
+
+[[asset]]
 id = 5656
 name = "MC 01 - Pluto"
 kind = "saber_saber"
+uploaded = 2020-08-20
 rendering = "birp_sp"
 license = "custom"
 md5 = "35b61b62620da6227c5d1240b7577d98"
 url = "https://beatmods.com/files/5656/MC 01 - Pluto.saber"
 
 [[asset]]
+id = 5674
+name = "uxreal saber"
+kind = "saber_saber"
+uploaded = 2020-09-14
+rendering = "birp_sp"
+license = "custom"
+md5 = "01cd222606dff0f5307cef7f1dcd0bbd"
+url = "https://beatmods.com/files/5674/uxreal saber.saber"
+
+[[asset]]
+id = 5684
+name = "0x08"
+kind = "note_bloq"
+uploaded = 2023-08-04
+rendering = "birp_sp"
+license = "custom"
+md5 = "5281afb39d9ac0da5183fc180aea6b57"
+url = "https://beatmods.com/files/5684/0x08.bloq"
+
+[[asset]]
+id = 5690
+name = "Lollp's - Black Lotus"
+kind = "saber_saber"
+uploaded = 2023-09-01
+rendering = "birp_sp"
+license = "custom"
+md5 = "09669d201b6cff75aa70e63d8fb83aac"
+url = "https://beatmods.com/files/5690/Lollp's - Black Lotus.saber"
+
+[[asset]]
+id = 5743
+name = "Aurora platform stupid high"
+kind = "platform_plat"
+uploaded = 2023-08-21
+rendering = "birp_sp"
+license = "custom"
+md5 = "20c5c496e18c522255888c50e1b6c8b6"
+url = "https://beatmods.com/files/5743/Aurora platform stupid high.plat"
+
+[[asset]]
+id = 5748
+name = "Judy"
+kind = "avatar_avatar"
+uploaded = 2023-10-07
+rendering = "birp_sp"
+license = "custom"
+md5 = "527ab6324e81780ac768d94a569fb209"
+url = "https://beatmods.com/files/5748/Judy.avatar"
+
+[[asset]]
+id = 5770
+name = "Halloween Contest Platform"
+kind = "platform_plat"
+uploaded = 2020-10-11
+rendering = "birp_sp"
+license = "custom"
+md5 = "042c37fcc148cb3768decfb86fd068b7"
+url = "https://beatmods.com/files/5770/Halloween Contest Platform.plat"
+
+[[asset]]
+id = 5787
+name = "SE/DE Note (Outline)"
+kind = "note_bloq"
+uploaded = 2020-10-27
+rendering = "birp_sp"
+license = "custom"
+md5 = "014e232fb345d15da85b005a85a025d6"
+url = "https://beatmods.com/files/5787/SE_DE Note (Outline).bloq"
+
+[[asset]]
+id = 5808
+name = "Raine"
+kind = "avatar_avatar"
+uploaded = 2020-11-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "09ffd8d90eac8ac6810ceca57c0ce4d4"
+url = "https://beatmods.com/files/5808/Raine.avatar"
+
+[[asset]]
 id = 5816
 name = "Mystery Skulls Katana"
 kind = "saber_saber"
+uploaded = 2020-11-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "fbd86a7c7632ffe43da5217aa4d043a4"
 url = "https://beatmods.com/files/5816/Mystery Skulls Katana.saber"
 
 [[asset]]
+id = 5834
+name = "Guilmon"
+kind = "avatar_avatar"
+uploaded = 2020-11-26
+rendering = "birp_sp"
+license = "custom"
+md5 = "118c7d04ec07536d254119395d516e63"
+url = "https://beatmods.com/files/5834/Guilmon.avatar"
+
+[[asset]]
+id = 5842
+name = "Galaxy Default V2"
+kind = "saber_saber"
+uploaded = 2020-11-04
+rendering = "birp_sp"
+license = "custom"
+md5 = "058a78d928a4f8c50f39b0aba8f9a1fc"
+url = "https://beatmods.com/files/5842/Galaxy Default V2.saber"
+
+[[asset]]
+id = 5886
+name = "Wallet Notes"
+kind = "note_bloq"
+uploaded = 2020-11-28
+rendering = "birp_sp"
+license = "custom"
+md5 = "065ef255756a42e34f5b5277f506fc21"
+url = "https://beatmods.com/files/5886/Wallet Notes.bloq"
+
+[[asset]]
+id = 5904
+name = "Umikaze"
+kind = "avatar_avatar"
+uploaded = 2021-01-07
+rendering = "birp_sp"
+license = "custom"
+md5 = "00f2792bf44e6f8fd6afc2b918512e7a"
+url = "https://beatmods.com/files/5904/Umikaze.avatar"
+
+[[asset]]
 id = 5917
 name = "P7- Bamboo V2"
 kind = "saber_saber"
+uploaded = 2021-01-06
 rendering = "birp_sp"
 license = "custom"
 md5 = "62020d994e145e98fb64c31a3a100fc9"
 url = "https://beatmods.com/files/5917/P7- Bamboo V2.saber"
 
 [[asset]]
+id = 5931
+name = "KDA All Out Ahri 2.0"
+kind = "avatar_avatar"
+uploaded = 2021-01-09
+rendering = "birp_sp"
+license = "custom"
+md5 = "1c6041f85d16e04093615f174b919a5f"
+url = "https://beatmods.com/files/5931/KDA All Out Ahri 2.0.avatar"
+
+[[asset]]
+id = 5934
+name = "Ashoka's sabers 1.4"
+kind = "saber_saber"
+uploaded = 2021-01-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "08b62602d754a761da4ace05ac18afd7"
+url = "https://beatmods.com/files/5934/Ashoka's sabers 1.4.saber"
+
+[[asset]]
 id = 5938
 name = "McDonald's Saber"
 kind = "saber_saber"
+uploaded = 2023-10-29
 rendering = "birp_sp"
 license = "custom"
 md5 = "5996cf703339513475de0eaa2d533b49"
 url = "https://beatmods.com/files/5938/McDonald's Saber.saber"
 
 [[asset]]
+id = 5947
+name = "P7- Smaller Pro"
+kind = "note_bloq"
+uploaded = 2021-01-09
+rendering = "birp_sp"
+license = "custom"
+md5 = "222b32bcf076cc763ed2077ac469df76"
+url = "https://beatmods.com/files/5947/P7- Smaller Pro.bloq"
+
+[[asset]]
 id = 5967
 name = "Miraclefire - Planetary Ring (Spicial Edition)"
 kind = "saber_saber"
+uploaded = 2023-11-27
 rendering = "birp_sp"
 license = "custom"
 md5 = "f21232becbe97d7b97557999391127c8"
@@ -203,24 +861,87 @@ url = "https://beatmods.com/files/5967/Miraclefire - Planetary Ring (Spicial Edi
 id = 5968
 name = "T7-Hoarfrost"
 kind = "saber_saber"
+uploaded = 2023-12-22
 rendering = "birp_sp"
 license = "custom"
 md5 = "be9a15b7f646405678bcbc5ef17801b9"
 url = "https://beatmods.com/files/5968/T7-Hoarfrost.saber"
 
 [[asset]]
+id = 5985
+name = "Nekomata Rin"
+kind = "avatar_avatar"
+uploaded = 2021-02-04
+rendering = "birp_sp"
+license = "custom"
+md5 = "18e453b5ae8bb8980c56a44e164a74ea"
+url = "https://beatmods.com/files/5985/Nekomata Rin.avatar"
+
+[[asset]]
+id = 6003
+name = "Round Ones"
+kind = "note_bloq"
+uploaded = 2021-02-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "b33e18ccb73249b7bceca56e4db42853"
+url = "https://beatmods.com/files/6003/Round Ones.bloq"
+
+[[asset]]
+id = 6008
+name = "BibleSaber"
+kind = "saber_saber"
+uploaded = 2024-01-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "09156aaa9d95f0507c00f29226b5a632"
+url = "https://beatmods.com/files/6008/BibleSaber.saber"
+
+[[asset]]
 id = 6012
 name = "DN-Triangular Flat"
 kind = "saber_saber"
+uploaded = 2024-02-04
 rendering = "birp_sp"
 license = "custom"
 md5 = "cd26d7dcffe9ac7e86c0e99d3e9dce7b"
 url = "https://beatmods.com/files/6012/DN-Triangular Flat.saber"
 
 [[asset]]
+id = 6039
+name = "Galaxy Default V5"
+kind = "saber_saber"
+uploaded = 2024-01-30
+rendering = "birp_sp"
+license = "custom"
+md5 = "1ed2c3acc4a449479feda6fdb3ceb428"
+url = "https://beatmods.com/files/6039/Galaxy Default V5.saber"
+
+[[asset]]
+id = 6045
+name = "Fracture"
+kind = "saber_saber"
+uploaded = 2024-03-30
+rendering = "birp_sp"
+license = "custom"
+md5 = "76bf9fdda108211833a9c723c26439bb"
+url = "https://beatmods.com/files/6045/Fracture.saber"
+
+[[asset]]
+id = 6087
+name = "Tinted Glass"
+kind = "saber_saber"
+uploaded = 2021-03-14
+rendering = "birp_sp"
+license = "custom"
+md5 = "83a5ac2f5e20f791c458af4e40186ded"
+url = "https://beatmods.com/files/6087/Tinted Glass.saber"
+
+[[asset]]
 id = 6151
 name = "D57 Sabers X.3"
 kind = "saber_saber"
+uploaded = 2021-04-03
 rendering = "birp_sp"
 license = "custom"
 md5 = "ce68b090f6576a8b9c31fd97cec3b434"
@@ -230,6 +951,7 @@ url = "https://beatmods.com/files/6151/D57 Sabers X.3.saber"
 id = 6168
 name = "PLuck"
 kind = "saber_saber"
+uploaded = 2021-04-08
 rendering = "birp_sp"
 license = "custom"
 md5 = "94b33fd2f834a105a85710fa80a7a11a"
@@ -239,6 +961,7 @@ url = "https://beatmods.com/files/6168/PLuck.saber"
 id = 6205
 name = "pRing v3"
 kind = "saber_saber"
+uploaded = 2024-03-01
 rendering = "birp_sp"
 license = "custom"
 md5 = "82064db506a96e1c7494bd6871b76b8f"
@@ -248,6 +971,7 @@ url = "https://beatmods.com/files/6205/pRing v3.saber"
 id = 6207
 name = "Mechanica"
 kind = "saber_saber"
+uploaded = 2024-03-19
 rendering = "birp_sp"
 license = "custom"
 md5 = "27c73b26e53644bc01b6ac87411af839"
@@ -257,15 +981,27 @@ url = "https://beatmods.com/files/6207/Mechanica.saber"
 id = 6212
 name = "22-Pool"
 kind = "saber_saber"
+uploaded = 2021-05-01
 rendering = "birp_sp"
 license = "custom"
 md5 = "fe70f864d8cb6fa55f5966bd9559382e"
 url = "https://beatmods.com/files/6212/22-Pool.saber"
 
 [[asset]]
+id = 6214
+name = "Pitch Black"
+kind = "platform_plat"
+uploaded = 2021-04-23
+rendering = "birp_sp"
+license = "custom"
+md5 = "026e720d8bfd0f869331fb7f01b61f06"
+url = "https://beatmods.com/files/6214/Pitch Black.plat"
+
+[[asset]]
 id = 6249
 name = "XA-TriangleRM"
 kind = "saber_saber"
+uploaded = 2021-05-05
 rendering = "birp_sp"
 license = "custom"
 md5 = "4f04b35df130872baaba56517c324b0b"
@@ -275,87 +1011,585 @@ url = "https://beatmods.com/files/6249/XA-TriangleRM.saber"
 id = 6253
 name = "XA-Stark"
 kind = "saber_saber"
+uploaded = 2021-05-12
 rendering = "birp_sp"
 license = "custom"
 md5 = "8c415fe934dcf099e7611f935de11eb7"
 url = "https://beatmods.com/files/6253/XA-Stark.saber"
 
 [[asset]]
+id = 6268
+name = "Saber Drink"
+kind = "saber_saber"
+uploaded = 2024-03-09
+rendering = "birp_sp"
+license = "custom"
+md5 = "7a0eec2d287ee9e872027b0e91e462f2"
+url = "https://beatmods.com/files/6268/Saber Drink.saber"
+
+[[asset]]
+id = 6272
+name = "breezy notes"
+kind = "note_bloq"
+uploaded = 2024-03-30
+rendering = "birp_sp"
+license = "custom"
+md5 = "312e5ce5135fd2e35f37a91e352ee458"
+url = "https://beatmods.com/files/6272/breezy notes.bloq"
+
+[[asset]]
+id = 6297
+name = "sour式2017 magic miku"
+kind = "avatar_avatar"
+uploaded = 2021-05-22
+rendering = "birp_sp"
+license = "custom"
+md5 = "0125ed94f7e41a2f79b0e8f82508a8f3"
+url = "https://beatmods.com/files/6297/sour式2017 magic miku.avatar"
+
+[[asset]]
 id = 6308
 name = "XA-InvertedSaturn"
 kind = "saber_saber"
+uploaded = 2021-05-24
 rendering = "birp_sp"
 license = "custom"
 md5 = "64fbc047369abacb0768dcda831cf134"
 url = "https://beatmods.com/files/6308/XA-InvertedSaturn.saber"
 
 [[asset]]
+id = 6316
+name = "Bliss Redux (Light)"
+kind = "note_bloq"
+uploaded = 2024-05-17
+rendering = "birp_sp"
+license = "custom"
+md5 = "6ce41699888fe0548f237aadb3b5d555"
+url = "https://beatmods.com/files/6316/Bliss Redux (Light).bloq"
+
+[[asset]]
+id = 6319
+name = "Desert Lilith"
+kind = "platform_plat"
+uploaded = 2024-05-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "10536a91e2e3aff360e2781c5ba692d7"
+url = "https://beatmods.com/files/6319/Desert Lilith.plat"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 6361
+name = "LGBT Notes (Lesbian)"
+kind = "note_bloq"
+uploaded = 2021-06-03
+rendering = "birp_sp"
+license = "custom"
+md5 = "02f92569f4127495ba6eabf9c5841638"
+url = "https://beatmods.com/files/6361/LGBT Notes (Lesbian).bloq"
+
+[[asset]]
+id = 6390
+name = "T7-Eclipse"
+kind = "saber_saber"
+uploaded = 2024-05-06
+rendering = "birp_sp"
+license = "custom"
+md5 = "0d52228254afb25e9215a427103f8ef4"
+url = "https://beatmods.com/files/6390/T7-Eclipse.saber"
+
+[[asset]]
+id = 6402
+name = "Yuna"
+kind = "avatar_avatar"
+uploaded = 2024-05-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "23515c8fd7fc958810687da4eb69b1c3"
+url = "https://beatmods.com/files/6402/Yuna.avatar"
+
+[[asset]]
+id = 6460
+name = "Friday Night Funkin - Week 2"
+kind = "platform_plat"
+uploaded = 2021-06-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "1505836c1828db07142b8e62efc9566f"
+url = "https://beatmods.com/files/6460/Friday Night Funkin - Week 2.plat"
+
+[[asset]]
+id = 6518
+name = "Plasma Sword"
+kind = "saber_saber"
+uploaded = 2021-08-03
+rendering = "birp_sp"
+license = "custom"
+md5 = "0b5f8e50d8d244046938b5b966534319"
+url = "https://beatmods.com/files/6518/Plasma Sword.saber"
+
+[[asset]]
+id = 6568
+name = "Zephyrwind"
+kind = "saber_saber"
+uploaded = 2024-05-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "170f6bb1e08a43fbad7a89b65a105204"
+url = "https://beatmods.com/files/6568/Zephyrwind.saber"
+
+[[asset]]
+id = 6570
+name = "FNF Note Bloqs"
+kind = "note_bloq"
+uploaded = 2024-05-20
+rendering = "birp_sp"
+license = "custom"
+md5 = "9883ab6027babcc35336a43e80e4b181"
+url = "https://beatmods.com/files/6570/FNF Note Bloqs.bloq"
+
+[[asset]]
+id = 6586
+name = "JCKIE - NagaBlade"
+kind = "saber_saber"
+uploaded = 2024-06-20
+rendering = "birp_sp"
+license = "custom"
+md5 = "05c69483934f959f9734704ea4af18ec"
+url = "https://beatmods.com/files/6586/JCKIE - NagaBlade.saber"
+
+[[asset]]
+id = 6587
+name = "Lollp's - Light"
+kind = "saber_saber"
+uploaded = 2024-06-26
+rendering = "birp_sp"
+license = "custom"
+md5 = "711378bfba6a562ebceb34b34167bd1e"
+url = "https://beatmods.com/files/6587/Lollp's - Light.saber"
+
+[[asset]]
+id = 6589
+name = "Mirror Tunnel (Rainy)"
+kind = "platform_plat"
+uploaded = 2024-07-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "3387ba0ad4ee814511ad4e036d2e7302"
+url = "https://beatmods.com/files/6589/Mirror Tunnel (Rainy).plat"
+
+[[asset]]
+id = 6601
+name = "Genshin Impact Login Stage"
+kind = "platform_plat"
+uploaded = 2021-09-12
+rendering = "birp_sp"
+license = "custom"
+md5 = "30140d49def073df445a9216808664a6"
+url = "https://beatmods.com/files/6601/Genshin Impact Login Stage.plat"
+
+[[asset]]
 id = 6643
 name = "camSpade"
 kind = "saber_saber"
+uploaded = 2024-06-27
 rendering = "birp_sp"
 license = "custom"
 md5 = "3ff045da34620cc2adc903981ab38053"
 url = "https://beatmods.com/files/6643/camSpade.saber"
 
 [[asset]]
+id = 6646
+name = "Soggy Bloqs"
+kind = "note_bloq"
+uploaded = 2024-08-24
+rendering = "birp_sp"
+license = "custom"
+md5 = "98f4fe1dcf4216ab6486f32c693efc92"
+url = "https://beatmods.com/files/6646/Soggy Bloqs.bloq"
+
+[[asset]]
+id = 6679
+name = "Classic Menu Red"
+kind = "platform_plat"
+uploaded = 2021-11-08
+rendering = "birp_sp"
+license = "custom"
+md5 = "03961fa1871d29d1e5a51543c92d91ce"
+url = "https://beatmods.com/files/6679/Classic Menu Red.plat"
+
+[[asset]]
+id = 6696
+name = "Mace Windu's Lightsaber AOTC Replica"
+kind = "saber_saber"
+uploaded = 2021-11-23
+rendering = "birp_sp"
+license = "custom"
+md5 = "000172c13fd18a73f93b3fd6057a8d87"
+url = "https://beatmods.com/files/6696/Mace Windu's Lightsaber AOTC Replica.saber"
+
+[[asset]]
+id = 6741
+name = "CagedBloqsPC"
+kind = "note_bloq"
+uploaded = 2021-12-31
+rendering = "birp_sp"
+license = "custom"
+md5 = "0bdb30b270dc287d1d60efb2defac2b3"
+url = "https://beatmods.com/files/6741/CagedBloqsPC.bloq"
+
+[[asset]]
+id = 6781
+name = "Kwangya Portal"
+kind = "platform_plat"
+uploaded = 2022-01-22
+rendering = "birp_sp"
+license = "custom"
+md5 = "245db78772b8a6f11954f736af10e2d9"
+url = "https://beatmods.com/files/6781/Kwangya Portal.plat"
+
+[[asset]]
+id = 6786
+name = "iSFxJJ-Lorica"
+kind = "saber_saber"
+uploaded = 2022-01-30
+rendering = "birp_sp"
+license = "custom"
+md5 = "054a8575f5097f00ce09928c45679f38"
+url = "https://beatmods.com/files/6786/iSFxJJ-Lorica.saber"
+
+[[asset]]
 id = 6833
 name = "Early 2019 Sabers V3"
 kind = "saber_saber"
+uploaded = 2022-02-26
 rendering = "birp_sp"
 license = "custom"
 md5 = "cf96ab324114009ff954fd20797cbd5c"
 url = "https://beatmods.com/files/6833/Early 2019 Sabers V3.saber"
 
 [[asset]]
+id = 6837
+name = "AV & JJ Forrestt"
+kind = "saber_saber"
+uploaded = 2022-02-26
+rendering = "birp_sp"
+license = "custom"
+md5 = "0e0bad523ea80063da66409e72e6c69c"
+url = "https://beatmods.com/files/6837/AV & JJ Forrestt.saber"
+
+[[asset]]
 id = 6900
 name = "Lily Sabers - Thin"
 kind = "saber_saber"
+uploaded = 2021-04-01
 rendering = "birp_sp"
 license = "custom"
 md5 = "5cbf9b485cb47fc8e5a95c41f2772963"
 url = "https://beatmods.com/files/6900/Lily Sabers - Thin.saber"
 
 [[asset]]
+id = 6925
+name = "funny kroomer notes"
+kind = "note_bloq"
+uploaded = 2022-03-27
+rendering = "birp_sp"
+license = "custom"
+md5 = "2618619059f571cd4d832e5275b9dba1"
+url = "https://beatmods.com/files/6925/funny kroomer notes.bloq"
+
+[[asset]]
+id = 6950
+name = "Outlines V3"
+kind = "note_bloq"
+uploaded = 2022-06-17
+rendering = "birp_sp"
+license = "custom"
+md5 = "048f42c588ec39bd33d93de715561a25"
+url = "https://beatmods.com/files/6950/Outlines V3.bloq"
+
+[[asset]]
+id = 6951
+name = "T7&HR - Céleste"
+kind = "saber_saber"
+uploaded = 2022-06-18
+rendering = "birp_sp"
+license = "custom"
+md5 = "0b7ded3dc60e1eb7fb52f771091b301c"
+url = "https://beatmods.com/files/6951/T7&HR - Céleste.saber"
+
+[[asset]]
 id = 6988
 name = "r_Dragoneye"
 kind = "saber_saber"
+uploaded = 2022-05-22
 rendering = "birp_sp"
 license = "custom"
 md5 = "68244bdf1d5fb2a00481b9e086754dd1"
 url = "https://beatmods.com/files/6988/r_Dragoneye.saber"
 
 [[asset]]
+id = 6992
+name = "Sub Par's dark infection"
+kind = "saber_saber"
+uploaded = 2022-05-04
+rendering = "birp_sp"
+license = "custom"
+md5 = "0393ca643eeea7baec2b8543f36f765e"
+url = "https://beatmods.com/files/6992/Sub Par's dark infection.saber"
+
+[[asset]]
+id = 6996
+name = "BTS Track"
+kind = "platform_plat"
+uploaded = 2022-05-18
+rendering = "birp_sp"
+license = "custom"
+md5 = "24861929df5cf444fa7ae4299a3b2acd"
+url = "https://beatmods.com/files/6996/BTS Track.plat"
+
+[[asset]]
+id = 7041
+name = "Weave Sabers (Less CC)"
+kind = "saber_saber"
+uploaded = 2022-08-02
+rendering = "birp_sp"
+license = "custom"
+md5 = "0e2a9360689d7a245a6f2a5b0125cecd"
+url = "https://beatmods.com/files/7041/Weave Sabers (Less CC).saber"
+
+[[asset]]
 id = 7061
 name = "Skele Saber"
 kind = "saber_saber"
+uploaded = 2022-08-17
 rendering = "birp_sp"
 license = "custom"
 md5 = "72a0795c9c4413748ef0cf010c0fbf59"
 url = "https://beatmods.com/files/7061/Skele Saber.saber"
 
 [[asset]]
+id = 7075
+name = "Endriny"
+kind = "saber_saber"
+uploaded = 2022-10-02
+rendering = "birp_sp"
+license = "custom"
+md5 = "0a51945a7d51c50d754c5110007752bf"
+url = "https://beatmods.com/files/7075/Endriny.saber"
+
+[[asset]]
 id = 7090
 name = "camIcosphere"
 kind = "saber_saber"
+uploaded = 2022-10-19
 rendering = "birp_sp"
 license = "custom"
 md5 = "5e4d0093c73c469d092bef1ebffc4cd3"
 url = "https://beatmods.com/files/7090/camIcosphere.saber"
 
 [[asset]]
+id = 7096
+name = "Spooky II (Eyes Off)"
+kind = "platform_plat"
+uploaded = 2022-10-24
+rendering = "birp_sp"
+license = "custom"
+md5 = "036f2b9383ad3047f713143c406d3a19"
+url = "https://beatmods.com/files/7096/Spooky II (Eyes Off).plat"
+
+[[asset]]
+id = 7104
+name = "Beatleader Sabers"
+kind = "saber_saber"
+uploaded = 2022-10-29
+rendering = "birp_sp"
+license = "custom"
+md5 = "00faec1b93ca9b6a078e5fc5742759a5"
+url = "https://beatmods.com/files/7104/Beatleader Sabers.saber"
+
+[[asset]]
+id = 7139
+name = "Z-Axis Block"
+kind = "note_bloq"
+uploaded = 2022-06-01
+rendering = "birp_sp"
+license = "custom"
+md5 = "2977ca6cdc10b55ff7cf0fda9320968b"
+url = "https://beatmods.com/files/7139/Z-Axis Block.bloq"
+
+[[asset]]
+id = 7151
+name = "Glass Highway"
+kind = "platform_plat"
+uploaded = 2023-03-05
+rendering = "birp_sp"
+license = "custom"
+md5 = "56579a2a42ebc8c86ad40649de52aa56"
+url = "https://beatmods.com/files/7151/Glass Highway.plat"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 7157
+name = "The grinch mountain"
+kind = "platform_plat"
+uploaded = 2022-12-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "0c440ca2e79194f8a318debea710678b"
+url = "https://beatmods.com/files/7157/The grinch mountain.plat"
+
+[[asset]]
+id = 7159
+name = "Magma's Cursed Notes"
+kind = "note_bloq"
+uploaded = 2022-12-19
+rendering = "birp_sp"
+license = "custom"
+md5 = "d3c529029eb4d08474d6c04c7e387550"
+url = "https://beatmods.com/files/7159/Magma's Cursed Notes.bloq"
+
+[[asset]]
+id = 7163
+name = "0.13"
+kind = "saber_saber"
+uploaded = 2022-12-24
+rendering = "birp_sp"
+license = "custom"
+md5 = "0151738ea9dafbb44752cfcebce59926"
+url = "https://beatmods.com/files/7163/0.13.saber"
+
+[[asset]]
+id = 7191
+name = "RaydzSK"
+kind = "saber_saber"
+uploaded = 2023-01-23
+rendering = "birp_sp"
+license = "custom"
+md5 = "011667ab9912d629523259d839d414d3"
+url = "https://beatmods.com/files/7191/RaydzSK.saber"
+
+[[asset]]
+id = 7194
+name = "Origins"
+kind = "note_bloq"
+uploaded = 2023-01-15
+rendering = "birp_sp"
+license = "custom"
+md5 = "7b23fec0b6940f15211e73b59e1b6337"
+url = "https://beatmods.com/files/7194/Origins.bloq"
+
+[[asset]]
+id = 7197
+name = "S-Tranquility"
+kind = "saber_saber"
+uploaded = 2023-01-14
+rendering = "birp_sp"
+license = "custom"
+md5 = "113ae48eafead41254ccc2f284b311c0"
+url = "https://beatmods.com/files/7197/S-Tranquility.saber"
+
+[[asset]]
+id = 7200
+name = "J1-Needle"
+kind = "saber_saber"
+uploaded = 2023-01-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "1149b79d04d5d6e495eb86c9709dd5d2"
+url = "https://beatmods.com/files/7200/J1-Needle.saber"
+
+[[asset]]
+id = 7201
+name = "Amaranthine Environement"
+kind = "platform_plat"
+uploaded = 2023-01-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "5fee62ce90decad88d1ed973e5ee5724"
+url = "https://beatmods.com/files/7201/Amaranthine Environement.plat"
+
+[[asset]]
+id = 7235
+name = "D - Yikes NE RGB"
+kind = "saber_saber"
+uploaded = 2023-03-10
+rendering = "birp_sp"
+license = "custom"
+md5 = "0ee616b64bc75b777b6b55c92239a216"
+url = "https://beatmods.com/files/7235/D - Yikes NE RGB.saber"
+
+[[asset]]
 id = 7257
 name = "iSF-Pandora"
 kind = "saber_saber"
+uploaded = 2023-03-21
 rendering = "birp_sp"
 license = "custom"
 md5 = "73fc9536626e9b62b7629f3cd3758459"
 url = "https://beatmods.com/files/7257/iSF-Pandora.saber"
 
 [[asset]]
+id = 7333
+name = "BeachSeaside"
+kind = "platform_plat"
+uploaded = 2023-04-25
+rendering = "birp_sp"
+license = "custom"
+md5 = "148d06a580677a12650d690c4ede3c0e"
+url = "https://beatmods.com/files/7333/BeachSeaside.plat"
+
+[[asset]]
+id = 7339
+name = "Hy-Divided"
+kind = "saber_saber"
+uploaded = 2023-06-03
+rendering = "birp_sp"
+license = "custom"
+md5 = "0f26a9fa2219fa042888c16c563e6aa8"
+url = "https://beatmods.com/files/7339/Hy-Divided.saber"
+
+[[asset]]
+id = 7371
+name = "O assentador"
+kind = "note_bloq"
+uploaded = 2023-06-16
+rendering = "birp_sp"
+license = "custom"
+md5 = "3781069043a3d83e7c3f0d39a9512b60"
+url = "https://beatmods.com/files/7371/O assentador.bloq"
+
+[[asset]]
+id = 7372
+name = "[Pride] 2018 Gay Saber"
+kind = "saber_saber"
+uploaded = 2023-06-22
+rendering = "birp_sp"
+license = "custom"
+md5 = "0a5ee324e63252a25ce679358e5ecc1c"
+url = "https://beatmods.com/files/7372/[Pride] 2018 Gay Saber.saber"
+
+[[asset]]
+id = 7382
+name = "U-Rings"
+kind = "saber_saber"
+uploaded = 2023-06-27
+rendering = "birp_sp"
+license = "custom"
+md5 = "05e01004beebc9154d97728c9e2bc16c"
+url = "https://beatmods.com/files/7382/U-Rings.saber"
+
+[[asset]]
 id = 7881
 name = "JCKIE-TwistedMind (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-26
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "b2efc2aca6d25091dd67d3ec22e37fac"
@@ -366,6 +1600,7 @@ pair = 7882
 id = 7882
 name = "JCKIE-TwistedMind (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-26
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "1c909abe8843f6033ef1760d3e58e0a7"
@@ -376,6 +1611,7 @@ pair = 7881
 id = 7884
 name = "JCKIE-HexPower (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-26
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "7e89e08f19e1e689f73602655386293a"
@@ -386,6 +1622,7 @@ pair = 7885
 id = 7885
 name = "JCKIE-HexPower (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-26
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "6efb4f4adcc542e98e64a76d73e0f548"
@@ -396,6 +1633,7 @@ pair = 7884
 id = 7907
 name = "JCKIE-StarTwist (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "f3ab9a2ea115246beec989132e611292"
@@ -406,6 +1644,7 @@ pair = 7908
 id = 7908
 name = "JCKIE-StarTwist (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "1e6789bba03471581ae906582cf21437"
@@ -413,9 +1652,20 @@ url = "https://beatmods.com/files/7908/JCKIE-StarTwist (Quest).whacker"
 pair = 7907
 
 [[asset]]
+id = 7910
+name = "Television Notes"
+kind = "note_bloq"
+uploaded = 2026-10-29
+rendering = "birp_sp"
+license = "cc0-1.0"
+md5 = "48942887c788e29d98597f68bf4f7e97"
+url = "https://beatmods.com/files/7910/Television Notes.bloq"
+
+[[asset]]
 id = 7911
 name = "JCKIE-SpaceSword (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "e4be16481d176480eea7c4117d240da8"
@@ -426,6 +1676,7 @@ pair = 7912
 id = 7912
 name = "JCKIE-SpaceSword (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "4cafbccdd9f9411bed94eab524a39288"
@@ -436,6 +1687,7 @@ pair = 7911
 id = 7913
 name = "JCKIE-BambooSaturn (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "6b727b352614dc5e8e1499437ca78f1d"
@@ -446,6 +1698,7 @@ pair = 7914
 id = 7914
 name = "JCKIE-BambooSaturn (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "7ed474c9d8bdd02996390845030a61de"
@@ -456,6 +1709,7 @@ pair = 7913
 id = 7915
 name = "JCKIE-ElectronMaze (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "484d129fe11bee8c2b35c0ecbb40bca1"
@@ -466,6 +1720,7 @@ pair = 7916
 id = 7916
 name = "JCKIE-ElectronMaze (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "fd89edb47744fc3eeb4e2c57b489ae5d"
@@ -476,6 +1731,7 @@ pair = 7915
 id = 7917
 name = "JCKIE-Teto (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "c0605fa873e4066f437ecf62bbef97cc"
@@ -486,6 +1742,7 @@ pair = 7918
 id = 7918
 name = "JCKIE-Teto (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "7a2a0d2df33b07efab57f85eca350655"
@@ -496,6 +1753,7 @@ pair = 7917
 id = 7919
 name = "JCKIE-GalaxySwords (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "1f5a0de6fa8e2ccf54cc272f5b80faca"
@@ -506,6 +1764,7 @@ pair = 7920
 id = 7920
 name = "JCKIE-GalaxySwords (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "0212b364f0995f362fab7cacba8dbe9b"
@@ -516,6 +1775,7 @@ pair = 7919
 id = 7928
 name = "JCKIE-HolographicFracture (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "ade2d429dd7a7decb56f0498080e6085"
@@ -526,6 +1786,7 @@ pair = 7929
 id = 7929
 name = "JCKIE-HolographicFracture (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-10-29
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "4d3dd031e2ad8134efe6a4d031e2d788"
@@ -536,6 +1797,7 @@ pair = 7928
 id = 7940
 name = "JCKIE-ElectroFusion (PC)"
 kind = "saber_saber"
+uploaded = 2026-10-31
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "aa91a07df3aeda88cc2b868a1aa89f80"
@@ -546,6 +1808,7 @@ pair = 7949
 id = 7949
 name = "JCKIE-ElectroFusion (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-11-01
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "887bc3a20d305bb14ff6b6ffe6feb9ca"
@@ -556,6 +1819,7 @@ pair = 7940
 id = 7976
 name = "JCKIE-PixelClash (PC)"
 kind = "saber_saber"
+uploaded = 2026-11-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "bf922b6ad8c86fbe2a5aa8b0ade4d42f"
@@ -566,6 +1830,7 @@ pair = 7977
 id = 7977
 name = "JCKIE-PixelClash (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-11-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "a8a7d6c83d52869314eed70869af2011"
@@ -576,6 +1841,7 @@ pair = 7976
 id = 8121
 name = "Saber Chamber 2025 Sabers (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-11-28
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "8d39457be9cd513669e21f7348b2aa56"
@@ -586,6 +1852,7 @@ pair = 8122
 id = 8122
 name = "Saber Chamber 2025 Sabers (PC)"
 kind = "saber_saber"
+uploaded = 2026-11-28
 rendering = "birp_spi"
 license = "cc0-1.0"
 md5 = "d11de704feb694b5c3fd4f4982abf509"
@@ -596,6 +1863,7 @@ pair = 8121
 id = 8132
 name = "JCKIE-PrideBamboo (Rainbow) (PC)"
 kind = "saber_saber"
+uploaded = 2026-12-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "25aaf3a1853bb45f31c6800050bce47e"
@@ -606,6 +1874,7 @@ pair = 8133
 id = 8133
 name = "JCKIE-PrideBamboo (Rainbow) (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-12-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "5d9030427daefa065b2701e01e390224"
@@ -616,6 +1885,7 @@ pair = 8132
 id = 8134
 name = "JCKIE-PrideBamboo (Trans) (PC)"
 kind = "saber_saber"
+uploaded = 2026-12-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "965629b1e0a49cd00102a2b8d7914c0e"
@@ -626,6 +1896,7 @@ pair = 8135
 id = 8135
 name = "JCKIE-PrideBamboo (Trans) (Quest)"
 kind = "saber_whacker"
+uploaded = 2026-12-03
 rendering = "birp_sp"
 license = "cc0-1.0"
 md5 = "fae304a1b9162bf9d369fd4d27dbc0f0"
@@ -636,7 +1907,401 @@ pair = 8134
 id = 8167
 name = "DOF-BL-ReplaySaber V2 Bright"
 kind = "saber_saber"
+uploaded = 2026-12-13
 rendering = "birp_spi"
 license = "cc4.0-by-sa"
 md5 = "cdb47b41ed7cf15494ca01738c173f98"
 url = "https://beatmods.com/files/8167/DOF-BL-ReplaySaber V2 Bright.saber"
+
+[[asset]]
+id = 2592651210
+name = "[Extra Sensory II] rN vs. nm-y (Cataclysmia) - 42-flux (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_sp"
+license = "none stated"
+md5 = "2a142a17aee73652db0d0b7e96afa891"
+url = "https://cdn.repo.totalbs.dev/2592651210.vivify"
+map = "43999"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-birp-multiview = "texture of class 117"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 1446668609
+name = "[Extra Sensory II] rN vs. nm-y (Cataclysmia) - 42-flux (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_spi"
+license = "none stated"
+md5 = "75323a4d9760ca2738806ef6b4f816dd"
+url = "https://cdn.repo.totalbs.dev/1446668609.vivify"
+map = "43999"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-birp-multiview = "texture of class 117"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 2158164444
+name = "[Extra Sensory II] rN vs. nm-y (Cataclysmia) - 42-flux (Android 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "fa399bd584e98feb09511fcc9e9295d1"
+url = "https://cdn.repo.totalbs.dev/2158164444.vivify"
+map = "43999"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 2512046672
+name = "[Extra Sensory II] Simplifi - you (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_sp"
+license = "none stated"
+md5 = "aff73d20df87824ec54f25973249c192"
+url = "https://cdn.repo.totalbs.dev/2512046672.vivify"
+map = "43a1f"
+
+[asset.refused]
+pc-urp-spi = "UsePass in URP conversion"
+quest-urp-multiview = "UsePass in URP conversion"
+
+[[asset]]
+id = 439194816
+name = "[Extra Sensory II] Simplifi - you (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_spi"
+license = "none stated"
+md5 = "fe40f1f8ac5c9845833622b26e566030"
+url = "https://cdn.repo.totalbs.dev/439194816.vivify"
+map = "43a1f"
+
+[asset.refused]
+pc-urp-spi = "UsePass in URP conversion"
+quest-urp-multiview = "UsePass in URP conversion"
+
+[[asset]]
+id = 1563550775
+name = "[Extra Sensory II] Simplifi - you (Android 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "0b3f825d93263cdeded4f81c10768528"
+url = "https://cdn.repo.totalbs.dev/1563550775.vivify"
+map = "43a1f"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 377480426
+name = "[Extra Sensory II] Xtrullor - Ego Death (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_sp"
+license = "none stated"
+md5 = "ebd34d9b4ba44b3c0dea535df7ff96b7"
+url = "https://cdn.repo.totalbs.dev/377480426.vivify"
+map = "43a2e"
+
+[[asset]]
+id = 2195937566
+name = "[Extra Sensory II] Xtrullor - Ego Death (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_spi"
+license = "none stated"
+md5 = "5aee28a55279e62e7f53dcab7beab931"
+url = "https://cdn.repo.totalbs.dev/2195937566.vivify"
+map = "43a2e"
+
+[[asset]]
+id = 3817251849
+name = "[Extra Sensory II] Xtrullor - Ego Death (Android 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "dc39237664bcc1a33d2fb7e23fa8bb83"
+url = "https://cdn.repo.totalbs.dev/3817251849.vivify"
+map = "43a2e"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 3360852256
+name = "[Extra Sensory II] Asatsumei - Yoi Okashi to Warui Okashi (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_sp"
+license = "none stated"
+md5 = "2f4f07c03f58dd64d15840f528265843"
+url = "https://cdn.repo.totalbs.dev/3360852256.vivify"
+map = "43a4b"
+
+[[asset]]
+id = 2608972127
+name = "[Extra Sensory II] Asatsumei - Yoi Okashi to Warui Okashi (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-01-26
+rendering = "birp_spi"
+license = "none stated"
+md5 = "e8385ed3733cbe8a64a2382cfb420fed"
+url = "https://cdn.repo.totalbs.dev/2608972127.vivify"
+map = "43a4b"
+
+[[asset]]
+id = 2815762046
+name = "[RSIH] Fall Away (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_sp"
+license = "none stated"
+md5 = "b9a6fcc7102e16978d977969c4203685"
+url = "https://cdn.repo.totalbs.dev/2815762046.vivify"
+map = "51304"
+
+[asset.refused]
+quest-birp-multiview = "translating bfi to GLSL"
+quest-urp-multiview = "translating bfi to GLSL"
+
+[[asset]]
+id = 148150000
+name = "[RSIH] Fall Away (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_spi"
+license = "none stated"
+md5 = "91668b61e74d9e801b063a64c57d0ab1"
+url = "https://cdn.repo.totalbs.dev/148150000.vivify"
+map = "51304"
+
+[asset.refused]
+quest-birp-multiview = "translating bfi to GLSL"
+quest-urp-multiview = "translating bfi to GLSL"
+
+[[asset]]
+id = 3574805476
+name = "[RSIH] Fall Away (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "04ad6ab23fbacfc5fe23779a7481ea9c"
+url = "https://cdn.repo.totalbs.dev/3574805476.vivify"
+map = "51304"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 1425085518
+name = "[RSIH] Zeds Dead - Hold My Hand (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-05-09
+rendering = "birp_sp"
+license = "none stated"
+md5 = "8e168d21615fafcb4658e6f5af1e6f77"
+url = "https://cdn.repo.totalbs.dev/1425085518.vivify"
+map = "512ae"
+
+[[asset]]
+id = 4138626019
+name = "[RSIH] Zeds Dead - Hold My Hand (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-09
+rendering = "birp_spi"
+license = "none stated"
+md5 = "2cb8cb901bf971d470180ac725793778"
+url = "https://cdn.repo.totalbs.dev/4138626019.vivify"
+map = "512ae"
+
+[[asset]]
+id = 78650609
+name = "[RSIH] Zeds Dead - Hold My Hand (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-09
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "262208c7cf1cc51f344c04f26976cca6"
+url = "https://cdn.repo.totalbs.dev/78650609.vivify"
+map = "512ae"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 4044840886
+name = "Worlds A Fuck (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_sp"
+license = "none stated"
+md5 = "f085c25900caf132d4fbaa34e1e940d1"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleWindows2019.vivify"
+map = "538b8"
+
+[[asset]]
+id = 2783364766
+name = "Worlds A Fuck (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_spi"
+license = "none stated"
+md5 = "383f952f0d959b9b66a44b3d4c9d7c93"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleWindows2021.vivify"
+map = "538b8"
+
+[[asset]]
+id = 1537606531
+name = "Worlds A Fuck (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-08-12
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "6f0601eb9a93332b01d6d9fdd467d353"
+url = "https://r2cdn.beatsaver.com/f74c5ca27069817584a42a46e0b7902b1d3968ae.zip"
+inside = "bundleAndroid2021.vivify"
+map = "538b8"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 3571597221
+name = "[RSIH] Sweet Memories (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_sp"
+license = "none stated"
+md5 = "95da26ee303fa2f450f53cb84de5a358"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleWindows2019.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 2703028256
+name = "[RSIH] Sweet Memories (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_spi"
+license = "none stated"
+md5 = "13eb727f980b72eab4d9bcb6bb3e9703"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleWindows2021.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-urp-spi = "more than two forward passes"
+quest-urp-multiview = "more than two forward passes"
+
+[[asset]]
+id = 2625965631
+name = "[RSIH] Sweet Memories (Android 2021)"
+kind = "map_vivify"
+uploaded = 2026-05-10
+rendering = "birp_multiview"
+license = "none stated"
+md5 = "790f6a092ec657b36a7e347da63abda8"
+url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
+inside = "bundleAndroid2021.vivify"
+map = "512ea"
+
+[asset.refused]
+pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
+quest-urp-multiview = "several graphics APIs"
+pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+
+[[asset]]
+id = 4108798413
+name = "[Vivify] acloudyskye - Algae (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2026-04-05
+rendering = "birp_sp"
+license = "none stated"
+md5 = "b7889774ae064b726a11f1faa247b498"
+url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
+inside = "bundleWindows2019.vivify"
+map = "50158"
+
+[[asset]]
+id = 3450104893
+name = "[Vivify] acloudyskye - Algae (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2026-04-05
+rendering = "birp_spi"
+license = "none stated"
+md5 = "9f59b770709c82cb5ae9e634b5559424"
+url = "https://r2cdn.beatsaver.com/561aada75837f2a0929bea01720a73c0f4935146.zip"
+inside = "bundleWindows2021.vivify"
+map = "50158"
+
+[[asset]]
+id = 3819234534
+name = "ゼウシくん - おにくじゃぽねすく! (Windows 2019)"
+kind = "map_vivify"
+uploaded = 2025-02-13
+rendering = "birp_sp"
+license = "none stated"
+md5 = "81ed71c644dd3629d0b8184a98f79e31"
+url = "https://r2cdn.beatsaver.com/41e9168933103f2fd2b0e27fa0f3ae8c85410b0d.zip"
+inside = "bundleWindows2019.vivify"
+map = "44384"
+
+[asset.refused]
+pc-urp-spi = "UsePass in URP conversion"
+quest-birp-multiview = "more than 16 textures"
+quest-urp-multiview = "more than 16 textures"
+
+[[asset]]
+id = 419054867
+name = "ゼウシくん - おにくじゃぽねすく! (Windows 2021)"
+kind = "map_vivify"
+uploaded = 2025-02-13
+rendering = "birp_spi"
+license = "none stated"
+md5 = "7d7b50c4e9a249e1bd6451dbd6132615"
+url = "https://r2cdn.beatsaver.com/41e9168933103f2fd2b0e27fa0f3ae8c85410b0d.zip"
+inside = "bundleWindows2021.vivify"
+map = "44384"
+
+[asset.refused]
+pc-urp-spi = "UsePass in URP conversion"
+quest-birp-multiview = "more than 16 textures"
+quest-urp-multiview = "more than 16 textures"

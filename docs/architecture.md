@@ -56,14 +56,32 @@ load everywhere, it becomes a profile field.
 5. **Map the format,** such as saber descriptors and trails to `.whacker` metadata.
 6. **Write** the bundle, read it back, and check it before returning.
 
-Two targets exist so far:
+A bundle stays unpacked from identification through conversion, also inside a ZIP if it is already
+for the target's platform. The writer takes unchanged resources and large unchanged objects straight
+from the unpacked source as it compresses. Reading the result back reuses the source's buffer.
+
+To check resource references the engine reads just the relevant fields. It still walks the rest of
+each object, skipping fixed-size arrays in one checked read when the type tree proves their size
+and alignment. Texture conversion checks all faces and mips for alpha before encoding a block at a
+time. A cache of at most 32,768 block positions per texture lets it copy the encodings of repeated
+blocks. For DXT3 and DXT5 to ETC2, colour and alpha are cached apart, with 16,384 positions each.
+
+The writer tries a second LZ4 encoding for moderately compressible chunks of bare bundles
+and keeps the smaller block. Bundles inside a ZIP use the fast encoder alone because
+smaller LZ4 blocks can make the final deflated archive larger.
+
+For example, these two profiles handle PC sources as follows.
 
 - `pc-birp-spi` changes only shaders. In a `.whacker` it replaces the Windows bundle and
   copies everything else.
-- `quest-birp-multiview` converts shaders and textures. BC1, BC3 and BC7 become ETC2, with
-  alpha only where a pixel needs it; RGB24 and RGBA32 stay. A `.saber` becomes a `.whacker`
-  with bundles for both platforms, a `.whacker` without a Quest bundle gains one, and any
-  other bundle becomes an Android bundle. Both halves keep the Unity version they came with.
+- `quest-birp-multiview` converts shaders and textures. BC1 to BC3, BC6H, BC7 and crunched DXT
+  become ETC2, with alpha only where a pixel needs it. BC4 and BC5 become EAC. RGB24 and RGBA32
+  stay. A `.saber` becomes a `.whacker` with bundles for both platforms, a `.whacker` without a
+  Quest bundle gains one, and any other bundle becomes an Android bundle. Both halves keep the
+  Unity version they came with.
+
+The bundles inside a Vivify map's archive are not changed, because the map's `Info.dat` lists a CRC
+of each and Vivify refuses any other. Convert them one by one.
 
 Scripts are out of scope. Descriptors and trails are data, so they are converted;
 other components are reported as `dropped`.

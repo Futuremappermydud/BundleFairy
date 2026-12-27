@@ -32,32 +32,53 @@ pub struct BundleInfo {
 
 /// Identifies an asset by content. File extensions are never trusted.
 pub fn inspect(input: &[u8], limits: &Limits) -> Result<Inspection> {
-    limits.check_input(input.len())?;
     if input.starts_with(Bundle::MAGIC) {
         return Ok(Inspection {
             container: Container::Bundle,
-            bundles: vec![inspect_bundle(None, input, limits)?],
+            bundles: vec![bundle_info(None, &Bundle::parse(input, limits)?)?],
         });
     }
-    if input.starts_with(b"PK\x03\x04") {
-        return inspect_archive(input, limits);
-    }
-    Err(Error::Unsupported("unrecognised file type".into()))
+    let mut archive = open_archive(input, limits)?;
+    inspect_archive(&mut archive, limits, |_, _, _, bundle| Ok(bundle))
 }
 
-fn inspect_archive(input: &[u8], limits: &Limits) -> Result<Inspection> {
-    let malformed = |error: &dyn std::fmt::Display| Error::Malformed(format!("zip: {error}"));
-    let mut archive = ZipArchive::new(Cursor::new(input)).map_err(|e| malformed(&e))?;
+pub(crate) type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
+
+pub(crate) fn open_archive<'a>(input: &'a [u8], limits: &Limits) -> Result<Archive<'a>> {
+    limits.check_input(input.len())?;
+    if !input.starts_with(b"PK\x03\x04") {
+        return Err(Error::Unsupported("unrecognised file type".into()));
+    }
+    ZipArchive::new(Cursor::new(input)).map_err(|e| Error::Malformed(format!("zip: {e}")))
+}
+
+/// Visit each unpacked bundle in directory order. Conversion can use it
+/// immediately, without inflating the member and its UnityFS blocks twice.
+pub(crate) fn inspect_archive(
+    archive: &mut Archive<'_>,
+    limits: &Limits,
+    mut visit: impl FnMut(&mut Archive<'_>, usize, &BundleInfo, Bundle) -> Result<Bundle>,
+) -> Result<Inspection> {
     let mut remaining = limits.max_unpacked_bytes;
     let mut bundles = Vec::new();
+    let mut previous: Option<Bundle> = None;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| malformed(&e))?;
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| Error::Malformed(format!("zip: {e}")))?;
+        let Some(bytes) = read_bundle(&mut entry, &mut remaining)? else {
+            continue;
+        };
         let path = entry.name().to_owned();
-        let bytes = read_entry(&mut entry, remaining)?;
-        remaining -= bytes.len() as u64;
-        if bytes.starts_with(Bundle::MAGIC) {
-            bundles.push(inspect_bundle(Some(path), &bytes, limits)?);
-        }
+        drop(entry);
+        let bundle = match previous.take() {
+            Some(old) => old.reparse(&bytes, limits)?,
+            None => Bundle::parse(&bytes, limits)?,
+        };
+        drop(bytes);
+        let info = bundle_info(Some(path), &bundle)?;
+        previous = Some(visit(archive, index, &info, bundle)?);
+        bundles.push(info);
     }
     if bundles.is_empty() {
         return Err(Error::Unsupported(
@@ -68,6 +89,30 @@ fn inspect_archive(input: &[u8], limits: &Limits) -> Result<Inspection> {
         container: Container::Archive,
         bundles,
     })
+}
+
+/// Read a member to the end, including its CRC check, but keep only
+/// Unity bundles in memory. Charge actual bytes even for non-bundle files.
+fn read_bundle(entry: &mut impl Read, remaining: &mut u64) -> Result<Option<Vec<u8>>> {
+    let malformed = |error| Error::Malformed(format!("zip: {error}"));
+    let mut entry = entry.take(remaining.saturating_add(1));
+    let mut bytes = Vec::new();
+    entry
+        .by_ref()
+        .take(Bundle::MAGIC.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(malformed)?;
+    let bundle = bytes == Bundle::MAGIC;
+    let size = if bundle {
+        entry.read_to_end(&mut bytes).map_err(malformed)?;
+        bytes.len() as u64
+    } else {
+        bytes.len() as u64 + std::io::copy(&mut entry, &mut std::io::sink()).map_err(malformed)?
+    };
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| Error::LimitExceeded("archive unpacked size".into()))?;
+    Ok(bundle.then_some(bytes))
 }
 
 /// Reads at most `limit` bytes. Zip headers can lie about sizes, so this bounds
@@ -84,8 +129,7 @@ pub(crate) fn read_entry(entry: &mut impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn inspect_bundle(path: Option<String>, input: &[u8], limits: &Limits) -> Result<BundleInfo> {
-    let bundle = Bundle::parse(input, limits)?;
+pub(crate) fn bundle_info(path: Option<String>, bundle: &Bundle) -> Result<BundleInfo> {
     let file = bundle
         .files
         .iter()
@@ -106,6 +150,50 @@ fn inspect_bundle(path: Option<String>, input: &[u8], limits: &Limits) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charges_the_actual_size_of_every_member() {
+        let mut left = 13;
+        assert!(
+            read_bundle(&mut &b"picture"[..], &mut left)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(left, 6);
+        assert!(matches!(
+            read_bundle(&mut &b"another"[..], &mut left),
+            Err(Error::LimitExceeded(_))
+        ));
+        let mut left = 10;
+        assert_eq!(
+            read_bundle(&mut &b"UnityFS\0ab"[..], &mut left)
+                .unwrap()
+                .unwrap(),
+            b"UnityFS\0ab"
+        );
+        assert_eq!(left, 0);
+        assert!(matches!(
+            read_bundle(&mut &b"x"[..], &mut left),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn still_checks_crc_when_discarding_non_bundles() {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        output.start_file("image", options).unwrap();
+        output.write_all(b"this is a thumbnail").unwrap();
+        let mut bytes = output.finish().unwrap().into_inner();
+        let at = bytes.windows(9).position(|s| s == b"thumbnail").unwrap();
+        bytes[at] ^= 1;
+        assert!(matches!(
+            inspect(&bytes, &Limits::default()),
+            Err(Error::Malformed(_))
+        ));
+    }
 
     #[test]
     fn rejects_unknown_and_broken_input() {

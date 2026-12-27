@@ -3,12 +3,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
-use bundle_fairy::{Limits, TargetProfile, convert};
+use anyhow::{Context, Result, ensure};
+use bundle_fairy::{Limits, TargetProfile};
 use bundle_fairy_shader::{dxbc, sm5};
 use bundle_fairy_unity::{
     BuildTarget, Bundle, SerializedFile, ShaderBindingKind, ShaderEntry, ShaderPrograms, Value,
@@ -16,85 +15,43 @@ use bundle_fairy_unity::{
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
+use crate::corpus::Asset;
+
+/// Targets, and the folder in `target/urp` for each.
+const TARGETS: [(&str, &str); 2] = [("pc-urp-spi", "pc"), ("quest-urp-multiview", "quest")];
 const SHADER_CLASS: i32 = 48;
 const IS_SERIALIZED: u32 = 4;
 
-#[derive(Default)]
-struct UrpSummary {
-    pc_ok: usize,
-    pc_fail: Vec<String>,
-    quest_ok: usize,
-    quest_fail: Vec<String>,
+fn dir() -> PathBuf {
+    crate::root().join("target/urp")
 }
 
-static SUMMARY: Mutex<UrpSummary> = Mutex::new(UrpSummary {
-    pc_ok: 0,
-    pc_fail: Vec::new(),
-    quest_ok: 0,
-    quest_fail: Vec::new(),
-});
-
+/// Empties the folders that [`check`] fills.
 pub fn prepare() -> Result<()> {
-    fs::create_dir_all("target/urp/pc")?;
-    fs::create_dir_all("target/urp/quest")?;
-    if let Ok(mut s) = SUMMARY.lock() {
-        *s = UrpSummary::default();
+    for (_, folder) in TARGETS {
+        let dir = dir().join(folder);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
     }
     Ok(())
 }
 
-pub fn check_asset(id: u32, bytes: &[u8]) -> Result<()> {
-    let limits = Limits::default();
-    let pc_target = TargetProfile::by_id("pc-urp-spi")?;
-    let quest_target = TargetProfile::by_id("quest-urp-multiview")?;
-
-    match convert(bytes, pc_target, &limits) {
-        Ok(out) => {
-            fs::write(format!("target/urp/pc/{id}"), &out.bytes)?;
-            if let Ok(mut s) = SUMMARY.lock() {
-                s.pc_ok += 1;
+/// Converts an asset for both URP targets and saves the results.
+pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
+    let mut problems = Vec::new();
+    for (target, folder) in TARGETS {
+        match asset.convert(bytes, TargetProfile::by_id(target)?) {
+            Ok(Some(output)) => {
+                fs::write(dir().join(folder).join(asset.id.to_string()), &output.bytes)?;
             }
-        }
-        Err(err) => {
-            if let Ok(mut s) = SUMMARY.lock() {
-                s.pc_fail.push(format!("{id}: {err}"));
-            }
+            Ok(None) => {}
+            Err(error) => problems.push(format!("{error:#}")),
         }
     }
-
-    match convert(bytes, quest_target, &limits) {
-        Ok(out) => {
-            fs::write(format!("target/urp/quest/{id}"), &out.bytes)?;
-            if let Ok(mut s) = SUMMARY.lock() {
-                s.quest_ok += 1;
-            }
-        }
-        Err(err) => {
-            if let Ok(mut s) = SUMMARY.lock() {
-                s.quest_fail.push(format!("{id}: {err}"));
-            }
-        }
-    }
+    ensure!(problems.is_empty(), "{}", problems.join("; "));
     Ok(())
-}
-
-pub fn print_summary() {
-    let Ok(s) = SUMMARY.lock() else {
-        return;
-    };
-    println!(
-        "URP corpus summary: pc-urp-spi {} ok / {} failed; quest-urp-multiview {} ok / {} failed",
-        s.pc_ok,
-        s.pc_fail.len(),
-        s.quest_ok,
-        s.quest_fail.len()
-    );
-    for f in &s.pc_fail {
-        println!("  pc-urp-spi FAIL: {f}");
-    }
-    for f in &s.quest_fail {
-        println!("  quest-urp-multiview FAIL: {f}");
-    }
 }
 
 pub fn survey_corpus() -> Result<()> {
@@ -511,7 +468,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = cb
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let size = cb.get("m_Size").and_then(|v| v.as_i64()).unwrap_or(0);
             let mut params = Vec::new();
@@ -521,7 +478,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
                         let pname = p
                             .get("m_NameIndex")
                             .and_then(|v| v.as_i64())
-                            .map(&resolve)
+                            .map(resolve)
                             .unwrap_or_default();
                         let off = p.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
                         params.push(format!("{pname}@{off}"));
@@ -539,7 +496,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = b
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let idx = b.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
             println!("        common bind cbuf {name:?} -> cb{idx}");
@@ -550,7 +507,7 @@ fn print_common(common: &Value, names: &std::collections::BTreeMap<i64, String>)
             let name = t
                 .get("m_NameIndex")
                 .and_then(|v| v.as_i64())
-                .map(&resolve)
+                .map(resolve)
                 .unwrap_or_default();
             let idx = t.get("m_Index").and_then(|v| v.as_i64()).unwrap_or(0);
             let dim = t.get("m_Dim").and_then(|v| v.as_i64()).unwrap_or(0);

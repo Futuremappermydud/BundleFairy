@@ -210,49 +210,26 @@ fn pc_palette(a: u16, b: u16) -> [u32; 4] {
     ]
 }
 
-/// Write the same BGRA layout as the other block decoders, clipping partial
-/// blocks at the edge of each mip.
-pub fn decode_pc(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    pixels: &mut [u32],
-) -> Result<(), &'static str> {
-    let mut blocks = data.as_chunks::<8>().0.iter();
-    for top in (0..height).step_by(4) {
-        for left in (0..width).step_by(4) {
-            let &[a, b, c, d, rows @ ..] = blocks.next().ok_or("truncated BC1 block")?;
-            let colors = pc_palette(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
-            for (y, row) in rows.into_iter().take(height - top).enumerate() {
-                let offset = (top + y) * width + left;
-                let dst = pixels
-                    .get_mut(offset..offset + 4.min(width - left))
-                    .ok_or("truncated BC1 output")?;
-                for (x, pixel) in dst.iter_mut().enumerate() {
-                    let index = usize::from((row >> (2 * x)) & 3);
-                    *pixel = *colors.get(index).ok_or("invalid BC1 index")?;
-                }
-            }
-        }
+/// The caller supplies exactly one BC1 block. Edge clipping is shared with
+/// the other block decoders.
+pub fn decode_pc(data: &[u8], pixels: &mut [u32; 16]) {
+    let &[a, b, c, d, i, j, k, l] = data else {
+        return;
+    };
+    let colors = pc_palette(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    let mut indices = u32::from_le_bytes([i, j, k, l]);
+    for pixel in pixels {
+        *pixel = colors
+            .get((indices & 3) as usize)
+            .copied()
+            .unwrap_or_default();
+        indices >>= 2;
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pc_palette_handles_both_orders_transparency_and_clipped_blocks() {
-        let mut pixels = [0u32; 5];
-        let black_first = [0, 0, 255, 255, 0b11100100, 0, 0, 0];
-        let white_first = [255, 255, 0, 0, 0b1110, 0, 0, 0];
-        decode_pc(&[black_first, white_first].concat(), 5, 1, &mut pixels).unwrap();
-        assert_eq!(pixels, [0xff000000, 0xffffffff, 0xff7f807f, 0, 0xffaaafaa]);
-        decode_pc(&white_first, 2, 1, &mut pixels).unwrap();
-        assert_eq!(&pixels[..2], &[0xffaaafaa, 0xff555055]);
-        assert!(decode_pc(&white_first, 5, 1, &mut pixels).is_err());
-    }
 
     fn decode(block: [u8; 8]) -> [[u8; 3]; 16] {
         let mut out = [0u32; 16];

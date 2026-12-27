@@ -1,21 +1,23 @@
 //! Lowering is tested from bytecode, and the passes through the GLSL they lead
 //! to. That the images are right is checked by `cargo xtask render quest`.
 
-mod geometry;
-mod tessellation;
-
 use bundle_fairy_core::Error;
 
 use super::*;
+
+mod geometry;
+mod stages;
+mod tessellation;
+
 use crate::{
     dxbc::{
         self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout, SignatureSemantic,
     },
     glsl::{self, Options},
     sm5::{
-        Component, ComponentMask, Components, Declaration, Index, Instruction, MinPrecision,
-        Opcode, Operand, OperandKind, Operation, Program, RegisterFile, System, SystemName,
-        SystemValue, TessDomain, TessOutput,
+        Component, ComponentMask, Components, Declaration, Dimension, Index, Instruction,
+        MinPrecision, Opcode, Operand, OperandKind, Operation, Program, RegisterFile, ReturnType,
+        System, SystemName, SystemValue, TessDomain, TessOutput,
     },
 };
 
@@ -314,32 +316,34 @@ fn vertex_model(code: Vec<Instruction>, major: u8) -> Vec<u8> {
     .unwrap()
 }
 
-fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
-    lowered_with_resources(container, Vec::new())
+fn frame(member: MemberLayout) -> BufferLayout {
+    BufferLayout {
+        slot: 0,
+        name: "UnityPerFrame".into(),
+        members: vec![member],
+        element_rows: None,
+    }
 }
 
-fn lowered_with_resources(
-    container: &[u8],
-    resources: Vec<(u32, String)>,
-) -> bundle_fairy_core::Result<Module> {
-    lower(&StageInput {
+fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
+    lower(&described(container))
+}
+
+/// Names the matrix that [`vertex`] multiplies by.
+fn described(container: &[u8]) -> StageInput<'_> {
+    StageInput {
         container,
-        buffers: vec![BufferLayout {
-            slot: 0,
-            name: "UnityPerFrame".into(),
-            members: vec![MemberLayout {
-                name: "unity_MatrixVP".into(),
-                offset: 17 * 16,
-                scalar: Scalar::Float,
-                columns: 4,
-                is_matrix: true,
-                array_size: 0,
-            }],
-            element_rows: None,
-        }],
-        resources,
+        buffers: vec![frame(MemberLayout {
+            name: "unity_MatrixVP".into(),
+            offset: 17 * 16,
+            scalar: Scalar::Float,
+            columns: 4,
+            is_matrix: true,
+            array_size: 0,
+        })],
+        resources: Vec::new(),
         projections: &["unity_MatrixVP"],
-    })
+    }
 }
 
 #[test]
@@ -378,7 +382,11 @@ fn resinfo_follows_only_consumed_temp_lanes_through_joins() {
             Opcode::Mov,
             vec![to(Output, 1), one(Temp, &[1], lane)],
         ));
-        lowered_with_resources(&vertex_model(code, 5), vec![(0, "sourceTex".into())])
+        let bytes = vertex_model(code, 5);
+        lower(&StageInput {
+            resources: vec![(0, "sourceTex".into())],
+            ..described(&bytes)
+        })
     };
     use Component::{W, X, Y, Z};
     for (dim, kind) in [
@@ -409,18 +417,10 @@ fn export(component: Component) -> Instruction {
 
 fn fragment() -> Module {
     Module {
-        stage: Stage::Pixel,
         inputs: vec![varying("TEXCOORD")],
         outputs: vec![varying("SV_TARGET")],
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
         body: vec![assign(Expr::read(Place::Input(0), FLOAT4))],
-        uses_clip_space: false,
-        is_direct3d_position: false,
+        ..Module::new(Stage::Pixel)
     }
 }
 
@@ -594,6 +594,134 @@ fn programs_that_use_clip_space_get_that_of_direct3d() {
     }
 }
 
+/// The end of `vertex`, which asks for all of a texture's size but uses only
+/// `component`.
+#[test]
+fn asks_only_for_the_texture_size_that_is_read() {
+    let sized = |component| {
+        let (temp, output) = (RegisterFile::Temp, RegisterFile::Output);
+        let zero = Operand {
+            kind: OperandKind::Immediate(0),
+            components: Components::Scalar,
+            negate: false,
+            absolute: false,
+            precision: MinPrecision::Default,
+        };
+        let shape = Instruction::Declaration(Declaration::Resource {
+            dimension: Dimension::Texture2d,
+            samples: 0,
+            register: operand(RegisterFile::Resource, &[0], Components::None),
+            return_type: [ReturnType::Float; 4],
+        });
+        let container = vertex(vec![
+            shape,
+            operation(
+                Opcode::Resinfo,
+                vec![to(temp, 1), zero, all(RegisterFile::Resource, &[0])],
+            ),
+            operation(Opcode::Mov, vec![to(output, 1), one(temp, &[1], component)]),
+        ]);
+        lower(&StageInput {
+            container: &container,
+            buffers: vec![frame(MemberLayout {
+                name: "unity_MatrixVP".into(),
+                offset: 17 * 16,
+                scalar: Scalar::Float,
+                columns: 4,
+                is_matrix: true,
+                array_size: 0,
+            })],
+            resources: vec![(0, "_AudioTexture".into())],
+            projections: &["unity_MatrixVP"],
+        })
+    };
+    sized(Component::X).unwrap();
+    sized(Component::Y).unwrap();
+    let error = sized(Component::W).unwrap_err().to_string();
+    assert!(error.contains("counting mip levels"), "{error}");
+}
+
+/// A pixel program that reads one value of an array for each eye.
+fn single_pass(name: &str, columns: u8, is_matrix: bool, row: Option<Expr>) -> Module {
+    let mut module = fragment();
+    let uniform = |name: &str, scalar, columns, is_matrix, array_size| Uniform {
+        name: name.into(),
+        scalar,
+        columns,
+        is_matrix,
+        array_size,
+    };
+    module.uniforms = vec![
+        uniform("_Color", Scalar::Float, 4, false, 0),
+        uniform("unity_StereoEyeIndex", Scalar::Int, 1, false, 0),
+        uniform(name, Scalar::Float, columns, is_matrix, 2),
+    ];
+    let read = |uniform, row, ty| Expr::read(Place::Uniform { uniform, row }, ty);
+    let eye = read(1, None, Type::new(Scalar::Int, 1));
+    let row = Some(Box::new(row.unwrap_or(eye)));
+    let value = read(2, row, Type::new(Scalar::Float, columns)).swizzle(&[0, 0, 0, 0]);
+    let color = read(0, None, FLOAT4);
+    module.body = vec![assign(Expr::binary(Binary::Add, value, color))];
+    module
+}
+
+const SINGLE_PASS: (&str, &str) = ("unity_StereoWorldSpaceCameraPos", "unity_StereoScaleOffset");
+
+#[test]
+fn single_pass_programs_draw_one_eye() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let written = |mut module: Module, multiview| {
+        from_single_pass(&mut module, &NAMES, SINGLE_PASS, multiview).unwrap();
+        let options = Options {
+            es31: false,
+            multiview,
+        };
+        let source = glsl::write(&vertex, &module, options).unwrap().source;
+        assert!(source.contains("_Color"), "{source}");
+        let (_, body) = source.rsplit_once("void main()").unwrap();
+        assert!(!body.contains("unity_StereoScaleOffset"), "{source}");
+        source
+    };
+    let position = || single_pass("unity_StereoWorldSpaceCameraPos", 3, false, None);
+    let source = written(position(), true);
+    assert!(
+        source.contains("unity_StereoWorldSpaceCameraPos[bf_Eye]"),
+        "{source}"
+    );
+    let source = written(position(), false);
+    assert!(source.contains("_WorldSpaceCameraPos.x"), "{source}");
+    let matrix = || single_pass("unity_StereoMatrixVP", 4, true, None);
+    let source = written(matrix(), true);
+    assert!(
+        source.contains("hlslcc_mtx4x4unity_StereoMatrixVP[bf_Eye]"),
+        "{source}"
+    );
+    let source = written(matrix(), false);
+    assert!(source.contains("hlslcc_mtx4x4unity_MatrixVP["), "{source}");
+    // Each eye has its own image, so nothing moves into a half of it.
+    for multiview in [false, true] {
+        written(
+            single_pass("unity_StereoScaleOffset", 4, false, None),
+            multiview,
+        );
+    }
+}
+
+#[test]
+fn refuses_single_pass_programs_that_need_both_eyes() {
+    let refused = |mut module: Module| {
+        let error = from_single_pass(&mut module, &NAMES, SINGLE_PASS, true);
+        error.unwrap_err().to_string()
+    };
+    let other = single_pass("unity_StereoMatrixVP", 4, true, Some(Expr::int(4)));
+    assert!(refused(other).contains("a given eye"));
+    let unknown = single_pass("unity_StereoSomething", 4, false, None);
+    assert!(refused(unknown).contains("unity_StereoSomething"));
+    let mut window = fragment();
+    window.body = vec![assign(Expr::read(Place::FragCoord, FLOAT4))];
+    assert!(refused(window).contains("window coordinates"));
+}
+
 #[test]
 fn flips_projection_parameters() {
     let mut module = fragment();
@@ -640,6 +768,31 @@ fn sampling(name: &str, shape: TextureShape, mode: SampleMode) -> Module {
     let sample = Expr::new(Scalar::Float, result, ExprKind::Sample(Box::new(sample)));
     module.body = vec![assign(if shadow { sample.splat(4) } else { sample })];
     module
+}
+
+#[test]
+fn a_stage_has_no_more_textures_than_every_device_allows() {
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let options = Options {
+        es31: false,
+        multiview: false,
+    };
+    for (count, fits) in [(16, true), (17, false)] {
+        let mut pixel = sampling("_Tex0", TextureShape::D2, SampleMode::Implicit);
+        let first = pixel.textures[0].clone();
+        pixel.textures.extend((1..count).map(|number| Texture {
+            name: format!("_Tex{number}"),
+            ..first.clone()
+        }));
+        let result = glsl::write(&vertex, &pixel, options);
+        assert_eq!(result.is_ok(), fits, "{count} textures");
+        if let Err(error) = result {
+            assert!(
+                error.to_string().contains("more than 16 textures"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

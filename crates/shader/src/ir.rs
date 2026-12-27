@@ -4,6 +4,7 @@
 //! come from. Expressions are trees with a type at every node. The IR covers
 //! only what the corpus uses.
 
+mod eye;
 mod flow;
 mod lower;
 mod multiview;
@@ -11,14 +12,15 @@ mod opengl;
 #[cfg(test)]
 mod tests;
 
+pub use eye::{eye_outputs, reads_eye};
 pub use lower::{
-    BufferLayout, MemberLayout, StageInput, check_geometry_link, lower, lower_geometry,
-    lower_tessellated_geometry, lower_tessellation, multiview_hull,
+    BufferLayout, MemberLayout, Pipeline, StageInput, check_geometry_link, lower, lower_pipeline,
+    lower_tessellation, multiview_hull,
 };
-pub use multiview::{CameraNames, direct3d_clip_space, multiview};
+pub use multiview::{CameraNames, direct3d_clip_space, from_single_pass, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};
 
-use crate::sm5::{InputPrimitive, OutputTopology, Stage, TessOutput, TessPartitioning};
+use crate::sm5::Stage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scalar {
@@ -159,15 +161,6 @@ pub enum Place {
     /// A row of the immediate constant buffer, as unsigned integers.
     Immediates(Box<Expr>),
     Input(usize),
-    /// One control point or geometry input corner. None selects SV_Position.
-    GeometryInput {
-        input: Option<usize>,
-        corner: Box<Expr>,
-    },
-    PrimitiveId,
-    GsInstanceId,
-    /// Barycentric coordinates at the current point of a triangular domain.
-    TessCoord,
     Output(usize),
     Position,
     FragCoord,
@@ -204,6 +197,19 @@ pub enum Place {
         buffer: usize,
         index: Box<Expr>,
     },
+    /// What the stage before gave one vertex of the primitive or patch.
+    VertexInput {
+        vertex: Box<Expr>,
+        input: usize,
+    },
+    /// The number of the primitive that a geometry program was given.
+    PrimitiveId,
+    /// The authored geometry invocation, independent of the stereo eye.
+    GsInstanceId,
+    /// Where a domain program is in the triangle, as three weights.
+    DomainPoint,
+    /// A row of what a hull program works out for a whole patch.
+    Patch(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,11 +235,11 @@ pub enum Statement {
     Break,
     Continue,
     Discard,
-    /// Snapshot the current geometry output registers into the strip.
-    Emit,
-    /// Start a new strip without emitting a vertex.
-    Cut,
     Return,
+    /// Adds a vertex with the outputs as they are now.
+    Emit,
+    /// Ends a strip, so that the next vertex starts another.
+    EndPrimitive,
 }
 
 /// A value passed between stages, a vertex attribute or a render target.
@@ -284,10 +290,61 @@ pub struct Texture {
     pub shadow: bool,
 }
 
+/// The vertices that a geometry program gets at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Primitive {
+    Point,
+    Line,
+    Triangle,
+    LineAdjacency,
+    TriangleAdjacency,
+}
+
+/// What the vertices that a geometry program emits are joined into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Topology {
+    Points,
+    LineStrip,
+    TriangleStrip,
+}
+
+/// How the edges of a patch are divided when a factor is not a whole number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Spacing {
+    /// Rounded up.
+    Equal,
+    FractionalOdd,
+    FractionalEven,
+}
+
+/// What stages other than the vertex and pixel ones declare about primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Layout {
+    #[default]
+    Plain,
+    Geometry {
+        input: Primitive,
+        output: Topology,
+        max_vertices: u32,
+        /// Invocations per primitive before any stereo expansion.
+        invocations: u32,
+    },
+    /// Passes a triangle on as it is, and works out how finely to divide it.
+    /// The factors for its three edges and its inside are each at a row and
+    /// component of [`Place::Patch`].
+    Hull {
+        factors: [(u32, u8); 4],
+    },
+    Domain {
+        spacing: Spacing,
+    },
+}
+
 /// One stage. Indices in places and samples point into these lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub stage: Stage,
+    pub layout: Layout,
     pub inputs: Vec<Varying>,
     pub outputs: Vec<Varying>,
     pub uniforms: Vec<Uniform>,
@@ -306,24 +363,37 @@ pub struct Module {
     pub is_direct3d_position: bool,
 }
 
-/// A single-stream geometry program and its per-invocation output bound.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Geometry {
-    pub module: Module,
-    pub input: InputPrimitive,
-    pub output: OutputTopology,
-    pub max_vertices: u32,
-    pub invocations: u32,
+impl Module {
+    /// A program that does nothing.
+    pub fn new(stage: Stage) -> Self {
+        Self {
+            stage,
+            layout: Layout::Plain,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            uniforms: Vec::new(),
+            blocks: Vec::new(),
+            textures: Vec::new(),
+            buffers: Vec::new(),
+            immediates: Vec::new(),
+            indexable: Vec::new(),
+            body: Vec::new(),
+            uses_clip_space: false,
+            is_direct3d_position: false,
+        }
+    }
 }
 
-/// A three-point pass-through hull with four scalar patch outputs (the
-/// three outer levels, then the inner level) and an evaluated domain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tessellation {
-    pub hull: Module,
-    pub domain: Module,
-    pub partitioning: TessPartitioning,
-    pub output: TessOutput,
+impl Primitive {
+    pub const fn vertices(self) -> u32 {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::Triangle => 3,
+            Self::LineAdjacency => 4,
+            Self::TriangleAdjacency => 6,
+        }
+    }
 }
 
 impl Type {
@@ -486,13 +556,14 @@ impl Expr {
 impl Place {
     fn walk_mut(&mut self, visit: &mut impl FnMut(&mut Expr)) {
         match self {
-            Self::GeometryInput { corner: row, .. }
-            | Self::Indexable { row, .. }
+            Self::Indexable { row, .. }
             | Self::Immediates(row)
             | Self::Block { row, .. }
             | Self::StereoMatrix { row, .. }
             | Self::StereoPositionAt(row)
             | Self::Word { index: row, .. }
+            | Self::VertexInput { vertex: row, .. }
+            | Self::Patch(row)
             | Self::Uniform { row: Some(row), .. } => row.walk_mut(visit),
             _ => {}
         }

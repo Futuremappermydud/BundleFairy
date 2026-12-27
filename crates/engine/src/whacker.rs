@@ -66,7 +66,7 @@ fn map(
     scene.set(root, "m_Name", string("_Whacker"))?;
 
     let mut descriptor = None;
-    let mut removed = std::mem::take(&mut scene.unreadable_scripts);
+    let mut removed = scene.unreadable_scripts.clone();
     for id in &removed {
         note(
             report,
@@ -392,6 +392,20 @@ impl Scene {
         Ok(array(self.value(transform)?.field("m_Children")?)?.is_empty())
     }
 
+    /// Whether nothing is on a GameObject but its transform and scripts, which
+    /// are removed.
+    fn is_marker(&self, game_object: i64) -> Result<bool> {
+        for item in array(self.value(game_object)?.field("m_Component")?)? {
+            let component = local(item.field("component")?)?;
+            if !component.is_some_and(|id| {
+                self.nodes.contains_key(&id) || self.unreadable_scripts.contains(&id)
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Lists the nodes from child upward, excluding the requested ancestor.
     fn path_to(&self, mut child: i64, ancestor: i64) -> Result<Option<Vec<i64>>> {
         let mut path = Vec::new();
@@ -594,10 +608,11 @@ impl Trail {
                     scene.owner(*bottom)?,
                     scene.owner(*top)?,
                 ];
-                objects
-                    .iter()
-                    .all(|id| !used.contains(id))
-                    .then_some(objects)
+                let mut is_free = true;
+                for object in objects {
+                    is_free &= !used.contains(&object) && scene.is_marker(object)?;
+                }
+                is_free.then_some(objects)
             }
             _ => None,
         };
@@ -1773,6 +1788,32 @@ mod tests {
             reserved: BTreeSet::new(),
             next_id: 10,
         }
+    }
+
+    #[test]
+    fn a_marker_has_only_a_transform_and_scripts() {
+        let object = |components: [i64; 3]| {
+            let entry = |id| fields([("component", ptr(0, id))]);
+            let components = components.map(entry).to_vec();
+            Node {
+                class: 1,
+                value: fields([("m_Component", Value::Array(components))]),
+            }
+        };
+        let transform = test_transform(0, [0.0; 3], [1.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let script = Node {
+            class: 114,
+            value: fields([]),
+        };
+        let mut scene = fixture_scene(BTreeMap::from([
+            (1, object([3, 4, 5])),
+            (2, object([3, 4, 6])),
+            (3, transform),
+            (4, script),
+        ]));
+        scene.unreadable_scripts.insert(5);
+        assert!(scene.is_marker(1).unwrap());
+        assert!(!scene.is_marker(2).unwrap(), "6 could be a MeshRenderer");
     }
 
     #[test]

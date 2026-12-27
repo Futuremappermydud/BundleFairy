@@ -9,7 +9,9 @@ use bundle_fairy::Limits;
 use bundle_fairy_unity::{Bundle, Compression, SerializedFile};
 use zip::ZipArchive;
 
-/// Writes every bundle in an asset both ways, checks that reading it back
+use crate::{corpus::Asset, serialized};
+
+/// Writes every bundle in an asset with all compression modes, checks that reading it back
 /// changes nothing, and returns the number of bundles.
 pub fn check(asset: &[u8]) -> Result<usize> {
     let bundles = bundles(asset)?;
@@ -37,13 +39,13 @@ pub fn prepare() -> Result<()> {
 
 /// Saves an asset's bundles beside versions in which every object was decoded
 /// and written again, for `cargo xtask unity compare`.
-pub fn save(id: u32, asset: &[u8]) -> Result<()> {
-    let limits = Limits::default();
-    for (index, (name, original)) in bundles(asset)?.into_iter().enumerate() {
+pub fn save(asset: &Asset, bytes: &[u8]) -> Result<()> {
+    let limits = serialized::LIMITS;
+    for (index, (name, original)) in bundles(bytes)?.into_iter().enumerate() {
         let mut bundle = Bundle::parse(&original, &limits).with_context(|| name)?;
         let mut rebuilt = Vec::new();
         for entry in &bundle.files {
-            if entry.flags & crate::serialized::IS_SERIALIZED == 0 {
+            if entry.flags & serialized::IS_SERIALIZED == 0 {
                 continue;
             }
             let input = bundle.contents(entry);
@@ -58,10 +60,10 @@ pub fn save(id: u32, asset: &[u8]) -> Result<()> {
         for (path, bytes) in rebuilt {
             bundle.replace(&path, bytes)?;
         }
-        let file = format!("{id}-{index}.bundle");
+        let file = format!("{}-{index}.bundle", asset.id);
         fs::write(dir("original").join(&file), original)?;
         fs::write(dir("none").join(&file), bundle.write(Compression::None)?)?;
-        fs::write(dir("lz4").join(&file), bundle.write(Compression::Lz4)?)?;
+        fs::write(dir("lz4").join(&file), bundle.write(Compression::Lz4Dense)?)?;
     }
     Ok(())
 }
@@ -87,7 +89,7 @@ pub fn bundles(asset: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
 fn check_bundle(input: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let old = Bundle::parse(input, &limits)?;
-    for compression in [Compression::None, Compression::Lz4] {
+    for compression in [Compression::None, Compression::Lz4, Compression::Lz4Dense] {
         let new = Bundle::parse(&old.write(compression)?, &limits)
             .with_context(|| format!("reading back {compression:?}"))?;
         let header = |bundle: &Bundle| {

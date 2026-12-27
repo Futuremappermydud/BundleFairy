@@ -7,7 +7,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask ffi            # C++ smoke test
-cargo xtask corpus fetch   # once; downloads real assets from BeatMods
+cargo xtask corpus fetch   # after any manifest change; downloads real assets (830 MB)
 cargo xtask corpus check   # after any parser or converter change
 
 # After any change to how bundles are written; needs Unity, see harness/README.md
@@ -22,8 +22,21 @@ cargo xtask corpus quest
 cargo xtask render quest
 cargo xtask corpus pc
 cargo xtask render pc
+cargo xtask render pc original
 cargo xtask render single-pass
+cargo xtask corpus urp
 ```
+
+`corpus` commands take ids or kinds, such as `corpus quest 7041 note_bloq`, and most image tests
+take part of a printed name, such as `render only "7041 ossocore"`. Run them in full before you
+push.
+
+## Adding an asset
+
+Add it to `corpus/manifest.toml`, whose first lines explain the fields. If it cannot be converted
+to some target yet, `corpus` fails and names the reason. Put that under `[asset.refused]`, so that
+the check fails again when it starts to work or fails differently. `docs/corpus.md` says how the
+present assets were chosen.
 
 ## Rules
 

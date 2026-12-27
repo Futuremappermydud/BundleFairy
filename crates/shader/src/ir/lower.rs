@@ -1,10 +1,13 @@
 //! Bytecode to IR.
 
 mod geometry;
+mod stages;
 mod tessellation;
 
-pub use geometry::{check_geometry_link, lower_geometry};
-pub use tessellation::{lower_tessellated_geometry, multiview_hull};
+pub use geometry::check_geometry_link;
+pub use tessellation::multiview_hull;
+
+pub use stages::{Pipeline, lower_pipeline};
 
 use bundle_fairy_core::{Error, Result};
 
@@ -97,8 +100,10 @@ struct Lower<'a> {
     scratch: u32,
     index: usize,
     temp_base: u32,
-    /// Number of geometry input corners or tessellation control points.
-    corners: u32,
+    /// A later stage gets the position, so it is a value like any other.
+    passes_position: bool,
+    /// The number of this instance of a hull phase.
+    phase_instance: Option<u32>,
 }
 
 type SignatureElements = Vec<SignatureElement>;
@@ -132,6 +137,12 @@ fn decode(input: &StageInput) -> Result<(Program, SignatureElements, SignatureEl
     {
         return Err(unsupported("stream signature outside geometry stage"));
     }
+    if outputs
+        .as_ref()
+        .is_some_and(|s| s.elements.iter().any(|e| e.stream != 0))
+    {
+        return Err(unsupported("several output streams"));
+    }
     Ok((
         program,
         inputs.map_or_else(Vec::new, |s| s.elements),
@@ -145,48 +156,21 @@ pub fn lower(input: &StageInput) -> Result<Module> {
     if !matches!(program.stage, Stage::Vertex | Stage::Pixel) {
         return Err(unsupported(format!("{} program", program.stage)));
     }
-    lower_module(input, &program, &inputs, &outputs, 0)
-}
-
-fn lower_module(
-    input: &StageInput,
-    program: &Program,
-    inputs: &[SignatureElement],
-    outputs: &[SignatureElement],
-    corners: u32,
-) -> Result<Module> {
-    let module = Module {
-        stage: program.stage,
-        inputs: Vec::new(),
-        outputs: Vec::new(),
-        uniforms: Vec::new(),
-        blocks: Vec::new(),
-        textures: Vec::new(),
-        buffers: Vec::new(),
-        immediates: Vec::new(),
-        indexable: Vec::new(),
-        body: Vec::new(),
-        uses_clip_space: false,
-        is_direct3d_position: false,
-    };
-    let mut lower = Lower::new(program, input, module)?;
-    lower.corners = corners;
-    lower.signature_inputs(inputs)?;
-    lower.signature_outputs(outputs)?;
+    let mut lower = Lower::new(&program, input, Module::new(program.stage), false)?;
+    lower.signature_inputs(&inputs)?;
+    lower.signature_outputs(&outputs)?;
     lower.instructions()?;
     Ok(lower.module)
 }
 
 impl<'a> Lower<'a> {
-    fn new(program: &'a Program, input: &'a StageInput, mut module: Module) -> Result<Self> {
-        let clip_axis = |operand: &Operand, lane: u8| clip_axis(input, operand, lane);
-        let storage = flow::analyze(
-            program,
-            Outside {
-                clip_axis: &clip_axis,
-                position: flow::position_register(program),
-            },
-        )?;
+    fn new(
+        program: &'a Program,
+        input: &'a StageInput,
+        mut module: Module,
+        passes_position: bool,
+    ) -> Result<Self> {
+        let storage = storage(program, input, passes_position)?;
         module.uses_clip_space |= storage.uses_clip_space;
         Ok(Self {
             program,
@@ -200,7 +184,8 @@ impl<'a> Lower<'a> {
             scratch: 0,
             index: 0,
             temp_base: 0,
-            corners: 0,
+            passes_position,
+            phase_instance: None,
         })
     }
 
@@ -216,6 +201,19 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+fn storage(program: &Program, input: &StageInput, passes_position: bool) -> Result<Storage> {
+    let position = flow::position_register(program).filter(|_| !passes_position);
+    let clip_axis = |operand: &Operand, lane: u8| clip_axis(input, operand, lane);
+    let clip_axis = &clip_axis;
+    flow::analyze(
+        program,
+        Outside {
+            clip_axis,
+            position,
+        },
+    )
 }
 
 /// Collapses a triangular hull/domain pair to its exact control-point values.
@@ -302,7 +300,7 @@ pub fn lower_tessellation(
         }
     }
 
-    let mut lower = Lower::new(&domain, domain_input, module)?;
+    let mut lower = Lower::new(&domain, domain_input, module, false)?;
     lower.temp_base = writable(controls.len())?;
     lower.scratch = scratch;
     // Control-point signatures use semantics to link stages. The register
@@ -352,7 +350,8 @@ pub fn lower_tessellation(
     Ok(lower.module)
 }
 
-fn check_hull(hull: &Program) -> Result<()> {
+/// Refuses a hull program that divides anything other than triangles.
+fn check_patches(hull: &Program) -> Result<()> {
     use Declaration as D;
     let has = |decl| hull.instructions.contains(&Instruction::Declaration(decl));
     if hull.stage != Stage::Hull
@@ -365,6 +364,12 @@ fn check_hull(hull: &Program) -> Result<()> {
             "a hull stage without clockwise triangular patches",
         ));
     }
+    Ok(())
+}
+
+fn check_hull(hull: &Program) -> Result<()> {
+    use Declaration as D;
+    check_patches(hull)?;
     // Without a control-point phase the hull stage forwards the inputs. The
     // patch phase may only write tessellation factors or private temporaries.
     let mut factors = Vec::new();
@@ -409,7 +414,8 @@ fn check_hull(hull: &Program) -> Result<()> {
     Ok(())
 }
 
-fn specialize_domain(program: &mut Program) -> Result<()> {
+/// Refuses a domain program for anything other than triangles.
+fn check_domain(program: &Program) -> Result<()> {
     use Declaration as D;
     let has = |decl| {
         program
@@ -422,6 +428,12 @@ fn specialize_domain(program: &mut Program) -> Result<()> {
     {
         return Err(unsupported("a domain stage without triangular patches"));
     }
+    Ok(())
+}
+
+fn specialize_domain(program: &mut Program) -> Result<()> {
+    use Declaration as D;
+    check_domain(program)?;
     let mut result = Vec::new();
     let mut code = program.instructions.as_slice();
     while let Some((instruction, rest)) = code.split_first() {
@@ -606,11 +618,23 @@ impl Lower<'_> {
 
     // Interfaces
 
+    /// Whether this is the vertex stage, and whether it is the pixel stage.
+    fn ends(&self) -> (bool, bool) {
+        let stage = self.program.stage;
+        (stage == Stage::Vertex, stage == Stage::Pixel)
+    }
+
     fn signature_inputs(&mut self, elements: &[SignatureElement]) -> Result<()> {
-        let vertex = self.program.stage == Stage::Vertex;
+        let (vertex, pixel) = self.ends();
         for element in elements {
             let place = match element.system {
-                SignatureSemantic::None => {
+                SignatureSemantic::PrimitiveId if self.program.stage == Stage::Geometry => {
+                    // It is read without a register.
+                    continue;
+                }
+                SignatureSemantic::Position if pixel => Place::FragCoord,
+                SignatureSemantic::Position if vertex => return Err(unsupported("input POS")),
+                SignatureSemantic::None | SignatureSemantic::Position => {
                     let (flat, centroid) = self.interpolation(element)?;
                     let varying = varying(element, flat, centroid)?;
                     if vertex && varying.ty.scalar != Scalar::Float {
@@ -619,26 +643,14 @@ impl Lower<'_> {
                     self.module.inputs.push(varying);
                     Place::Input(self.module.inputs.len() - 1)
                 }
-                SignatureSemantic::Position if self.corners != 0 => Place::Position,
-                SignatureSemantic::PrimitiveId
-                    if self.program.stage == Stage::Geometry && element.register.is_none() =>
-                {
-                    // vPrim has its own register file.
-                    continue;
-                }
-                SignatureSemantic::Position if self.program.stage == Stage::Pixel => {
-                    Place::FragCoord
-                }
-                SignatureSemantic::IsFrontFace if self.program.stage == Stage::Pixel => {
-                    Place::FrontFacing
-                }
+                SignatureSemantic::IsFrontFace if pixel => Place::FrontFacing,
                 SignatureSemantic::InstanceId if vertex => Place::InstanceId,
                 SignatureSemantic::VertexId if vertex => Place::VertexId,
                 other => return Err(unsupported(format!("input {other}"))),
             };
             let scalar = match place {
                 Place::Input(_) => scalar(element.component)?,
-                Place::FragCoord | Place::Position => Scalar::Float,
+                Place::FragCoord => Scalar::Float,
                 _ => Scalar::Int,
             };
             self.inputs.push(slot(element, place, scalar)?);
@@ -647,17 +659,13 @@ impl Lower<'_> {
     }
 
     fn signature_outputs(&mut self, elements: &[SignatureElement]) -> Result<()> {
-        let pixel = self.program.stage == Stage::Pixel;
+        let (_, pixel) = self.ends();
         for element in elements {
             let place = match element.system {
+                SignatureSemantic::Position if self.passes_position => self.output(element)?,
                 SignatureSemantic::Position if !pixel => Place::Position,
-                SignatureSemantic::TriEdgeTessFactor | SignatureSemantic::TriInsideTessFactor
-                    if self.program.stage == Stage::Hull =>
-                {
-                    self.output(element)?
-                }
                 // Pixel shaders name these but give no system value.
-                SignatureSemantic::Target if pixel => self.output(element)?,
+                SignatureSemantic::Target => self.output(element)?,
                 SignatureSemantic::None
                     if pixel && element.name.eq_ignore_ascii_case("SV_Depth") =>
                 {
@@ -748,6 +756,13 @@ impl Lower<'_> {
                 self.texture_slots.push(slot);
             }
             Instruction::Declaration(Declaration::ResourceStructured { register, stride }) => {
+                // OpenGL ES guarantees none there.
+                if self.ends() == (false, false) {
+                    return Err(unsupported(format!(
+                        "a structured buffer in a {} program",
+                        self.program.stage
+                    )));
+                }
                 let slot = register_number(register)?;
                 if stride % 4 != 0 {
                     return Err(unsupported(format!("buffer stride {stride}")));
@@ -759,20 +774,15 @@ impl Lower<'_> {
             Instruction::Declaration(Declaration::IndexableTemp {
                 register, count, ..
             }) => {
+                if self.program.stage == Stage::Hull {
+                    return Err(unsupported("indexable temporaries in a hull program"));
+                }
                 if *count > 4096 {
                     return Err(unsupported("large indexable temporary"));
                 }
                 self.module.indexable.push((*register, *count));
             }
             Instruction::ImmediateConstantBuffer(rows) => self.module.immediates.clone_from(rows),
-            // Validated together before lowering the geometry body.
-            Instruction::Declaration(
-                Declaration::GsInputPrimitive(_)
-                | Declaration::GsOutputTopology(_)
-                | Declaration::GsMaxOutputVertices(_)
-                | Declaration::GsInstances(_)
-                | Declaration::Stream(_),
-            ) if self.program.stage == Stage::Geometry => {}
             Instruction::Declaration(
                 Declaration::GlobalFlags(_)
                 | Declaration::ConstantBuffer { .. }
@@ -783,6 +793,7 @@ impl Lower<'_> {
             )
             | Instruction::CustomData { .. }
             | Instruction::Operation(_) => {}
+            Instruction::Declaration(other) if self.is_layout(other)? => {}
             Instruction::Declaration(other) => {
                 return Err(unsupported(format!("declaration {other:?}")));
             }
@@ -852,52 +863,10 @@ impl Lower<'_> {
                     Expr::read(place, Type::new(scalar, 4)).swizzle(&components)
                 })))
             }
-            (RegisterFile::Input, [Index::Immediate(register)]) if self.corners == 0 => {
+            (RegisterFile::Input, [Index::Immediate(register)])
+                if self.ends() != (false, false) =>
+            {
                 self.input_components(*register, components, None)
-            }
-            (RegisterFile::Input, [corner, Index::Immediate(register)])
-                if self.program.stage == Stage::Geometry =>
-            {
-                if matches!(corner, Index::Immediate(n) if *n >= self.corners) {
-                    return Err(Error::Malformed(
-                        "geometry corner outside input primitive".into(),
-                    ));
-                }
-                let corner = self.index_value(corner)?;
-                self.input_components(*register, components, Some(&corner))
-            }
-            (RegisterFile::InputControlPoint, [corner, Index::Immediate(register)])
-                if matches!(self.program.stage, Stage::Hull | Stage::Domain) =>
-            {
-                if matches!(corner, Index::Immediate(n) if *n >= self.corners) {
-                    return Err(Error::Malformed("control point outside patch".into()));
-                }
-                let corner = self.index_value(corner)?;
-                self.input_components(*register, components, Some(&corner))
-            }
-            (RegisterFile::InputDomainPoint, []) if self.program.stage == Stage::Domain => {
-                if components.iter().any(|lane| *lane >= 3) {
-                    return Err(unsupported("non-triangular domain coordinate"));
-                }
-                Ok(Expr::read(Place::TessCoord, Type::new(Scalar::Float, 3)).swizzle(components))
-            }
-            (RegisterFile::InputPatchConstant, [Index::Immediate(level)])
-                if self.program.stage == Stage::Hull
-                    && *level < 3
-                    && components.iter().all(|c| *c == 0) =>
-            {
-                let edge = Expr::read(Place::Output(*level as usize), Type::new(Scalar::Float, 1));
-                Ok(edge.splat(components.len()))
-            }
-            (RegisterFile::InputPrimitiveId | RegisterFile::GsInstanceId, [])
-                if self.program.stage == Stage::Geometry =>
-            {
-                let place = if file == RegisterFile::InputPrimitiveId {
-                    Place::PrimitiveId
-                } else {
-                    Place::GsInstanceId
-                };
-                Ok(Expr::read(place, Type::new(Scalar::Int, 1)).splat(components.len()))
             }
             (RegisterFile::IndexableTemp, [Index::Immediate(register), row]) => {
                 let row = Box::new(self.index_value(row)?);
@@ -914,15 +883,16 @@ impl Lower<'_> {
             (RegisterFile::ConstantBuffer, [Index::Immediate(slot), row]) => {
                 self.constant(*slot, row, components)
             }
-            _ => Err(unsupported(format!("reading {file} operands"))),
+            _ => self.stage_components(file, indices, components),
         }
     }
 
+    /// `vertex` says which one the value belongs to, if there are several.
     fn input_components(
         &self,
         register: u32,
         components: &[u8],
-        corner: Option<&Expr>,
+        vertex: Option<&Expr>,
     ) -> Result<Expr> {
         let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
         for component in components {
@@ -936,15 +906,12 @@ impl Lower<'_> {
         }
         Ok(join(parts.into_iter().filter_map(|(index, components)| {
             let slot = self.inputs.get(index)?;
-            let place = match corner {
-                Some(corner) => Place::GeometryInput {
-                    input: match slot.place {
-                        Place::Input(input) => Some(input),
-                        _ => None,
-                    },
-                    corner: Box::new(corner.clone()),
+            let place = match (vertex, &slot.place) {
+                (Some(vertex), Place::Input(input)) => Place::VertexInput {
+                    vertex: Box::new(vertex.clone()),
+                    input: *input,
                 },
-                None => slot.place.clone(),
+                (_, place) => place.clone(),
             };
             Some(Expr::read(place, slot.ty).swizzle(&components))
         })))
@@ -1120,6 +1087,11 @@ impl Lower<'_> {
                 self.assign(place, lanes, value.bits(Scalar::Int));
                 Ok(())
             }
+            (RegisterFile::Output, [row]) if self.program.stage == Stage::Hull => {
+                let row = self.patch_row(row)?;
+                self.assign(row, lanes, value.bits(Scalar::Float));
+                Ok(())
+            }
             (RegisterFile::Output, [Index::Immediate(register)]) => {
                 let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
                 for lane in &lanes {
@@ -1168,22 +1140,6 @@ impl Lower<'_> {
         let opcode = operation.opcode;
         match opcode {
             O::Nop => return Ok(()),
-            O::Emit
-            | O::Cut
-            | O::Emitthencut
-            | O::EmitStream
-            | O::CutStream
-            | O::EmitthencutStream => {
-                if self.program.stage != Stage::Geometry {
-                    return Err(unsupported("geometry instruction outside geometry stage"));
-                }
-                if !matches!(opcode, O::Cut | O::CutStream) {
-                    self.push(Statement::Emit);
-                }
-                if !matches!(opcode, O::Emit | O::EmitStream) {
-                    self.push(Statement::Cut);
-                }
-            }
             O::Ret => self.push(Statement::Return),
             O::Else => self.push(Statement::Else),
             O::Endif => self.push(Statement::EndIf),
@@ -1238,24 +1194,14 @@ impl Lower<'_> {
                 }
             }
             O::Imul | O::Umul | O::Udiv => self.wide(operation)?,
+            O::Emit
+            | O::Cut
+            | O::Emitthencut
+            | O::EmitStream
+            | O::CutStream
+            | O::EmitthencutStream => self.emit(operation)?,
             _ => {
                 let target = destination(operation, 0)?;
-                // DXBC can request all four dimensions but consume only width.
-                // Narrow the destination before applying the resource swizzle,
-                // keeping every live mip-count query subject to the GLES check.
-                let mut narrowed;
-                let target = if operation.opcode == O::Resinfo
-                    && let Components::Mask(mask) = target.components
-                    && let Some(unused) = self.storage.unused_query_lanes.get(&self.index)
-                {
-                    narrowed = target.clone();
-                    narrowed.components = Components::Mask(crate::sm5::ComponentMask::from_bits(
-                        mask.bits() & !unused,
-                    ));
-                    &narrowed
-                } else {
-                    target
-                };
                 let lanes = flow::written(target);
                 if lanes.is_empty() {
                     return Ok(());
@@ -1627,9 +1573,20 @@ impl Lower<'_> {
         };
         let level = Box::new(self.argument(operation, 0, &[0], Scalar::Int)?);
         let size = Expr::new(Scalar::Int, width, ExprKind::TextureSize { texture, level });
+        // Compilers ask for everything, even if only the width is read.
+        let target = destination(operation, 0)?.register();
+        let is_dead = |lane: u8| match target {
+            Some((RegisterFile::Temp, Some(register))) => {
+                self.storage.is_dead(self.index, register, lane)
+            }
+            _ => false,
+        };
         let picked: Vec<u8> = lanes
             .iter()
-            .map(|lane| flow::lane(resource, *lane))
+            .map(|lane| match is_dead(*lane) {
+                true => 0,
+                false => flow::lane(resource, *lane),
+            })
             .collect();
         // OpenGL ES cannot ask for the number of mip levels.
         if picked.iter().any(|lane| usize::from(*lane) >= width) {

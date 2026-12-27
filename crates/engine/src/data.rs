@@ -1,14 +1,14 @@
 //! Moves everything but shaders between Windows and Android: textures, and the
 //! resource files that hold them, sounds and videos.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Pipeline, Platform, ReportEntry, Result};
 use bundle_fairy_texture::{
     Layout, Source, Target, bc6h_to_rgba_half, rgba_half_size, to_bc, to_etc2, to_rgba, to_rgba8,
-    unpack_bgr565_volume,
+    uncrunch, unpack_bgr565_volume,
 };
-use bundle_fairy_unity::{Bundle, SerializedFile, Value};
+use bundle_fairy_unity::{Bundle, FileParts, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
 
@@ -33,6 +33,7 @@ const RGB24: i64 = 3;
 const RGBA32: i64 = 4;
 const ARGB32: i64 = 5;
 const DXT1: i64 = 10;
+const DXT3: i64 = 11;
 const DXT5: i64 = 12;
 const RGBA_HALF: i64 = 17;
 const BC6H: i64 = 24;
@@ -42,6 +43,8 @@ const BC5: i64 = 27;
 const DXT1_CRUNCHED: i64 = 28;
 const DXT5_CRUNCHED: i64 = 29;
 const ETC1: i64 = 34;
+const EAC_R: i64 = 41;
+const EAC_RG: i64 = 43;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
 const ETC2_RGBA8: i64 = 47;
@@ -52,7 +55,7 @@ const PORTABLE: [i64; 4] = [ALPHA8, RGB24, RGBA32, R8];
 /// Alignment of each piece of data in a resource file.
 const RESOURCE_ALIGN: usize = 16;
 
-/// Checks that a finished file has only translated formats or known fallbacks.
+/// Checks that a finished file has only formats supported on its target.
 pub fn check(
     file: &SerializedFile,
     bundle: &Bundle,
@@ -60,26 +63,21 @@ pub fn check(
     limits: &Limits,
 ) -> Result<()> {
     let compressed: &[i64] = match target {
-        Platform::Android => &[ETC2_RGB, ETC2_RGBA8],
-        Platform::Windows => &[DXT1, DXT5, BC6H, BC7],
+        Platform::Android => &[ETC1, EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8],
+        Platform::Windows => &[DXT1, DXT3, DXT5, BC4, BC5, BC6H, BC7, ARGB32],
     };
     for object in &file.objects {
         let class = file.object_type(object)?.class_id;
-        let value = file.read_object(object, limits)?;
+        let value = file.read_fields(object, limits, |field| {
+            stream_field(field) || matches!(field, "m_TextureFormat" | "m_Format")
+        })?;
         let streamed = Stream::of(&value)?
             .map(|stream| stream.read(bundle))
             .transpose()?;
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
             let format = integer(&value, "m_TextureFormat")?;
-            if is_crunch_fallback(class, target, format) {
-                check_crunch(
-                    &value,
-                    class,
-                    texture_bytes(&value, streamed)?,
-                    format,
-                    limits,
-                )?;
-            } else if format == RGBA_HALF {
+            if format == RGBA_HALF {
+                let value = file.read_object(object, limits)?;
                 check_hdr(
                     &value,
                     class,
@@ -91,7 +89,7 @@ pub fn check(
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
         } else if class == TEXTURE_3D && integer(&value, "m_Format")? == RGBA32_SFLOAT {
-            check_float_volume(&value, streamed, limits)?;
+            check_float_volume(&file.read_object(object, limits)?, streamed, limits)?;
         } else if matches!(class, TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY)
             && !matches!(integer(&value, "m_Format")?, 1..=8)
         {
@@ -105,35 +103,36 @@ pub fn check(
 
 /// Resource files built again, as their contents move when sizes change.
 #[derive(Default)]
-pub struct Resources {
-    pub files: BTreeMap<String, Vec<u8>>,
+pub struct Resources<'a> {
+    pub files: BTreeMap<String, FileParts<'a>>,
     total: u64,
-    dxt_budget: usize,
-    quest_birp: bool,
+    /// The BiRP profile keeps data channels exact even when its extra
+    /// allowance for expanding DXT images has been spent.
+    birp_budget: Option<usize>,
 }
 
-impl Resources {
+impl<'a> Resources<'a> {
     pub fn for_android(pipeline: Pipeline) -> Self {
-        let mut resources = Self::default();
-        if pipeline == Pipeline::BuiltIn {
-            resources.quest_birp = true;
+        Self {
             // Shared by inline and streamed textures across all serialized files.
-            resources.dxt_budget = 16 << 20;
+            birp_budget: (pipeline == Pipeline::BuiltIn).then_some(16 << 20),
+            ..Self::default()
         }
-        resources
     }
 
     /// Returns the offset of the data in the new file.
-    fn push(&mut self, path: &str, data: &[u8], limits: &Limits) -> Result<u64> {
+    fn push(&mut self, path: &str, data: Cow<'a, [u8]>, limits: &Limits) -> Result<u64> {
         let file = self.files.entry(path.to_owned()).or_default();
         // Several objects may share data, so the input's size is no bound.
         self.total = self
             .total
             .saturating_add((data.len() + RESOURCE_ALIGN) as u64);
         limits.check_unpacked(self.total)?;
-        file.resize(file.len().next_multiple_of(RESOURCE_ALIGN), 0);
+        let padding = file.len().next_multiple_of(RESOURCE_ALIGN) - file.len();
+        let zeros = [0; RESOURCE_ALIGN].get(..padding).unwrap_or_default();
+        file.push(Cow::Borrowed(zeros));
         let offset = file.len() as u64;
-        file.extend_from_slice(data);
+        file.push(data);
         Ok(offset)
     }
 }
@@ -146,6 +145,10 @@ const STREAMS: [(&str, [&str; 3]); 3] = [
     ("m_Resource", ["m_Source", "m_Offset", "m_Size"]),
     ("m_ExternalResources", ["m_Source", "m_Offset", "m_Size"]),
 ];
+
+fn stream_field(name: &str) -> bool {
+    STREAMS.iter().any(|(field, _)| *field == name)
+}
 
 /// Where an object keeps data outside the serialized file.
 struct Stream {
@@ -231,20 +234,36 @@ fn adapt_render_texture(value: &mut Value, entries: &mut Vec<ReportEntry>) -> Re
 
 /// Converts textures for `target`, and moves everything else that is in the
 /// same files. `name` replaces the name that the bundle gives itself.
-pub fn convert(
+pub fn convert<'a>(
     file: &mut SerializedFile,
-    bundle: &Bundle,
-    resources: &mut Resources,
+    bundle: &'a Bundle,
+    resources: &mut Resources<'a>,
     name: Option<&str>,
     target: Platform,
     limits: &Limits,
     entries: &mut Vec<ReportEntry>,
 ) -> Result<()> {
-    for object in file.objects.clone() {
-        let class = file.object_type(&object)?.class_id;
-        let mut value = file.read_object(&object, limits)?;
+    for index in 0..file.objects.len() {
+        let object = file
+            .objects
+            .get(index)
+            .ok_or_else(|| Error::Malformed("missing object".into()))?;
+        let class = file.object_type(object)?.class_id;
+        // Most objects need only their stream reference. Avoid building a
+        // Value for every vertex in a mesh or every field of a shader.
+        let edit = matches!(
+            class,
+            TEXTURE_2D | CUBEMAP | TEXTURE_3D | TEXTURE_ARRAY | CUBEMAP_ARRAY | VIDEO
+        ) || (class == RENDER_TEXTURE && resources.birp_budget.is_some())
+            || (class == ASSET_BUNDLE && name.is_some());
+        let mut value = if edit {
+            file.read_object(object, limits)?
+        } else {
+            file.read_fields(object, limits, stream_field)?
+        };
         let mut changed = false;
-        if class == RENDER_TEXTURE && target == Platform::Android && resources.quest_birp {
+        if class == RENDER_TEXTURE && target == Platform::Android && resources.birp_budget.is_some()
+        {
             changed = adapt_render_texture(&mut value, entries)?;
         }
         if class == ASSET_BUNDLE
@@ -264,33 +283,20 @@ pub fn convert(
         let mut converted = None;
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
             let data = texture_bytes(&value, streamed)?;
-            let format = integer(&value, "m_TextureFormat")?;
-            let (fidelity, note) = if is_crunch_fallback(class, target, format) {
-                // Unity Crunch stores all mips together. The decoder exposes only
-                // the top mip, so leave the entire stream and metadata intact.
-                check_crunch(&value, class, data, format, limits)?;
-                (
-                    Fidelity::Fallback,
-                    Some(format!(
-                        "Preserved DXT Crunch format {format} and all mips. Quest runtime decoding is unverified."
-                    )),
-                )
+            converted = convert_texture(
+                &value,
+                class,
+                data,
+                target,
+                limits,
+                resources.birp_budget.as_mut(),
+            )?;
+            let fidelity = if converted.is_some() {
+                Fidelity::Translated
             } else {
-                converted = convert_texture(
-                    &value,
-                    class,
-                    data,
-                    target,
-                    limits,
-                    &mut resources.dxt_budget,
-                )?;
-                let fidelity = if converted.is_some() {
-                    Fidelity::Translated
-                } else {
-                    Fidelity::Exact
-                };
-                (fidelity, converted.as_ref().map(|item| item.note.into()))
+                Fidelity::Exact
             };
+            let note = converted.as_ref().map(|item| item.note.into());
             entries.push(ReportEntry {
                 kind: "texture".into(),
                 name: value
@@ -349,14 +355,21 @@ pub fn convert(
             None
         };
         if let (Some(stream), Some(old)) = (&stream, streamed) {
-            let data = data.as_deref().unwrap_or(old);
+            let data = data.map_or(Cow::Borrowed(old), Cow::Owned);
+            let length = data.len();
             let offset = resources.push(&stream.path, data, limits)?;
+            if !edit {
+                if offset == stream.offset {
+                    continue;
+                }
+                value = file.read_object(object, limits)?;
+            }
             let place = value.field_mut(stream.field)?;
             let [_, offset_name, size_name] = stream.names;
             let too_large = |_| Error::Unsupported("resource file is too large".into());
             let offset = i64::try_from(offset).map_err(too_large)?;
             set_integer(place.field_mut(offset_name)?, offset)?;
-            let size = i64::try_from(data.len()).map_err(too_large)?;
+            let size = i64::try_from(length).map_err(too_large)?;
             set_integer(place.field_mut(size_name)?, size)?;
             changed = true;
         } else if let Some(data) = data {
@@ -454,21 +467,15 @@ fn convert_array(
     Ok(Some(decoded))
 }
 
-fn is_crunch_fallback(class: i32, target: Platform, format: i64) -> bool {
-    matches!(class, TEXTURE_2D | CUBEMAP)
-        && target == Platform::Android
-        && matches!(format, DXT1_CRUNCHED | DXT5_CRUNCHED)
-}
-
-/// Validate the big-endian CRN header and mip extents against the Unity
-/// metadata. The compressed contents are left to the runtime decoder.
-fn check_crunch(
+/// Validate the CRN metadata and return the encoded mip chain without any
+/// padding reserved for other cube faces. The decoder reads every face.
+fn crunch_payload<'a>(
     value: &Value,
     class: i32,
-    data: &[u8],
+    data: &'a [u8],
     format: i64,
     limits: &Limits,
-) -> Result<()> {
+) -> Result<&'a [u8]> {
     const MIP_TABLE: usize = 70;
     let invalid = || Error::Malformed("inconsistent Unity Crunch texture".into());
     // A Unity cubemap stores all six faces in one CRN stream and reserves
@@ -521,7 +528,8 @@ fn check_crunch(
         next = offset;
         decoded += u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4;
     }
-    limits.check_unpacked(decoded * u64::from(faces))
+    limits.check_unpacked(decoded * u64::from(faces))?;
+    Ok(data)
 }
 
 /// The largest image of a texture as RGBA, and its width and height.
@@ -540,18 +548,26 @@ pub fn pixels(value: &Value, bundle: &Bundle, limits: &Limits) -> Result<(Vec<[u
             .map(|&r| [r, 0, 0, 255])
             .collect(),
         RGB24 => {
-            let pixels = data.chunks_exact(3).take(count as usize);
-            let pixels = pixels.filter_map(|pixel| <[u8; 3]>::try_from(pixel).ok());
-            pixels.map(|[r, g, b]| [r, g, b, 255]).collect()
+            let pixels = data.as_chunks::<3>().0.iter().take(count as usize);
+            pixels.map(|&[r, g, b]| [r, g, b, 255]).collect()
         }
         RGBA32 => {
-            let pixels = data.chunks_exact(4).take(count as usize);
-            pixels.filter_map(|pixel| pixel.try_into().ok()).collect()
+            let pixels = data.as_chunks::<4>().0.iter().take(count as usize);
+            pixels.copied().collect()
         }
         ARGB32 => {
-            let pixels = data.chunks_exact(4).take(count as usize);
-            let pixels = pixels.filter_map(|pixel| <[u8; 4]>::try_from(pixel).ok());
-            pixels.map(|[a, r, g, b]| [r, g, b, a]).collect()
+            let pixels = data.as_chunks::<4>().0.iter().take(count as usize);
+            pixels.map(|&[a, r, g, b]| [r, g, b, a]).collect()
+        }
+        DXT1_CRUNCHED | DXT5_CRUNCHED => {
+            let layout = Layout {
+                width,
+                height,
+                mips: size(value, "m_MipCount")?,
+                images: size(value, "m_ImageCount")?,
+            };
+            let (source, blocks) = uncrunch(data, layout, limits)?;
+            to_rgba(&blocks, source, width, height, limits)?
         }
         format => match compressed(format) {
             Some(source) => to_rgba(data, source, width, height, limits)?,
@@ -576,15 +592,18 @@ fn size(value: &Value, name: &str) -> Result<u32> {
 fn compressed(format: i64) -> Option<Source> {
     Some(match format {
         DXT1 => Source::Bc1,
+        DXT3 => Source::Bc2,
         DXT5 => Source::Bc3,
-        BC6H => Source::Bc6h,
-        BC7 => Source::Bc7,
         BC4 => Source::Bc4,
         BC5 => Source::Bc5,
+        BC6H => Source::Bc6h,
+        BC7 => Source::Bc7,
         ETC1 => Source::Etc1,
         ETC2_RGB => Source::Etc2Rgb,
         ETC2_RGBA1 => Source::Etc2Rgba1,
         ETC2_RGBA8 => Source::Etc2Rgba8,
+        EAC_R => Source::EacR,
+        EAC_RG => Source::EacRg,
         _ => return None,
     })
 }
@@ -659,16 +678,18 @@ fn convert_texture(
     data: &[u8],
     platform: Platform,
     limits: &Limits,
-    dxt_budget: &mut usize,
+    birp_budget: Option<&mut usize>,
 ) -> Result<Option<Texture>> {
     let format = integer(value, "m_TextureFormat")?;
     let is_native = match platform {
-        Platform::Windows => [DXT1, DXT5, BC6H, BC7, ARGB32].contains(&format),
-        Platform::Android => [ETC1, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format),
+        Platform::Windows => [DXT1, DXT3, DXT5, BC4, BC5, BC6H, BC7, ARGB32].contains(&format),
+        Platform::Android => {
+            [ETC1, EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format)
+        }
     };
     if PORTABLE.contains(&format)
         || is_native
-        || (data.is_empty() && !matches!(format, BC6H | RGBA_HALF))
+        || (data.is_empty() && !matches!(format, BC6H | RGBA_HALF | DXT1_CRUNCHED | DXT5_CRUNCHED))
     {
         return Ok(None);
     }
@@ -697,20 +718,34 @@ fn convert_texture(
     }
     if format == ARGB32 {
         let mut data = data.to_vec();
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_left(1);
         }
         return one_image(data, RGBA32, "from ARGB32 to RGBA32");
     }
-    let source = compressed(format);
-    let source = source.ok_or_else(|| Error::Unsupported(format!("texture format {format}")))?;
     let layout = texture_layout(value)?;
+    let unpacked;
+    let (source, data) = if matches!(format, DXT1_CRUNCHED | DXT5_CRUNCHED) {
+        let payload = crunch_payload(value, class, data, format, limits)?;
+        let (source, blocks) = uncrunch(payload, layout, limits)?;
+        unpacked = blocks;
+        (source, unpacked.as_slice())
+    } else {
+        let source = compressed(format);
+        let unknown = || Error::Unsupported(format!("texture format {format}"));
+        (source.ok_or_else(unknown)?, data)
+    };
     // Direct3D only takes block formats in whole blocks at the largest level.
     let is_whole = layout.width.is_multiple_of(4) && layout.height.is_multiple_of(4);
     let output = match platform {
         // Preserve both decoded channels of normal/data maps exactly.
-        Platform::Android if matches!(format, BC4 | BC5) => to_rgba8(data, source, layout, limits)?,
-        Platform::Android if preserve_dxt(class, images, format, data.len(), dxt_budget) => {
+        Platform::Android if birp_budget.is_some() && matches!(format, BC4 | BC5) => {
+            to_rgba8(data, source, layout, limits)?
+        }
+        Platform::Android
+            if birp_budget
+                .is_some_and(|budget| preserve_dxt(class, images, format, data.len(), budget)) =>
+        {
             let source = if format == DXT1 && data.len() > 1024 {
                 Source::Bc1Pc
             } else {
@@ -723,10 +758,22 @@ fn convert_texture(
         Platform::Windows => to_rgba8(data, source, layout, limits)?,
     };
     let (new, note) = match (output.target, format) {
+        (Target::Etc2Rgb, DXT1_CRUNCHED | DXT5_CRUNCHED) => (
+            ETC2_RGB,
+            "from Unity DXT Crunch to ETC2 with all faces and mips",
+        ),
+        (Target::Etc2Rgba, DXT1_CRUNCHED | DXT5_CRUNCHED) => (
+            ETC2_RGBA8,
+            "from Unity DXT Crunch to ETC2 with alpha, all faces and mips",
+        ),
         (Target::Etc2Rgb, _) => (ETC2_RGB, "from DXT or BC7 to ETC2"),
         (Target::Etc2Rgba, _) => (ETC2_RGBA8, "from DXT or BC7 to ETC2 with alpha"),
+        (Target::EacR, _) => (EAC_R, "from BC4 to EAC"),
+        (Target::EacRg, _) => (EAC_RG, "from BC5 to EAC"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
+        (Target::Bc4, _) => (BC4, "from EAC to BC4"),
+        (Target::Bc5, _) => (BC5, "from EAC to BC5"),
         (Target::Rgba8, BC4 | BC5) => (RGBA32, "decoded BC4/BC5 data channels to RGBA32"),
         (Target::Rgba8, DXT1) if data.len() > 1024 => (
             RGBA32,
@@ -794,7 +841,7 @@ mod tests {
             data,
             platform,
             &Limits::default(),
-            &mut 0,
+            Some(&mut 0),
         )
         .unwrap()
     }
@@ -805,7 +852,7 @@ mod tests {
         set_integer(value.field_mut("m_MipCount").unwrap(), 2).unwrap();
         let mut input = [0u8; 2048 + 512];
         input[2048..2056].copy_from_slice(&[0, 0, 255, 255, 0b11100100, 0, 0, 0]);
-        let convert = |budget: &mut usize| {
+        let convert = |budget: Option<&mut usize>| {
             convert_texture(
                 &value,
                 TEXTURE_2D,
@@ -818,23 +865,30 @@ mod tests {
             .unwrap()
         };
         let mut budget = 7 * input.len();
-        let out = convert(&mut budget);
+        let out = convert(Some(&mut budget));
         assert_eq!(out.format, RGBA32);
         assert_eq!(out.image_size, (64 * 64 + 32 * 32) * 4);
         assert_eq!(&out.data[16384..16392], &[0, 0, 0, 255, 255, 255, 255, 255]);
         assert_eq!(&out.data[16396..16400], &[0; 4]);
         assert_eq!(budget, 0);
-        let fallback = convert(&mut budget);
+        let fallback = convert(Some(&mut budget));
         assert_eq!(fallback.format, ETC2_RGBA8);
         assert_eq!(
             fallback.data,
-            convert(&mut Resources::for_android(Pipeline::Universal).dxt_budget).data
+            convert(
+                Resources::for_android(Pipeline::Universal)
+                    .birp_budget
+                    .as_mut()
+            )
+            .data
         );
     }
 
     #[test]
     fn dxt_expansion_is_bounded_and_only_for_single_2d_images() {
-        let mut budget = Resources::for_android(Pipeline::BuiltIn).dxt_budget;
+        let mut budget = Resources::for_android(Pipeline::BuiltIn)
+            .birp_budget
+            .unwrap();
         let initial = budget;
         assert!(!preserve_dxt(TEXTURE_2D, 1, DXT1, 262144 + 8, &mut budget));
         assert!(!preserve_dxt(TEXTURE_2D, 2, DXT1, 4096, &mut budget));
@@ -848,7 +902,7 @@ mod tests {
             &bytes,
             Platform::Android,
             &Limits::default(),
-            &mut budget,
+            Some(&mut budget),
         )
         .unwrap()
         .unwrap();
@@ -856,6 +910,32 @@ mod tests {
         assert_eq!(&out.data[..8], &[255, 0, 0, 0, 255, 0, 0, 255]);
         assert_eq!(initial - budget, 256 * 56);
         assert!(preserve_dxt(TEXTURE_2D, 1, DXT1, 1024, &mut 0));
+    }
+
+    #[test]
+    fn birp_preserves_data_channels_while_other_profiles_use_eac() {
+        let mut block = [0; 16];
+        block[0] = 73;
+        block[8] = 211;
+        for (format, bytes, green, target) in [(BC4, 8, 0, EAC_R), (BC5, 16, 211, EAC_RG)] {
+            let convert = |budget: Option<&mut usize>| {
+                convert_texture(
+                    &texture(format, 4, 4),
+                    TEXTURE_2D,
+                    &block[..bytes],
+                    Platform::Android,
+                    &Limits::default(),
+                    budget,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let exact = convert(Some(&mut 0));
+            assert_eq!(exact.format, RGBA32);
+            assert_eq!(exact.data, [73, green, 0, 255].repeat(16));
+            let mobile = convert(None);
+            assert_eq!((mobile.format, mobile.data.len()), (target, bytes));
+        }
     }
 
     #[test]
@@ -872,7 +952,7 @@ mod tests {
             &bytes,
             Platform::Android,
             &Limits::default(),
-            &mut 0,
+            Some(&mut 0),
         )
         .unwrap()
         .unwrap();
@@ -914,6 +994,42 @@ mod tests {
         }
         assert!(converted(ETC2_RGB, [4, 4], &[7; 8], Platform::Android).is_none());
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
+    }
+
+    /// A bundle without files.
+    fn empty_bundle() -> Bundle {
+        let mut bytes = [Bundle::MAGIC, &[0, 0, 0, 6], b"5.x.x\0", b"2019.3.15f1\0"].concat();
+        let size = bytes.len() as u64 + 44;
+        bytes.extend(size.to_be_bytes());
+        // The packed and unpacked size of the lists of blocks and files, and the
+        // flag that both are there.
+        bytes.extend([24u32, 24, 0x40].into_iter().flat_map(u32::to_be_bytes));
+        bytes.extend([0; 24]);
+        Bundle::parse(&bytes, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn reads_pixels_without_compression() {
+        let bundle = empty_bundle();
+        let read = |format, data: &[u8]| {
+            let mut value = texture(format, 2, 1);
+            if let Value::Struct(fields) = &mut value {
+                fields.push(("image data".into(), Value::Bytes(data.to_vec())));
+            }
+            pixels(&value, &bundle, &Limits::default())
+        };
+        // Smaller levels can follow the first one.
+        let (rgb, width, height) = read(RGB24, &[1, 2, 3, 5, 6, 7, 9, 9, 9, 9]).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgb, [[1, 2, 3, 255], [5, 6, 7, 255]]);
+        let colors = [[1, 2, 3, 4], [5, 6, 7, 8]];
+        let rgba = read(RGBA32, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9]);
+        assert_eq!(rgba.unwrap().0, colors);
+        let argb = read(ARGB32, &[4, 1, 2, 3, 8, 5, 6, 7, 9, 9, 9, 9, 9]);
+        assert_eq!(argb.unwrap().0, colors);
+        for format in [RGB24, RGBA32, ARGB32] {
+            assert!(read(format, &[0; 5]).is_err(), "the second pixel is cut");
+        }
     }
 
     #[test]
@@ -1047,9 +1163,6 @@ mod tests {
     #[test]
     fn crunch_requires_a_matching_header_and_complete_mip_chain() {
         for (format, codec) in [(DXT1_CRUNCHED, 0), (DXT5_CRUNCHED, 2)] {
-            assert!(is_crunch_fallback(TEXTURE_2D, Platform::Android, format));
-            assert!(is_crunch_fallback(CUBEMAP, Platform::Android, format));
-            assert!(!is_crunch_fallback(TEXTURE_2D, Platform::Windows, format));
             let mut value = texture(format, 4, 4);
             *value.field_mut("m_MipCount").unwrap() = Value::I32(2);
             if let Value::Struct(fields) = &mut value {
@@ -1061,9 +1174,24 @@ mod tests {
             data.resize(70, 0);
             data.extend([0, 0, 0, 78, 0, 0, 0, 82]);
             data.resize(86, 0);
-            let validate =
-                |data: &[u8]| check_crunch(&value, TEXTURE_2D, data, format, &Limits::default());
-            validate(&data).unwrap();
+            let validate = |data: &[u8]| {
+                crunch_payload(&value, TEXTURE_2D, data, format, &Limits::default())
+                    .map(<[u8]>::len)
+            };
+            assert_eq!(validate(&data).unwrap(), data.len());
+            // A well-sized header cannot validate damaged entropy tables.
+            // The Android converter must decode the chain before accepting it.
+            assert!(
+                convert_texture(
+                    &value,
+                    TEXTURE_2D,
+                    &data,
+                    Platform::Android,
+                    &Limits::default(),
+                    Some(&mut 0)
+                )
+                .is_err()
+            );
             assert!(validate(&[]).is_err());
             for index in [0, 3, 9, 13, 15, 16, 17, 18, 73, 77] {
                 let mut corrupt = data.clone();
@@ -1075,23 +1203,24 @@ mod tests {
                 ..Limits::default()
             };
             assert!(matches!(
-                check_crunch(&value, TEXTURE_2D, &data, format, &small),
+                crunch_payload(&value, TEXTURE_2D, &data, format, &small),
                 Err(Error::LimitExceeded(_))
             ));
             *value.field_mut("m_ImageCount").unwrap() = Value::I32(6);
             data.resize(86 * 6, 0xcd);
-            let cube =
-                |data: &[u8]| check_crunch(&value, CUBEMAP, data, format, &Limits::default());
+            let cube = |data: &[u8]| {
+                crunch_payload(&value, CUBEMAP, data, format, &Limits::default()).map(<[u8]>::len)
+            };
             assert!(cube(&data).is_err());
             data[17] = 6;
-            cube(&data).unwrap();
+            assert_eq!(cube(&data).unwrap(), 86);
             assert!(cube(&data[1..]).is_err());
             let small = Limits {
                 max_unpacked_bytes: 479,
                 ..Limits::default()
             };
             assert!(matches!(
-                check_crunch(&value, CUBEMAP, &data, format, &small),
+                crunch_payload(&value, CUBEMAP, &data, format, &small),
                 Err(Error::LimitExceeded(_))
             ));
             data[77] = 87; // a second mip pointing into padding
@@ -1126,7 +1255,7 @@ mod tests {
         let input = [0; 48 * 6];
         let limits = Limits::default();
         let convert = |v: &Value, class, data: &[u8]| {
-            convert_texture(v, class, data, Platform::Android, &limits, &mut 0)
+            convert_texture(v, class, data, Platform::Android, &limits, Some(&mut 0))
         };
         assert!(convert(&value, TEXTURE_2D, &input).is_err());
         assert!(convert(&value, CUBEMAP, &input[1..]).is_err());

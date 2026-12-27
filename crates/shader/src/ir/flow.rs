@@ -98,11 +98,7 @@ pub(super) fn shape(operation: &Operation) -> Result<Shape> {
         O::If | O::Breakc | O::Continuec | O::Retc | O::Discard | O::Switch | O::Case => {
             (None, &[Int], false)
         }
-        O::EmitStream | O::CutStream | O::EmitthencutStream => (None, &[None], false),
-        O::Emit
-        | O::Cut
-        | O::Emitthencut
-        | O::Else
+        O::Else
         | O::Endif
         | O::Loop
         | O::Endloop
@@ -111,7 +107,11 @@ pub(super) fn shape(operation: &Operation) -> Result<Shape> {
         | O::Break
         | O::Continue
         | O::Ret
-        | O::Nop => (None, &[], false),
+        | O::Nop
+        | O::Emit
+        | O::Cut
+        | O::Emitthencut => (None, &[], false),
+        O::EmitStream | O::CutStream | O::EmitthencutStream => (None, &[None], false),
         other => return Err(Error::Unsupported(format!("translating {other} to GLSL"))),
     };
     Ok(Shape {
@@ -169,8 +169,8 @@ pub(super) struct Storage {
     /// Instruction, register and component.
     reads: HashSet<(usize, u32, u8)>,
     writes: HashSet<(usize, u32, u8)>,
-    /// Dead temporary lanes of each resinfo, keyed by instruction, not register.
-    pub unused_query_lanes: HashMap<usize, u32>,
+    /// Stores whose value nothing reads.
+    dead: HashSet<(usize, u32, u8)>,
     pub uses_clip_space: bool,
 }
 
@@ -181,6 +181,10 @@ impl Storage {
 
     pub fn writes_int(&self, instruction: usize, register: u32, component: u8) -> bool {
         self.writes.contains(&(instruction, register, component))
+    }
+
+    pub fn is_dead(&self, instruction: usize, register: u32, component: u8) -> bool {
+        self.dead.contains(&(instruction, register, component))
     }
 }
 
@@ -275,10 +279,8 @@ pub(super) fn analyze(program: &Program, outside: Outside) -> Result<Storage> {
         }
     }
     for (key, node) in std::mem::take(&mut flow.writes) {
-        if matches!(program.instructions.get(key.0), Some(Instruction::Operation(op)) if op.opcode == Opcode::Resinfo)
-            && flow.nodes.get(node).is_some_and(|value| !value.used)
-        {
-            *storage.unused_query_lanes.entry(key.0).or_default() |= 1 << key.2;
+        if flow.nodes.get(node).is_some_and(|node| !node.used) {
+            storage.dead.insert(key);
         }
         if flow.is_int(node) {
             storage.writes.insert(key);

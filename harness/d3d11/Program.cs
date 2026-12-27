@@ -11,7 +11,8 @@ using Vortice.Mathematics;
 
 const int Size = 128;
 var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, IncludeFields = true };
-using var output = new StreamWriter(args[1]);
+// Whoever started this watches the file for progress.
+using var output = new StreamWriter(args[1]) { AutoFlush = true };
 var renderer = new Renderer(Size);
 Console.WriteLine($"device: {renderer.Description}");
 foreach (var line in File.ReadLines(args[0]))
@@ -26,10 +27,11 @@ foreach (var line in File.ReadLines(args[0]))
 class Job
 {
     public string name = "";
-    /// One draw for each eye, then one instanced draw for both.
+    /// The original: one draw for each eye, or an instanced one for both.
     public Draw[] eyes = [];
+    public Draw? both;
+    /// What to compare with it: an instanced draw, or one for each eye.
     public Draw? stereo;
-    /// A translation that also draws each eye separately.
     public Draw[] separate = [];
     /// Draw as Unity does into a texture: depth is reversed, so 1 is near, and
     /// the image is upside down, which also swaps front and back faces.
@@ -43,7 +45,10 @@ class Job
 class Draw
 {
     public int instances;
-    /// Vertex, hull, domain and pixel; hull and domain may be missing.
+    /// How many vertices the first stage after the vertex shader takes in, if
+    /// there is no hull shader: 1 for points, 3 for triangles.
+    public int points = 3;
+    /// Vertex, hull, domain, geometry and pixel. Those in between may be missing.
     public Stage?[] stages = [];
     public Input[] inputs = [];
 }
@@ -171,14 +176,11 @@ class Renderer
     public void Run(Job job, Result result)
     {
         this.job = job;
-        var expected = new float[2][];
-        for (int eye = 0; eye < 2; eye++) expected[eye] = Render(job.eyes[eye], eye)[eye];
-        var actual = job.stereo == null ? expected : Render(job.stereo, 2);
-        if (job.separate.Length != 0)
-        {
-            actual = new float[2][];
-            for (int eye = 0; eye < 2; eye++) actual[eye] = Render(job.separate[eye], eye)[eye];
-        }
+        float[][] Images(Draw? both, Draw[] eyes) => both != null ? Render(both, 2)
+            : [Render(eyes[0], 0)[0], Render(eyes[1], 1)[1]];
+        var expected = Images(job.both, job.eyes);
+        var actual = job.stereo == null && job.separate.Length == 0 ? expected
+            : Images(job.stereo, job.separate);
         if (job.pixels != null)
         {
             using var file = File.Create(job.pixels);
@@ -233,12 +235,14 @@ class Renderer
             context.IASetVertexBuffer(0, vertices, VertexStride);
             context.IASetIndexBuffer(indices, Format.R32_UInt, 0);
             bool patches = draw.stages[1] != null;
-            context.IASetPrimitiveTopology(patches ? PrimitiveTopology.PatchListWith3ControlPoints : PrimitiveTopology.TriangleList);
+            context.IASetPrimitiveTopology(patches ? PrimitiveTopology.PatchListWith3ControlPoints
+                : draw.points == 1 ? PrimitiveTopology.PointList : PrimitiveTopology.TriangleList);
             context.VSSetShader(Own(device.CreateVertexShader(Code(0))));
             context.HSSetShader(patches ? Own(device.CreateHullShader(Code(1))) : null);
             context.DSSetShader(patches ? Own(device.CreateDomainShader(Code(2))) : null);
-            context.PSSetShader(Own(device.CreatePixelShader(Code(3))));
-            for (int stage = 0; stage < 4; stage++)
+            context.GSSetShader(draw.stages[3] != null ? Own(device.CreateGeometryShader(Code(3))) : null);
+            context.PSSetShader(Own(device.CreatePixelShader(Code(4))));
+            for (int stage = 0; stage < 5; stage++)
             {
                 if (draw.stages[stage] is not { } inputs) continue;
                 foreach (var buffer in inputs.buffers)
@@ -249,7 +253,8 @@ class Renderer
                     if (stage == 0) context.VSSetConstantBuffer(slot, made);
                     if (stage == 1) context.HSSetConstantBuffer(slot, made);
                     if (stage == 2) context.DSSetConstantBuffer(slot, made);
-                    if (stage == 3) context.PSSetConstantBuffer(slot, made);
+                    if (stage == 3) context.GSSetConstantBuffer(slot, made);
+                    if (stage == 4) context.PSSetConstantBuffer(slot, made);
                 }
                 foreach (var texture in inputs.textures)
                 {
@@ -258,7 +263,8 @@ class Renderer
                     if (stage == 0) context.VSSetShaderResource(slot, made);
                     if (stage == 1) context.HSSetShaderResource(slot, made);
                     if (stage == 2) context.DSSetShaderResource(slot, made);
-                    if (stage == 3) context.PSSetShaderResource(slot, made);
+                    if (stage == 3) context.GSSetShaderResource(slot, made);
+                    if (stage == 4) context.PSSetShaderResource(slot, made);
                 }
                 for (int slot = 0; slot < inputs.samplers.Length; slot++)
                 {
@@ -266,7 +272,8 @@ class Renderer
                     if (stage == 0) context.VSSetSampler((uint)slot, state);
                     if (stage == 1) context.HSSetSampler((uint)slot, state);
                     if (stage == 2) context.DSSetSampler((uint)slot, state);
-                    if (stage == 3) context.PSSetSampler((uint)slot, state);
+                    if (stage == 3) context.GSSetSampler((uint)slot, state);
+                    if (stage == 4) context.PSSetSampler((uint)slot, state);
                 }
             }
             context.DrawIndexedInstanced((uint)indexCount, (uint)draw.instances, 0, 0, 0);
@@ -275,6 +282,7 @@ class Renderer
         finally
         {
             context.VSSetShader(null);
+            context.GSSetShader(null);
             foreach (var item in owned) item.Dispose();
         }
     }

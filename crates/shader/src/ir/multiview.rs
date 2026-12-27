@@ -3,9 +3,9 @@
 use bundle_fairy_core::{Error, Result};
 
 use super::{
-    Binary, Expr, ExprKind, Function, Module, Place, SampleMode, Scalar, TextureShape, Type,
+    Binary, Expr, ExprKind, Function, Module, Place, SampleMode, Scalar, Statement, TextureShape,
+    Type,
 };
-use crate::sm5::Stage;
 
 /// How single-eye camera values are named in stereo.
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +123,117 @@ pub fn multiview(
     Ok(changed)
 }
 
+/// Turns a program for single-pass stereo, which draws both eyes side by side,
+/// into one that draws a single eye into its own image. With `multiview` that is
+/// the eye being drawn, and otherwise the only one.
+///
+/// Such a program picks camera values from arrays by the number of the eye.
+/// `scale_offset` is what moves screen positions into the half of an eye.
+pub fn from_single_pass(
+    module: &mut Module,
+    names: &CameraNames,
+    (positions, scale_offset): (&str, &str),
+    multiview: bool,
+) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Matrix(&'static str),
+        Position,
+        Eye,
+        ScaleOffset,
+    }
+    let refuse = |what: &str| Err(Error::Unsupported(format!("{what} in single-pass stereo")));
+    let mut kinds = Vec::new();
+    for uniform in &mut module.uniforms {
+        let name = uniform.name.as_str();
+        let shape = (uniform.is_matrix, uniform.columns, uniform.array_size);
+        let mut matrices = names.matrices.iter();
+        let (kind, mono) = if name == names.eye && shape == (false, 1, 0) {
+            (Kind::Eye, None)
+        } else if name == scale_offset && shape == (false, 4, 2) {
+            (Kind::ScaleOffset, None)
+        } else if name == positions && shape == (false, 3, 2) {
+            (Kind::Position, Some(names.position))
+        } else if let Some((mono, stereo)) = matrices.find(|(_, stereo)| *stereo == name)
+            && shape == (true, 4, 2)
+        {
+            (Kind::Matrix(stereo), Some(*mono))
+        } else if name.starts_with("unity_Stereo") || name == "_ScreenParams" {
+            return refuse(name);
+        } else {
+            kinds.push(None);
+            continue;
+        };
+        kinds.push(Some(kind));
+        if let Some(mono) = mono {
+            uniform.name = mono.to_owned();
+            uniform.array_size = 0;
+        }
+    }
+    let (mut window, mut other_eye) = (false, false);
+    for statement in &mut module.body {
+        statement.walk_mut(&mut |expr| {
+            let ExprKind::Read(place) = &mut expr.kind else {
+                return;
+            };
+            // Pixels are counted across both eyes.
+            window |= matches!(place, Place::FragCoord | Place::GlFragCoord);
+            let Place::Uniform { uniform, row } = place else {
+                return;
+            };
+            let Some(Some(kind)) = kinds.get(*uniform).copied() else {
+                return;
+            };
+            let rows = if matches!(kind, Kind::Matrix(_)) {
+                4
+            } else {
+                1
+            };
+            other_eye |= row.as_ref().is_some_and(|row| {
+                matches!(&row.kind, ExprKind::Literal(bits) if bits.iter().any(|row| *row >= rows))
+            });
+            let row_or_first =
+                |row: &mut Option<Box<Expr>>| row.take().unwrap_or_else(|| Box::new(Expr::int(0)));
+            match kind {
+                Kind::Eye => {
+                    let number = match multiview {
+                        true => Expr::read(Place::Eye, Type::new(Scalar::Int, 1)),
+                        false => Expr::int(0),
+                    };
+                    *expr = match expr.ty.scalar {
+                        Scalar::Float => number.convert(Scalar::Float),
+                        _ => number,
+                    };
+                }
+                Kind::ScaleOffset => {
+                    let same = [1.0f32, 1.0, 0.0, 0.0].map(f32::to_bits).to_vec();
+                    *expr = Expr::new(Scalar::Float, 4, ExprKind::Literal(same));
+                }
+                Kind::Matrix(name) if multiview => {
+                    let row = row_or_first(row);
+                    *place = Place::StereoMatrix { name, row };
+                }
+                Kind::Position if multiview => *place = Place::StereoPositionAt(row_or_first(row)),
+                Kind::Position => *row = None,
+                Kind::Matrix(_) => {}
+            }
+        });
+    }
+    if window {
+        return refuse("window coordinates");
+    }
+    if other_eye {
+        return refuse("the values of a given eye");
+    }
+    let kept = kinds.iter().map(|kind| match kind {
+        None => true,
+        Some(Kind::Matrix(_) | Kind::Position) => !multiview,
+        Some(Kind::Eye | Kind::ScaleOffset) => false,
+    });
+    remove_uniforms(module, &kept.collect::<Vec<_>>());
+    Ok(())
+}
+
 pub(super) fn remove_uniforms(module: &mut Module, kept: &[bool]) {
     let mut next = 0;
     let renumbered: Vec<usize> = kept
@@ -191,10 +302,17 @@ pub fn direct3d_clip_space(module: &mut Module, projections: &[&str], projection
                 *depth = Expr::binary(Binary::Subtract, Expr::float(1.0), depth.clone());
                 return;
             }
-            let ExprKind::Read(Place::Uniform { uniform, .. }) = &expr.kind else {
-                return;
-            };
             let read = expr.clone();
+            let uniform = match &expr.kind {
+                ExprKind::Read(Place::Uniform { uniform, .. }) => uniform,
+                ExprKind::Read(Place::StereoMatrix { name, .. })
+                    if uses_clip_space && projections.contains(name) =>
+                {
+                    *expr = Expr::call(Function::ToDirect3d, vec![read]);
+                    return;
+                }
+                _ => return,
+            };
             match names.get(*uniform) {
                 Some((true, _)) => *expr = Expr::call(Function::ToDirect3d, vec![read]),
                 Some((_, true)) => {
@@ -209,5 +327,12 @@ pub fn direct3d_clip_space(module: &mut Module, projections: &[&str], projection
             }
         });
     }
-    module.is_direct3d_position = uses_clip_space && module.stage == Stage::Vertex;
+    let is_position = |statement: &Statement| {
+        let place = match statement {
+            Statement::Assign { place, .. } => place,
+            _ => return false,
+        };
+        *place == Place::Position
+    };
+    module.is_direct3d_position = uses_clip_space && module.body.iter().any(is_position);
 }

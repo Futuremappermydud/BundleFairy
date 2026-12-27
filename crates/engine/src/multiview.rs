@@ -32,6 +32,8 @@ mod shadows;
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;
 /// Program types.
+/// GLES 3.1 with the Android extension pack, which has geometry shaders.
+const GLES31_EXTENDED_PROGRAM: i32 = 2;
 const GLES31_PROGRAM: i32 = 3;
 const GLES3_PROGRAM: i32 = 4;
 const SM5_PROGRAMS: [i32; 2] = [16, 18];
@@ -45,7 +47,13 @@ pub const MULTIVIEW_REQUIREMENTS: i64 = 0xfeb;
 /// Unity stores every Android variant once for each of its hardware tiers.
 const TIERS: i64 = 3;
 
+/// The most programs for one pass. The largest in the corpus has 64.
+const MAX_LINKS: usize = 1 << 12;
+/// The most comparisons to find them. That pass needs 200,000.
+const MAX_COMPARISONS: usize = 1 << 24;
+
 const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, so displacement between vertices and patch culling are lost";
+const GEOMETRY_NOTE: &str = "it has a geometry shader, which has not been checked on Quest";
 /// The hull/domain bits of the pass mask and requirements word.
 const PATCH_PROGRAMS: i64 = 0x30;
 const PATCH_REQUIREMENTS: i64 = 0x30000;
@@ -79,7 +87,16 @@ const CAMERA: CameraNames = CameraNames {
 };
 /// Matrices whose depth Unity adapts to the graphics API. The
 /// `unity_CameraProjection` pair always follows OpenGL.
-const PROJECTIONS: [&str; 2] = ["glstate_matrix_projection", "unity_MatrixVP"];
+const PROJECTIONS: [&str; 4] = [
+    "glstate_matrix_projection",
+    "unity_MatrixVP",
+    "unity_StereoMatrixP",
+    "unity_StereoMatrixVP",
+];
+/// The camera position of each eye, and what moves screen positions into the
+/// half of an eye. Programs for single-pass stereo use these.
+const SINGLE_PASS_VALUES: (&str, &str) =
+    ("unity_StereoWorldSpaceCameraPos", "unity_StereoScaleOffset");
 
 /// Converts each D3D11 shader. Returns local paths with ordinary draw
 /// alternatives and those requiring direct point draws on BiRP.
@@ -163,6 +180,15 @@ pub fn convert_shaders(
     Ok((ordinary, point_shaders))
 }
 
+/// How a shader with these notes is expected to look.
+fn fidelity(notes: &BTreeSet<&str>) -> Fidelity {
+    if notes.contains(TESSELLATION_NOTE) || notes.contains(GEOMETRY_NOTE) {
+        Fidelity::Fallback
+    } else {
+        Fidelity::Translated
+    }
+}
+
 /// Checks that every shader in a finished file is for GLES3 and can be read.
 pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
     for object in &file.objects {
@@ -187,7 +213,7 @@ fn shader_report(programs: &[ShaderEntry], notes: BTreeSet<&str>) -> (Fidelity, 
         String::from("no executable program emitted from the source passes")
     };
     let fidelity = if !has_code
-        || notes.contains(TESSELLATION_NOTE)
+        || fidelity(&notes) == Fidelity::Fallback
         || notes.contains(samplers::SHARED)
         || notes.contains(samplers::EXCESS)
     {
@@ -266,7 +292,7 @@ fn convert_shader(
         output.camera_depth = false;
         for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
             if multiple {
-                keep_d3d11(pass)?;
+                keep_programs(pass, D3D11_PROGRAMS)?;
             }
             output.pass(pass, keyword_form.as_ref())?;
         }
@@ -340,32 +366,6 @@ pub(crate) fn set_camera_depth_tag(tags: &mut Value, required: bool) -> bool {
     required || tags.len() != before
 }
 
-/// The legacy parsed form interleaves records from all APIs, each indexing its
-/// own segment. The GPU program type identifies Direct3D 11 records.
-fn keep_d3d11(pass: &mut Value) -> Result<()> {
-    for stage in STAGES {
-        let Some(stage) = pass.get_mut(stage) else {
-            continue;
-        };
-        let records = array_mut(stage.field_mut("m_SubPrograms")?)?;
-        if records.is_empty() {
-            continue;
-        }
-        records.retain(|record| {
-            matches!(
-                record.get("m_GpuProgramType").and_then(Value::as_i64),
-                Some(15..=22)
-            )
-        });
-        if records.is_empty() {
-            return Err(Error::Unsupported(
-                "a stage without Direct3D 11 variants".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// One variant of a stage in the parsed form.
 #[derive(Clone)]
 pub struct Variant {
@@ -374,6 +374,32 @@ pub struct Variant {
     pub program: ShaderProgram,
     pub parsed: Value,
     pub group: usize,
+}
+
+impl Variant {
+    pub fn words(&self) -> &[String] {
+        &self.keywords
+    }
+}
+
+/// Which variants of a pass become the Quest ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    SingleEye,
+    /// For shaders that were built without single-eye variants.
+    SinglePass,
+    /// The same, for programs that do not depend on the eye.
+    Instanced,
+}
+
+impl Origin {
+    fn keyword(self) -> Option<&'static str> {
+        match self {
+            Self::SingleEye => None,
+            Self::SinglePass => Some(SINGLE_PASS),
+            Self::Instanced => Some(INSTANCED),
+        }
+    }
 }
 
 // On GLES the vertex record selects the entire linked program. When only the
@@ -396,21 +422,6 @@ fn fragment_keys(vertices: &[Variant], fragments: &[Variant]) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-fn keyed_vertex(vertex: &Variant, fragment: &Variant) -> Result<Variant> {
-    let mut copy = vertex.clone();
-    copy.keywords.clone_from(&fragment.keywords);
-    copy.program.keywords.clone_from(&fragment.program.keywords);
-    copy.program
-        .local_keywords
-        .clone_from(&fragment.program.local_keywords);
-    for field in keyword_fields(&vertex.parsed) {
-        copy.parsed
-            .field_mut(field)?
-            .clone_from(fragment.parsed.field(field)?);
-    }
-    Ok(copy)
 }
 
 struct Output<'a> {
@@ -442,26 +453,39 @@ impl Output<'_> {
         }
         let tessellated = !stage_variants(pass, "progHull")?.is_empty()
             || !stage_variants(pass, "progDomain")?.is_empty();
-        if !stage_variants(pass, "progGeometry")?.is_empty() {
-            return self.geometry_pass(pass, player, tessellated);
+        let has_geometry = !stage_variants(pass, "progGeometry")?.is_empty();
+        let birp = self.defaults.is_some();
+        if !has_geometry {
+            self.point_only = false;
+        } else if birp && integer(pass, "m_ProgramMask")? & geometry::GS_MASK == 0 {
+            return Err(Error::Malformed(
+                "geometry pass missing program mask bit".into(),
+            ));
         }
-        self.point_only = false;
+        if has_geometry && birp {
+            self.point_only &= integer(pass, "m_ProgramMask")? == 0x0e;
+        }
         let old_names = names_by_index(pass)?;
         let empty = Value::Array(Vec::new());
         let form = player.map_or(&empty, |(form, _)| form);
-        let vertices = self.variants(form, pass, "progVertex", false)?;
-        let fragments = self.variants(form, pass, "progFragment", false)?;
+        let vertices = self.variants(form, pass, "progVertex", Origin::SingleEye)?;
+        let fragments = self.variants(form, pass, "progFragment", Origin::SingleEye)?;
         let (hulls, domains) = if tessellated {
-            let hulls = self.variants(form, pass, "progHull", false)?;
-            let domains = self.variants(form, pass, "progDomain", false)?;
+            let hulls = self.variants(form, pass, "progHull", Origin::SingleEye)?;
+            let domains = self.variants(form, pass, "progDomain", Origin::SingleEye)?;
             if hulls.is_empty() || domains.is_empty() {
                 return Err(Error::Unsupported("incomplete tessellation pass".into()));
             }
-            self.notes.insert(TESSELLATION_NOTE);
             (hulls, domains)
         } else {
             (Vec::new(), Vec::new())
         };
+        let geometries = self.variants(form, pass, "progGeometry", Origin::SingleEye)?;
+        if has_geometry {
+            self.notes.insert(GEOMETRY_NOTE);
+        } else if tessellated {
+            self.notes.insert(TESSELLATION_NOTE);
+        }
         if vertices.is_empty()
             && fragments.is_empty()
             && stage_variants(pass, "progVertex")?.is_empty()
@@ -469,18 +493,29 @@ impl Output<'_> {
         {
             return Ok(());
         }
-        let from_instanced =
-            player.is_some() && !tessellated && vertices.is_empty() && fragments.is_empty();
-        let (vertices, fragments) = if from_instanced {
-            self.notes
-                .insert("from stereo-keyword variants with no stereo or instance inputs");
-            (
-                self.variants(form, pass, "progVertex", true)?,
-                self.variants(form, pass, "progFragment", true)?,
-            )
-        } else {
-            (vertices, fragments)
-        };
+        let (mut vertices, mut fragments) = (vertices, fragments);
+        let mut origin = Origin::SingleEye;
+        if player.is_some() && !tessellated && !has_geometry {
+            for (other, note) in [
+                (
+                    Origin::SinglePass,
+                    "from its single-pass stereo variants, as it has no single-eye ones",
+                ),
+                (
+                    Origin::Instanced,
+                    "from stereo-keyword variants with no stereo or instance inputs",
+                ),
+            ] {
+                if vertices.is_empty() && fragments.is_empty() {
+                    vertices = self.variants(form, pass, "progVertex", other)?;
+                    fragments = self.variants(form, pass, "progFragment", other)?;
+                    if !vertices.is_empty() || !fragments.is_empty() {
+                        origin = other;
+                        self.notes.insert(note);
+                    }
+                }
+            }
+        }
         if vertices.is_empty() || fragments.is_empty() {
             return Err(Error::Unsupported(
                 "a pass without single-eye variants of both stages".into(),
@@ -491,83 +526,153 @@ impl Output<'_> {
         // the eye buffer. Use the author's stereo variant as evidence, never the
         // name alone. Retain only the dimensions, not the second set of code.
         let mut stereo = StereoTextures::default();
-        if !from_instanced {
-            for variant in self.variants(form, pass, "progFragment", true)? {
-                stereo.record(variant.group, variant.keywords, &variant.program.bindings);
+        let mut stereo_vertex = StereoTextures::default();
+        let mut stereo_geometry = StereoTextures::default();
+        if origin == Origin::SingleEye {
+            for (stage, hints) in [
+                ("progFragment", &mut stereo),
+                ("progVertex", &mut stereo_vertex),
+                ("progGeometry", &mut stereo_geometry),
+            ] {
+                if !has_geometry && stage != "progFragment" {
+                    continue;
+                }
+                for variant in self.variants(form, pass, stage, Origin::Instanced)? {
+                    hints.record(variant.group, variant.keywords, &variant.program.bindings);
+                }
             }
         }
+        let stereo_hulls = if has_geometry && tessellated {
+            self.variants(form, pass, "progHull", Origin::Instanced)?
+        } else {
+            Vec::new()
+        };
+        if fragment_keys(&vertices, &fragments)? {
+            self.notes
+                .insert("linked a shared vertex program for each fragment keyword set");
+        }
         let mut names = Names::empty();
-        let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
+        let mut vertex_records = Records::default();
         let keyword = player.map(|(_, index)| *index);
-        let by_fragment = !tessellated && fragment_keys(&vertices, &fragments)?;
-        let keys = if by_fragment { &fragments } else { &vertices };
-        for key in keys {
-            let specialized;
-            let vertex = if by_fragment && let [generic] = vertices.as_slice() {
-                self.notes
-                    .insert("linked a shared vertex program for each fragment keyword set");
-                specialized = keyed_vertex(generic, key)?;
-                &specialized
-            } else {
-                key
-            };
-            let screen = vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS);
-            // Only commit a receiver when both its mono and stereo programs
-            // translate. Preserve the existing fallback for every other case.
-            let mobile = if screen && self.defaults.is_some() && !from_instanced && !tessellated {
-                shadows::pair(self, vertex, &fragments, &stereo)
+        for variants in [&hulls, &domains] {
+            if !only_in(variants, &vertices, Variant::words).is_empty() {
+                return Err(Error::Unsupported(
+                    "keywords that tessellation programs have and vertex programs lack".into(),
+                ));
+            }
+        }
+        if birp && has_geometry {
+            geometry::validate_groups(&vertices, [&geometries, &fragments, &hulls, &domains])?;
+        }
+        let links = links(&vertices, &fragments, Variant::words)?;
+        let linked_geometries = if has_geometry {
+            let geometries =
+                geometry_variants(&links, [&vertices, &fragments, &geometries], Variant::words)?;
+            geometries.into_iter().map(Some).collect()
+        } else {
+            vec![None; links.len()]
+        };
+        for (link, geometry) in links.into_iter().zip(linked_geometries) {
+            let extra = link.extra(Variant::words);
+            let Link {
+                vertex,
+                fragment,
+                donor,
+            } = link;
+            if has_geometry && birp && vertex.group != donor.group {
+                return Err(Error::Unsupported("mixed geometry player groups".into()));
+            }
+            let mut parsed = vertex.parsed.clone();
+            if !extra.is_empty() {
+                add_keywords(&mut parsed, &donor.parsed, &extra, (form, pass))?;
+            }
+            let simple = origin == Origin::SingleEye && !tessellated && !has_geometry;
+            let mobile = if simple && birp && vertex.keywords.iter().any(|k| k == SCREEN_SHADOWS) {
+                shadows::pair(self, vertex, donor, &stereo)
             } else {
                 None
             };
             let variants = if let Some(pair) = mobile {
                 pair
             } else {
-                let source = if screen {
+                let source = shadowless(vertex, &vertices)?;
+                let geometry = match geometry {
+                    Some(geometry) => Some(shadowless(geometry, &geometries)?),
+                    None => None,
+                };
+                let keywords = vertex.keywords.iter().map(String::as_str);
+                let mut wanted: BTreeSet<_> = keywords.chain(extra.iter().copied()).collect();
+                if wanted.remove(SCREEN_SHADOWS) {
                     self.notes
                         .insert("shadows from the main light are left out");
-                    without_shadows(vertex, &vertices)?
+                }
+                let patch = if tessellated {
+                    Some((
+                        matching(&wanted, &hulls, Variant::words)?,
+                        matching(&wanted, &domains, Variant::words)?,
+                    ))
                 } else {
-                    vertex
+                    None
                 };
-                let fragment = matching(source, &fragments)?;
-                let (source, fragment) = if !from_instanced
-                    && !tessellated
+                let (source, fragment) = if simple
                     && let Some(pair) = authored_mono_pair(source, fragment, &vertices, &fragments)
                 {
-                    self.notes.insert(
-                        "rebuilt authored Unity stereo variants from their matching single-eye pair",
-                    );
+                    self.notes.insert("rebuilt authored Unity stereo variants from their matching single-eye pair");
                     pair
                 } else {
                     (source, fragment)
                 };
-                let screens = stereo.screens(
+                let mut screens = stereo.screens(
                     fragment.group,
                     &fragment.keywords,
                     &fragment.program.bindings,
                 );
-                let patch = if tessellated {
-                    Some((matching(source, &hulls)?, matching(source, &domains)?))
-                } else {
-                    None
+                if let Some(gs) = geometry {
+                    screens.extend(stereo_vertex.screens(
+                        source.group,
+                        &source.keywords,
+                        &source.program.bindings,
+                    ));
+                    screens.extend(stereo_geometry.screens(
+                        gs.group,
+                        &gs.keywords,
+                        &gs.program.bindings,
+                    ));
+                    if birp {
+                        geometry::require(&mut parsed, vertex, gs, fragment, patch)?;
+                    }
+                }
+                let authored_hull = patch.and_then(|(h, _)| {
+                    let mut matching = stereo_hulls
+                        .iter()
+                        .filter(|other| other.group == h.group && other.keywords == h.keywords);
+                    matching.next().filter(|_| matching.next().is_none())
+                });
+                let stages = Stages {
+                    vertex: source,
+                    patch,
+                    geometry,
+                    fragment,
+                    authored_hull,
                 };
-                let mut translate = |multiview| {
-                    self.translate(source, fragment, patch, from_instanced, multiview, &screens)
-                };
+                let mut translate = |mv| self.translate(stages, origin, mv, &screens);
                 [translate(false)?, translate(true)?]
             };
             for (multiview, (mut program, notes)) in [false, true].into_iter().zip(variants) {
                 program.keywords.clone_from(&vertex.program.keywords);
-                if by_fragment {
-                    program
-                        .local_keywords
-                        .clone_from(&vertex.program.local_keywords);
+                if !extra.is_empty() {
+                    add_words(&mut program.keywords, &donor.program.keywords, &extra);
+                    if let (Some(local), Some(donor)) =
+                        (&mut program.local_keywords, &donor.program.local_keywords)
+                    {
+                        add_words(local, donor, &extra);
+                    }
                 }
                 set_multiview(&mut program, multiview);
                 self.notes.extend(notes);
                 self.push_variant(
                     &mut vertex_records,
-                    vertex,
+                    (&parsed, vertex.group),
                     program,
                     &mut names,
                     &old_names,
@@ -575,41 +680,56 @@ impl Output<'_> {
                 )?;
             }
         }
-        for fragment in &fragments {
-            for multiview in [false, true] {
-                let mut empty = fragment
-                    .program
-                    .with_code(gles_kind(&fragment.program), Vec::new());
-                set_multiview(&mut empty, multiview);
-                self.push_variant(
-                    &mut fragment_records,
-                    fragment,
-                    empty,
-                    &mut names,
-                    &old_names,
-                    keyword,
-                )?;
+        if has_geometry && birp && keyword.is_some() {
+            geometry::expand_tiers(&mut vertex_records)?;
+        }
+        let mut written = vec![("progVertex", vertex_records)];
+        // Their code is in the vertex programs. Unity 2021 has no entries for
+        // hull, domain and geometry programs, and 2019 is taken to have empty
+        // ones, as it has for pixel programs.
+        let mut others = vec![("progFragment", &fragments)];
+        if has_geometry && keyword.is_none() {
+            others.extend([
+                ("progHull", &hulls),
+                ("progDomain", &domains),
+                ("progGeometry", &geometries),
+            ]);
+            others.retain(|(_, variants)| !variants.is_empty());
+        }
+        for (stage, variants) in others {
+            let mut records = Records::default();
+            for variant in variants {
+                let kind = match has_geometry {
+                    true => GLES31_EXTENDED_PROGRAM,
+                    false => gles_kind(&variant.program),
+                };
+                for multiview in [false, true] {
+                    let mut empty = variant.program.with_code(kind, Vec::new());
+                    set_multiview(&mut empty, multiview);
+                    self.push_variant(
+                        &mut records,
+                        (&variant.parsed, variant.group),
+                        empty,
+                        &mut names,
+                        &old_names,
+                        keyword,
+                    )?;
+                }
             }
+            written.push((stage, records));
         }
-        for (stage, records) in [
-            ("progVertex", vertex_records),
-            ("progFragment", fragment_records),
-        ] {
-            records.write(pass.field_mut(stage)?, tessellated)?;
+        let loses_tessellation = tessellated && !has_geometry;
+        for (stage, records) in written {
+            records.write(pass.field_mut(stage)?, loses_tessellation)?;
         }
-        if tessellated {
+        if loses_tessellation {
             let mask = pass.field_mut("m_ProgramMask")?;
             set_integer(mask, mask.as_i64().unwrap_or_default() & !PATCH_PROGRAMS)?;
-            for stage in ["progHull", "progDomain"] {
-                let stage = pass.field_mut(stage)?;
-                for field in [
-                    "m_SubPrograms",
-                    "m_PlayerSubPrograms",
-                    "m_ParameterBlobIndices",
-                ] {
-                    if let Some(array) = stage.get_mut(field) {
-                        array_mut(array)?.clear();
-                    }
+        }
+        if loses_tessellation || has_geometry && keyword.is_some() {
+            for stage in ["progHull", "progDomain", "progGeometry"] {
+                if let Some(stage) = pass.get_mut(stage) {
+                    clear_stage(stage)?;
                 }
             }
         }
@@ -631,29 +751,26 @@ impl Output<'_> {
         form: &Value,
         pass: &Value,
         stage: &str,
-        instanced: bool,
+        origin: Origin,
     ) -> Result<Vec<Variant>> {
         let mut found = Vec::new();
         for variant in stage_variants(pass, stage)? {
             let mut parsed = variant.record.clone();
             let mut words = variant_keywords(form, pass, &parsed)?;
-            let has_instancing = words.iter().any(|word| word == INSTANCED);
-            if has_instancing != instanced
-                || words
-                    .iter()
-                    .any(|word| [SINGLE_PASS, MULTIVIEW].contains(&word.as_str()))
-            {
+            let is_stereo = |word: &str| [SINGLE_PASS, INSTANCED, MULTIVIEW].contains(&word);
+            let stereo = words.iter().map(String::as_str);
+            if !stereo.filter(|word| is_stereo(word)).eq(origin.keyword()) {
                 continue;
             }
             let mut program = self.source.resolve(pass, stage, &variant)?;
-            if instanced {
+            if origin != Origin::SingleEye {
                 // 2019 splits global and local keywords. Instancing is global.
                 let indices = array_mut(parsed.field_mut(keyword_field(&parsed))?)?;
                 let mut words = words.iter();
-                indices.retain(|_| words.next().is_some_and(|word| word != INSTANCED));
-                program.keywords.retain(|word| word != INSTANCED);
+                indices.retain(|_| words.next().is_some_and(|word| !is_stereo(word)));
+                program.keywords.retain(|word| !is_stereo(word));
             }
-            words.retain(|word| word != INSTANCED);
+            words.retain(|word| !is_stereo(word));
             words.sort_unstable();
             found.push(Variant {
                 keywords: words,
@@ -684,25 +801,26 @@ impl Output<'_> {
     fn push_variant(
         &mut self,
         records: &mut Records,
-        variant: &Variant,
+        (original, group): (&Value, usize),
         mut program: ShaderProgram,
         names: &mut Names,
         old_names: &BTreeMap<i64, String>,
         keyword: Option<u16>,
     ) -> Result<()> {
+        charge(&mut self.size, original, self.limits)?;
         // Player builds move the final texture bindings into a separate record.
         self.camera_depth |= reads_camera_depth(&program);
         if let Some(keyword) = keyword {
-            let parsed = player_record(&variant.parsed, &program, keyword)?;
+            let parsed = player_record(original, &program, keyword)?;
             let parameters = ShaderParameters {
                 buffers: std::mem::take(&mut program.buffers),
                 bindings: std::mem::take(&mut program.bindings),
             };
             let params = self.store(ShaderEntry::Parameters(parameters))?;
             let index = self.store(ShaderEntry::Program(program))?;
-            records.player.push((variant.group, parsed, index, params));
+            records.player.push((group, parsed, index, params));
         } else {
-            let parsed = record(&variant.parsed, &program, names, old_names)?;
+            let parsed = record(original, &program, names, old_names)?;
             let index = self.store(ShaderEntry::Program(program))?;
             push_tiers(&mut records.legacy, parsed, index)?;
         }
@@ -711,25 +829,59 @@ impl Output<'_> {
 
     fn translate(
         &mut self,
-        vertex: &Variant,
-        fragment: &Variant,
-        patch: Option<(&Variant, &Variant)>,
-        from_instanced: bool,
+        stages: Stages,
+        origin: Origin,
         multiview: bool,
         screens: &BTreeSet<&str>,
     ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
+        let Stages {
+            vertex,
+            patch,
+            geometry,
+            fragment,
+            authored_hull,
+        } = stages;
         let mut notes = BTreeSet::new();
         let mut sources = vec![&vertex.program, &fragment.program];
-        let vertex_module = match patch {
-            Some((hull, domain)) => {
+        let mut translated = match (geometry, patch) {
+            (Some(geometry), _) => {
+                sources.extend(
+                    patch
+                        .iter()
+                        .flat_map(|(hull, domain)| [&hull.program, &domain.program]),
+                );
+                sources.push(&geometry.program);
+                let patch = match patch {
+                    Some((hull, domain)) => {
+                        Some((stage_input(&hull.program)?, stage_input(&domain.program)?))
+                    }
+                    None => None,
+                };
+                if self.defaults.is_some() {
+                    let v = stage_input(&vertex.program)?;
+                    ir::check_geometry_link(
+                        patch.as_ref().map_or(&v, |(_, d)| d),
+                        &stage_input(&geometry.program)?,
+                        &stage_input(&fragment.program)?,
+                    )?;
+                }
+                Translated::Pipeline(Box::new(ir::lower_pipeline(
+                    &stage_input(&vertex.program)?,
+                    patch.as_ref().map(|(hull, domain)| (hull, domain)),
+                    &stage_input(&geometry.program)?,
+                )?))
+            }
+            (None, Some((hull, domain))) => {
                 sources.push(&domain.program);
-                ir::lower_tessellation(
+                Translated::Vertex(Box::new(ir::lower_tessellation(
                     &stage_input(&vertex.program)?,
                     &stage_input(&hull.program)?,
                     &stage_input(&domain.program)?,
-                )?
+                )?))
             }
-            None => ir::lower(&stage_input(&vertex.program)?)?,
+            (None, None) => {
+                Translated::Vertex(Box::new(ir::lower(&stage_input(&vertex.program)?)?))
+            }
         };
         let mut fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
         if vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
@@ -748,10 +900,29 @@ impl Output<'_> {
                 || screens.contains(name)
                 || (blit && name == fullscreen::SOURCE)
         };
-        let mut modules = [vertex_module, fragment_module];
+        if let Translated::Pipeline(pipeline) = &translated
+            && let ir::Layout::Geometry { input, .. } = pipeline.geometry.layout
+        {
+            self.point_only &= point_mesh::direct_input(patch.is_some(), input);
+        }
+        if multiview && let Translated::Pipeline(pipeline) = &mut translated {
+            let authored = authored_hull.map(|h| stage_input(&h.program)).transpose()?;
+            if ir::multiview_hull(pipeline, authored.as_ref(), &CAMERA)? {
+                notes.insert("shared tessellation factors use the fixed camera index from the authored stereo hull");
+            }
+        }
+        let mut modules = match &mut translated {
+            Translated::Vertex(module) => vec![module.as_mut()],
+            Translated::Pipeline(pipeline) => pipeline.modules().collect(),
+        };
+        modules.push(&mut fragment_module);
         for module in &mut modules {
-            if from_instanced {
-                check_eye_independent(module)?;
+            match origin {
+                Origin::SingleEye => {}
+                Origin::SinglePass => {
+                    ir::from_single_pass(module, &CAMERA, SINGLE_PASS_VALUES, multiview)?;
+                }
+                Origin::Instanced => check_eye_independent(module)?,
             }
             ir::direct3d_clip_space(module, &PROJECTIONS, PROJECTION_PARAMETERS);
         }
@@ -770,8 +941,9 @@ impl Output<'_> {
                 ir::multiview(module, &CAMERA, is_screen)?;
             }
         }
-        if let (None, Some(defaults)) = (patch, self.defaults) {
-            let [vertex, fragment] = &mut modules;
+        if let (None, None, Some(defaults), [vertex, fragment]) =
+            (geometry, patch, self.defaults, modules.as_mut_slice())
+        {
             samplers::lower(vertex, fragment, defaults, &mut notes);
             if notes.contains(samplers::EXCESS) {
                 if layers::lower(vertex, fragment, self.groups) {
@@ -782,25 +954,49 @@ impl Output<'_> {
                 }
             }
         }
-        let [vertex_module, fragment_module] = &modules;
-        let kind = patch.is_some()
-            || sources
-                .iter()
-                .any(|program| SM5_PROGRAMS.contains(&program.kind));
-        let options = Options {
-            es31: kind,
-            multiview,
+        let (kind, linked) = match &translated {
+            Translated::Vertex(module) => {
+                let mut sources = sources.iter();
+                let es31 =
+                    patch.is_some() || sources.any(|program| SM5_PROGRAMS.contains(&program.kind));
+                let options = Options { es31, multiview };
+                let kind = if es31 { GLES31_PROGRAM } else { GLES3_PROGRAM };
+                let write = if notes.contains(samplers::EXCESS) {
+                    glsl::write_for_packing
+                } else {
+                    glsl::write
+                };
+                (kind, write(module, &fragment_module, options)?)
+            }
+            Translated::Pipeline(pipeline) => (
+                GLES31_EXTENDED_PROGRAM,
+                glsl::write_pipeline(pipeline, &fragment_module, multiview)?,
+            ),
         };
-        let linked = glsl::write(vertex_module, fragment_module, options)?;
-        let mut output = vertex.program.with_code(
-            if kind { GLES31_PROGRAM } else { GLES3_PROGRAM },
-            linked.source.clone().into_bytes(),
-        );
+        let code = linked.source.clone().into_bytes();
+        let mut output = vertex.program.with_code(kind, code);
         // Unity's own value for Direct3D has extra bits, so work it out.
         output.source_map = channel_map(&vertex.program);
         describe(&mut output, &linked, &sources)?;
         Ok((output, notes))
     }
+}
+
+/// The variants that go into one program.
+#[derive(Clone, Copy)]
+struct Stages<'a> {
+    vertex: &'a Variant,
+    authored_hull: Option<&'a Variant>,
+    /// The hull and domain ones.
+    patch: Option<(&'a Variant, &'a Variant)>,
+    geometry: Option<&'a Variant>,
+    fragment: &'a Variant,
+}
+
+/// What runs before the fragment stage.
+enum Translated {
+    Vertex(Box<ir::Module>),
+    Pipeline(Box<ir::Pipeline>),
 }
 
 fn channel_map(program: &ShaderProgram) -> i32 {
@@ -910,21 +1106,43 @@ impl Records {
         *stage.field_mut("m_ParameterBlobIndices")? =
             Value::Array(indices.into_iter().map(Value::Array).collect());
         // All generated bindings are variant-specific, including loose uniforms.
-        let common = stage.field_mut("m_CommonParameters")?;
-        for field in [
-            "m_VectorParams",
-            "m_MatrixParams",
-            "m_TextureParams",
-            "m_BufferParams",
-            "m_ConstantBuffers",
-            "m_ConstantBufferBindings",
-            "m_UAVParams",
-            "m_Samplers",
-        ] {
-            array_mut(common.field_mut(field)?)?.clear();
-        }
-        Ok(())
+        clear_common(stage)
     }
+}
+
+/// Empties a stage whose code is in the vertex programs.
+fn clear_stage(stage: &mut Value) -> Result<()> {
+    for field in [
+        "m_SubPrograms",
+        "m_PlayerSubPrograms",
+        "m_ParameterBlobIndices",
+    ] {
+        if let Some(array) = stage.get_mut(field) {
+            array_mut(array)?.clear();
+        }
+    }
+    match stage.get("m_CommonParameters") {
+        Some(_) => clear_common(stage),
+        None => Ok(()),
+    }
+}
+
+/// Removes what all variants of a stage share. It uses the pass's old names.
+fn clear_common(stage: &mut Value) -> Result<()> {
+    let common = stage.field_mut("m_CommonParameters")?;
+    for field in [
+        "m_VectorParams",
+        "m_MatrixParams",
+        "m_TextureParams",
+        "m_BufferParams",
+        "m_ConstantBuffers",
+        "m_ConstantBufferBindings",
+        "m_UAVParams",
+        "m_Samplers",
+    ] {
+        array_mut(common.field_mut(field)?)?.clear();
+    }
+    Ok(())
 }
 
 fn drop_patch_requirements(record: &mut Value) -> Result<()> {
@@ -1018,6 +1236,25 @@ fn set_multiview(program: &mut ShaderProgram, multiview: bool) {
 }
 
 /// Repeats a record for each hardware tier.
+/// Accounts for the copies of a record before they are made. A small file can
+/// make many programs repeat a long one.
+fn charge(size: &mut u64, record: &Value, limits: &Limits) -> Result<()> {
+    // Type trees have a maximum depth, so this does too.
+    fn memory(value: &Value) -> u64 {
+        let inside = match value {
+            Value::String(bytes) | Value::Bytes(bytes) => bytes.len() as u64,
+            Value::Array(items) => items.iter().map(memory).sum(),
+            Value::Struct(fields) => fields.iter().map(|(_, value)| 16 + memory(value)).sum(),
+            Value::Map(items) => items.iter().map(|(k, v)| memory(k) + memory(v)).sum(),
+            Value::Pair(pair) => memory(&pair.0) + memory(&pair.1),
+            _ => 0,
+        };
+        size_of::<Value>() as u64 + inside
+    }
+    *size = size.saturating_add(memory(record).saturating_mul(TIERS as u64));
+    limits.check_unpacked(*size)
+}
+
 fn push_tiers(records: &mut Vec<Value>, record: Value, index: usize) -> Result<()> {
     for tier in 0..TIERS {
         let mut record = record.clone();
@@ -1037,6 +1274,14 @@ pub fn names_by_index(pass: &Value) -> Result<BTreeMap<i64, String>> {
         .ok_or_else(|| Error::Malformed("shader name table".into()))
 }
 
+/// The variant itself, or the one like it without shadows from the main light.
+fn shadowless<'a>(variant: &'a Variant, variants: &'a [Variant]) -> Result<&'a Variant> {
+    match variant.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
+        true => without_shadows(variant, variants),
+        false => Ok(variant),
+    }
+}
+
 /// The variant that differs only in not having shadows from the main light.
 pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<&'a Variant> {
     let wanted = || {
@@ -1049,6 +1294,128 @@ pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<
     candidates
         .find(|variant| variant.keywords.iter().eq(wanted()))
         .ok_or_else(|| Error::Unsupported("a shader that always has screen shadows".into()))
+}
+
+/// One program for Quest, which holds both stages.
+struct Link<'a, T> {
+    vertex: &'a T,
+    fragment: &'a T,
+    /// The variant that Direct3D would use, which may have screen shadows.
+    donor: &'a T,
+}
+
+impl<'a, T> Link<'a, T> {
+    /// The keywords of `donor` that the vertex variant lacks.
+    fn extra(&self, words: fn(&T) -> &[String]) -> Vec<&'a str> {
+        let known: BTreeSet<_> = words(self.vertex).iter().collect();
+        let extra = words(self.donor).iter().filter(|w| !known.contains(w));
+        extra.map(String::as_str).collect()
+    }
+}
+
+/// Pairs the variants of both stages.
+///
+/// Direct3D picks a variant for each stage by itself, so Unity leaves out the
+/// keywords that a stage does not use. A Quest program holds both stages. So, as
+/// Unity does there, this links each two variants that Direct3D would use
+/// together for some keywords.
+fn links<'a, T>(
+    vertices: &'a [T],
+    fragments: &'a [T],
+    words: fn(&T) -> &[String],
+) -> Result<Vec<Link<'a, T>>> {
+    let too_many = || Error::Unsupported("too many shader variants".into());
+    let refuse = |stage, variant| {
+        let keywords = words(variant).join(" ");
+        Error::Unsupported(format!("no {stage} variant for [{keywords}]"))
+    };
+    let pairs = vertices.len().saturating_mul(fragments.len());
+    if pairs.saturating_mul(vertices.len() + fragments.len()) > MAX_COMPARISONS {
+        return Err(too_many());
+    }
+    // If two have the same keywords, the last one counts.
+    let donors: BTreeMap<_, _> = fragments.iter().map(|item| (words(item), item)).collect();
+    let mut lost: BTreeSet<_> = donors.keys().copied().collect();
+    let mut links = Vec::new();
+    for vertex in vertices {
+        // In the order of the keywords that each adds.
+        let mut found = BTreeMap::new();
+        for (&keywords, &donor) in &donors {
+            let both = words(vertex).iter().chain(keywords);
+            let mut both: BTreeSet<_> = both.map(String::as_str).collect();
+            if !is_used(vertex, &both, vertices, words) || !is_used(donor, &both, fragments, words)
+            {
+                continue;
+            }
+            lost.remove(keywords);
+            let fragment = if both.remove(SCREEN_SHADOWS) {
+                matching(&both, fragments, words)?
+            } else {
+                donor
+            };
+            let link = Link {
+                vertex,
+                fragment,
+                donor,
+            };
+            found.insert(link.extra(words), link);
+        }
+        if found.is_empty() {
+            return Err(refuse("fragment", vertex));
+        }
+        links.extend(found.into_values());
+        if links.len() > MAX_LINKS {
+            return Err(too_many());
+        }
+    }
+    match lost.first().and_then(|keywords| donors.get(keywords)) {
+        Some(fragment) => Err(refuse("vertex", fragment)),
+        None => Ok(links),
+    }
+}
+
+/// The geometry variant of each link, out of the vertex, fragment and geometry
+/// variants.
+///
+/// Links are only made for what the vertex and fragment stages tell apart. If a
+/// geometry stage tells more apart, something would be lost.
+fn geometry_variants<'a, T>(
+    links: &[Link<T>],
+    [vertices, fragments, geometries]: [&'a [T]; 3],
+    words: fn(&T) -> &[String],
+) -> Result<Vec<&'a T>> {
+    let all = vertices.len() + fragments.len() + geometries.len();
+    let pairs = links.len().saturating_mul(geometries.len());
+    if pairs.saturating_mul(all) > MAX_COMPARISONS {
+        return Err(Error::Unsupported("too many shader variants".into()));
+    }
+    let find = |link: &Link<T>| {
+        let both = words(link.vertex).iter().chain(words(link.donor));
+        let both: BTreeSet<_> = both.map(String::as_str).collect();
+        let mut found = None;
+        for geometry in geometries {
+            let mut wanted = both.clone();
+            wanted.extend(words(geometry).iter().map(String::as_str));
+            if !is_used(geometry, &wanted, geometries, words)
+                || !is_used(link.vertex, &wanted, vertices, words)
+                || !is_used(link.donor, &wanted, fragments, words)
+            {
+                continue;
+            }
+            if wanted.len() > both.len() {
+                return Err(Error::Unsupported(
+                    "keywords that only geometry programs tell apart".into(),
+                ));
+            }
+            found = Some(geometry);
+        }
+        found.ok_or_else(|| {
+            let keywords: Vec<_> = both.iter().copied().collect();
+            let keywords = keywords.join(" ");
+            Error::Unsupported(format!("no geometry variant for [{keywords}]"))
+        })
+    };
+    links.iter().map(find).collect()
 }
 
 /// Some shaders compile Unity's internal stereo defines as global keywords.
@@ -1133,18 +1500,79 @@ fn material_buffers(program: &ShaderProgram) -> impl Iterator<Item = &ConstantBu
     })
 }
 
-/// The fragment variant that Direct3D would use with a vertex variant. Some
-/// keywords, such as `VERTEXLIGHT_ON`, only exist for vertex programs.
-fn matching<'a>(vertex: &Variant, fragments: &'a [Variant]) -> Result<&'a Variant> {
-    fragments
+/// Whether Direct3D would use this variant for `wanted`, which has all of its
+/// keywords. That is not clear if another one fits just as well.
+fn is_used<T>(
+    variant: &T,
+    wanted: &BTreeSet<&str>,
+    variants: &[T],
+    words: fn(&T) -> &[String],
+) -> bool {
+    let own = words(variant);
+    variants.iter().map(words).all(|other| {
+        other.len() < own.len()
+            || other == own
+            || !other.iter().all(|word| wanted.contains(word.as_str()))
+    })
+}
+
+/// The keywords that `variants` have and none of `others` do.
+pub fn only_in<'a, T>(
+    variants: &'a [T],
+    others: &[T],
+    words: fn(&T) -> &[String],
+) -> BTreeSet<&'a str> {
+    let known: BTreeSet<_> = others.iter().flat_map(words).collect();
+    let all = variants.iter().flat_map(words);
+    all.filter(|word| !known.contains(word))
+        .map(String::as_str)
+        .collect()
+}
+
+/// Adds the ones of `donor` that are in `extra`.
+fn add_words(words: &mut Vec<String>, donor: &[String], extra: &[&str]) {
+    let added = donor.iter().filter(|word| extra.contains(&word.as_str()));
+    words.extend(added.cloned());
+    words.sort_unstable();
+}
+
+/// Lists the keywords `extra` in a vertex record, as the fragment record `donor`
+/// does.
+fn add_keywords(
+    record: &mut Value,
+    donor: &Value,
+    extra: &[&str],
+    (form, pass): (&Value, &Value),
+) -> Result<()> {
+    let mut words = variant_keywords(form, pass, donor)?.into_iter();
+    for field in keyword_fields(donor) {
+        let donor = donor.field(field)?.as_array().unwrap_or_default();
+        let added = donor.iter().zip(words.by_ref());
+        let added = added.filter(|(_, word)| extra.contains(&word.as_str()));
+        let indices = array_mut(record.field_mut(field)?)?;
+        indices.extend(added.map(|(index, _)| index.clone()));
+        indices.sort_by_key(Value::as_u64);
+    }
+    Ok(())
+}
+
+/// The variant of another stage that Direct3D would use with these keywords.
+/// Some, such as `VERTEXLIGHT_ON`, only exist for vertex programs.
+fn matching<'a, T>(
+    wanted: &BTreeSet<&str>,
+    variants: &'a [T],
+    words: fn(&T) -> &[String],
+) -> Result<&'a T> {
+    variants
         .iter()
-        .filter(|fragment| {
-            let mut keywords = fragment.keywords.iter();
-            keywords.all(|keyword| vertex.keywords.binary_search(keyword).is_ok())
+        .filter(|variant| {
+            let mut keywords = words(variant).iter();
+            keywords.all(|keyword| wanted.contains(keyword.as_str()))
         })
-        .max_by_key(|fragment| fragment.keywords.len())
+        .max_by_key(|variant| words(variant).len())
         .ok_or_else(|| {
-            let keywords = vertex.keywords.join(" ");
+            let keywords: Vec<_> = wanted.iter().copied().collect();
+            let keywords = keywords.join(" ");
             Error::Unsupported(format!("no fragment variant for [{keywords}]"))
         })
 }
@@ -1226,13 +1654,9 @@ fn describe(
     linked: &Linked,
     sources: &[&ShaderProgram],
 ) -> Result<()> {
-    for uniforms in [
-        &linked.fragment_uniforms,
-        &linked.vertex_uniforms,
-        &linked.geometry_uniforms,
-        &linked.hull_uniforms,
-        &linked.domain_uniforms,
-    ] {
+    // Unity's order.
+    let first = [&linked.fragment_uniforms, &linked.vertex_uniforms];
+    for uniforms in first.into_iter().chain(&linked.other_uniforms) {
         if !uniforms.is_empty() {
             program.buffers.push(uniform_layout(LOOSE, uniforms)?);
         }
@@ -1542,6 +1966,128 @@ pub fn record(
 mod tests {
     use super::*;
 
+    mod passes;
+
+    /// Links variants given as keywords, and shows each program as
+    /// `vertex+extra>fragment`.
+    fn linked(vertices: &[&str], fragments: &[&str]) -> Result<Vec<String>> {
+        let variants = |list: &[&str]| -> Vec<Vec<String>> {
+            let words = |text: &&str| text.split_whitespace().map(str::to_owned).collect();
+            list.iter().map(words).collect()
+        };
+        let (vertices, fragments) = (variants(vertices), variants(fragments));
+        let links = links(&vertices, &fragments, Vec::as_slice)?;
+        let show = |link: &Link<Vec<String>>| {
+            let (vertex, fragment) = (link.vertex.join(" "), link.fragment.join(" "));
+            format!(
+                "{vertex}+{}>{fragment}",
+                link.extra(Vec::as_slice).join(" ")
+            )
+        };
+        Ok(links.iter().map(show).collect())
+    }
+
+    #[test]
+    fn links_each_vertex_variant_with_its_fragment_variant() {
+        let links = linked(&["", "A", "A V", "V"], &["", "A"]).unwrap();
+        assert_eq!(links, ["+>", "A+>A", "A V+>A", "V+>"]);
+        let error = linked(&["A", "B"], &["A"]).unwrap_err().to_string();
+        assert!(error.contains("no fragment variant for [B]"), "{error}");
+    }
+
+    /// Unity gives Quest a program for each of these too. On PC it leaves the
+    /// keyword out of the vertex stage, as in `Particles/Standard Unlit`.
+    #[test]
+    fn links_keywords_that_only_the_fragment_stage_has() {
+        let links = linked(&["", "A"], &["", "F", "A", "A F"]).unwrap();
+        assert_eq!(links, ["+>", "+F>F", "A+>A", "A+F>A F"]);
+        // One of the two is always on.
+        assert_eq!(linked(&[""], &["F", "G"]).unwrap(), ["+F>F", "+G>G"]);
+        // `F` does nothing without `A`, so it needs no program there.
+        let links = linked(&["", "A"], &["", "A F"]).unwrap();
+        assert_eq!(links, ["+>", "A+>", "A+F>A F"]);
+    }
+
+    #[test]
+    fn no_fragment_variant_is_lost() {
+        // The vertex stage only tells `A` and `B` apart from the rest together.
+        let links = linked(&["", "A B"], &["", "A", "B", "A B"]).unwrap();
+        assert_eq!(links, ["+>", "+A>A", "+B>B", "A B+>A B"]);
+        // Two vertex variants fit `A B` equally well, so it is not clear which
+        // one Direct3D would use.
+        let error = linked(&["", "A", "B"], &["", "A", "B", "A B"]);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no vertex variant for [A B]"), "{error}");
+    }
+
+    #[test]
+    fn refuses_too_many_combinations_before_making_them() {
+        // Unity's largest pass in the corpus has 64 by 32.
+        let words = |count: usize| (0..count).map(|n| format!("K{n}")).collect::<Vec<_>>();
+        let (vertices, fragments) = (words(300), words(300));
+        let list = |words: &'static [String]| words.iter().map(String::as_str).collect::<Vec<_>>();
+        let error = linked(&list(vertices.leak()), &list(fragments.leak()));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("too many shader variants"), "{error}");
+    }
+
+    #[test]
+    fn counts_records_before_copying_them() {
+        let keywords = Value::Array(vec![Value::U16(1); 1000]);
+        let record = fields(vec![("m_KeywordIndices", keywords)]);
+        let limits = Limits {
+            max_unpacked_bytes: 100_000,
+            ..Limits::default()
+        };
+        let mut size = 0;
+        charge(&mut size, &record, &limits).unwrap();
+        let result = charge(&mut size, &record, &limits);
+        assert!(matches!(result, Err(Error::LimitExceeded(_))), "{size}");
+    }
+
+    #[test]
+    fn records_extra_keywords_as_the_fragment_variant_has_them() {
+        let indices = |list: &[u16]| Value::Array(list.iter().copied().map(Value::U16).collect());
+        let names = [("A", 1), ("F", 5), ("G", 6)];
+        let names = names.map(|(name, index)| (Value::String(name.into()), Value::I32(index)));
+        let pass = fields(vec![("m_NameIndices", Value::Map(names.into()))]);
+        let record = |global: &[u16], local: &[u16]| {
+            fields(vec![
+                ("m_GlobalKeywordIndices", indices(global)),
+                (LOCAL_KEYWORDS, indices(local)),
+            ])
+        };
+        let mut found = record(&[1], &[]);
+        let form = Value::Array(Vec::new());
+        add_keywords(&mut found, &record(&[1], &[5, 6]), &["F"], (&form, &pass)).unwrap();
+        assert_eq!(found, record(&[1], &[5]));
+
+        // Unity 2021 numbers them for the whole shader and has one list.
+        let words = ["F", "A", "G"].map(|word| Value::String(word.into()));
+        let form = fields(vec![("m_KeywordNames", Value::Array(words.into()))]);
+        let record = |list: &[u16]| fields(vec![("m_KeywordIndices", indices(list))]);
+        let mut found = record(&[1]);
+        add_keywords(&mut found, &record(&[0, 1, 2]), &["F"], (&form, &pass)).unwrap();
+        assert_eq!(found, record(&[0, 1]));
+    }
+
+    #[test]
+    fn finds_keywords_that_only_one_stage_has() {
+        let variants = |words: &[&str]| vec![words.iter().map(|word| (*word).into()).collect()];
+        let (vertex, domain): (Vec<Vec<String>>, _) = (variants(&["A"]), variants(&["A", "D"]));
+        let only = only_in(&domain, &vertex, Vec::as_slice);
+        assert_eq!(only, BTreeSet::from(["D"]));
+    }
+
+    #[test]
+    fn leaves_out_screen_shadows() {
+        let shadows = format!("A {SCREEN_SHADOWS}");
+        let links = linked(&["A", &shadows], &["A", &shadows]).unwrap();
+        assert_eq!(links, ["A+>A", &format!("{shadows}+>A")]);
+        let links = linked(&["A"], &["A", &shadows]).unwrap();
+        assert_eq!(links, ["A+>A", &format!("A+{SCREEN_SHADOWS}>A")]);
+    }
+
     #[test]
     fn shader_reports_require_a_nonempty_program() {
         let mut program = variant(&[], &[]).program;
@@ -1610,9 +2156,7 @@ mod tests {
             source: String::new(),
             vertex_uniforms: vec![],
             fragment_uniforms: vec![field("Scale", 1, false, 0)],
-            hull_uniforms: vec![],
-            domain_uniforms: vec![],
-            geometry_uniforms: vec![],
+            other_uniforms: vec![],
             textures: vec![],
             blocks: vec![None],
             array_blocks: vec![glsl::ArrayBlock {
@@ -1665,27 +2209,13 @@ mod tests {
 
     #[test]
     fn shared_vertex_retains_fragment_choices_and_rejects_ambiguity() {
-        let mut vertex = variant(&[], &[]);
-        vertex.parsed = fields(vec![("m_KeywordIndices", Value::Array(vec![]))]);
-        let vertices = [vertex];
+        let vertices = [variant(&[], &[])];
         let mut fragments = [variant(&["A"], &[]), variant(&["B"], &[])];
-        for (index, fragment) in fragments.iter_mut().enumerate() {
-            fragment.parsed = fields(vec![(
-                "m_KeywordIndices",
-                Value::Array(vec![Value::U16(index as u16)]),
-            )]);
-        }
         assert!(fragment_keys(&vertices, &fragments).unwrap());
-        assert_eq!(geometry::pair(&fragments, &vertices).unwrap(), [0, 0]);
-        for fragment in &fragments {
-            let linked = keyed_vertex(&vertices[0], fragment).unwrap();
-            assert_eq!(linked.parsed, fragment.parsed);
-            assert_eq!(linked.program.keywords, fragment.program.keywords);
-            assert_eq!(
-                matching(&linked, &fragments).unwrap().keywords,
-                fragment.keywords
-            );
-        }
+        let pairs = links(&vertices, &fragments, Variant::words).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].extra(Variant::words), ["A"]);
+        assert_eq!(pairs[1].extra(Variant::words), ["B"]);
         assert!(vertices[0].keywords.is_empty());
         assert!(!fragment_keys(&fragments, &vertices).unwrap());
         fragments[1].group = 1;
@@ -1695,21 +2225,14 @@ mod tests {
     }
 
     #[test]
-    fn geometry_keywords_follow_stage_coverage_within_one_group() {
-        let vertex = |words: &[&str]| variant(words, &[]);
-        let vertices = [
-            vertex(&[]),
-            vertex(&["FOG"]),
-            vertex(&["FOG", "VERTEXLIGHT_ON"]),
-            vertex(&["VERTEXLIGHT_ON"]),
-        ];
-        let mut stages = [vertex(&["FOG"]), vertex(&[])];
-        assert_eq!(geometry::pair(&vertices, &stages).unwrap(), [1, 0, 0, 1]);
-        assert!(geometry::pair(&vertices[..1], &stages).is_err());
-        stages[0].group = 1;
-        assert!(geometry::pair(&vertices, &stages).is_err());
-        assert!(geometry::pair(&vertices, &[vertex(&[]), vertex(&[])]).is_err());
-        assert!(geometry::pair(&vertices, &[vertex(&["FOG"])]).is_err());
+    fn geometry_links_use_only_unambiguous_variants_in_the_same_group() {
+        let v = [variant(&[], &[])];
+        let mut g = [variant(&[], &[]), variant(&["FOG"], &[])];
+        assert!(geometry::validate_groups(&v, [&g, &v, &[], &[]]).is_ok());
+        g[1].group = 1;
+        assert!(geometry::validate_groups(&v, [&g, &v, &[], &[]]).is_err());
+        g[1] = g[0].clone();
+        assert!(geometry::validate_groups(&v, [&g, &v, &[], &[]]).is_err());
     }
 
     #[test]

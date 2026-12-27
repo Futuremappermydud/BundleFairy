@@ -6,6 +6,7 @@ use super::*;
 use bundle_fairy::{PlayerBlob, ShaderBlob, stage_variants};
 use bundle_fairy_shader::glsl::{Options, parse::parse, write as write_glsl};
 
+const MULTIVIEW: &str = "STEREO_MULTIVIEW_ON";
 /// Cases in each batch, since images take half a megabyte.
 const BATCH: usize = 24;
 const SIZE: usize = 128;
@@ -18,18 +19,36 @@ const ALLOWED: f32 = 0.02;
 /// Bytes given to a structured buffer, enough for the instances drawn.
 const STORAGE_WORDS: u32 = 1024;
 
-/// Variants that differ for a reason we have not found, by the start of their
-/// name. This one marches rays through a fractal, and moving its geometry by a
-/// 256th of a pixel explains only a fifth of the difference.
-const UNEXPLAINED: [&str; 1] = ["4666 Custom/FusionIsRetarded pass 0 "];
+/// Variants that differ for a known reason, by a part of their name, and in how
+/// many pixels at most.
+pub(super) type Listed = &'static [(&'static str, usize)];
+
+/// Two march rays through fractals, and one is a thin, twisted ribbon seen from
+/// its edge, with many layers in a pixel. A nudge does not change as much as the
+/// other renderer does. The translation is hardly to blame: after going to Quest
+/// and back, they look like the original again. See `render pc original`.
+pub(super) const RENDERERS_DISAGREE: Listed = &[
+    // 4666 has it too.
+    ("3976 Custom/Fractal pass 0 ", 1600),
+    (
+        "5656 All4thlulz/StarNest/2D Double Sided (ViewDir) pass 5 [",
+        1300,
+    ),
+    ("2512046672 You/SaberGuide pass 0 [INSTANCING_ON", 70),
+];
 
 pub(super) struct QuestCase {
     pub name: String,
     /// How to draw the D3D11 version.
     pub kind: Kind,
-    pub before: [Option<ShaderProgram>; 4],
+    pub before: Stages,
     pub ours: ShaderProgram,
+    /// Our version for one eye, if there is a geometry stage. Many of those
+    /// scatter things at random, which no two renderers do alike.
+    pub single: Option<ShaderProgram>,
     pub unity: Option<ShaderProgram>,
+    /// The PC version of the asset, for one eye, if `before` is not it.
+    pub original: Option<Stages>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -57,22 +76,88 @@ impl Score {
         let allowed = (self.drawn as f32 * ALLOWED) as usize;
         self.drawn > 0 && self.edges <= allowed.max(8) && self.different <= allowed
     }
+
+    /// How many pixels differ in any way.
+    pub fn pixels(&self) -> usize {
+        self.edges + self.different
+    }
+
+    /// Whether neither version drew anything.
+    fn is_blank(&self) -> bool {
+        self.drawn == 0 && self.edges == 0
+    }
+
+    pub fn is_listed(&self, name: &str, list: Listed) -> bool {
+        let mut list = list.iter();
+        list.any(|(part, most)| name.contains(part) && self.pixels() <= *most)
+    }
 }
 
-#[derive(Default)]
 pub(super) struct Scores {
-    pub seed: u64,
-    pub ours: Option<Result<Score, String>>,
+    pub ours: Result<Score, String>,
     unity: Option<Result<Score, String>>,
+    /// Ours against our version for one eye, both drawn with OpenGL.
+    single: Option<Result<Score, String>>,
+    /// The PC version against itself after [`Nudge::SettingsAndImage`]. Only if
+    /// ours differs.
+    pub nudged: Option<Score>,
 }
 
-pub fn run() -> Result<()> {
+/// What the images of a variant say.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Verdict {
+    /// Neither version draws anything.
+    Blank,
+    /// They differ, but the PC version magnifies rounding until its image is
+    /// arbitrary: it also changes when its own settings move a little. Unity's
+    /// Quest version differs too, if there is one.
+    Unstable,
+    /// They match, or differ for another reason.
+    Clear,
+}
+
+impl Scores {
+    /// Whether an eye does not look like the version for one eye.
+    pub fn eye_differs(&self) -> bool {
+        let good = |score: &Result<Score, _>| matches!(score, Ok(s) if s.matches() || s.is_blank());
+        self.single.as_ref().is_some_and(|single| !good(single))
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        let Ok(ours) = &self.ours else {
+            return Verdict::Clear;
+        };
+        if self.eye_differs() {
+            return Verdict::Clear;
+        }
+        let nudged = self.nudged.as_ref().map_or(0, Score::pixels);
+        let unity = self.unity.as_ref().and_then(|unity| unity.as_ref().ok());
+        if ours.is_blank() {
+            Verdict::Blank
+        } else if !ours.matches()
+            && 2 * nudged >= ours.pixels()
+            && !unity.is_some_and(Score::matches)
+        {
+            Verdict::Unstable
+        } else {
+            Verdict::Clear
+        }
+    }
+}
+
+/// Draws the variants whose name contains `only`.
+pub fn run(only: &str) -> Result<()> {
     let root = crate::root().canonicalize()?;
     let work = root.join("target/render");
     fs::create_dir_all(&work)?;
     let direct3d = build(&root, &work)?;
     let (runner, libraries) = gles_runner(&root, &work)?;
 
+    if only.is_empty() {
+        let is_converted = |asset: &Asset| asset.has_pc_bundle() && !asset.refuses(QUEST);
+        let wanted = crate::corpus::ids(is_converted)?;
+        ensure_complete(&crate::quest::dir(), "-ours.bundle", "quest", &wanted)?;
+    }
     let mut cases = Vec::new();
     let mut seen = HashSet::new();
     let mut shadows = 0;
@@ -88,7 +173,20 @@ pub fn run() -> Result<()> {
                 .with_context(|| path.display().to_string())?;
         }
     }
+    cases.retain(|case| case.name.contains(only));
+    ensure!(!cases.is_empty(), "no variant's name contains {only:?}");
     println!("{} distinct multiview variants to draw", cases.len());
+    let mut calmed = 0;
+    for case in cases.iter_mut().filter(|case| case.single.is_some()) {
+        calmed += usize::from(calm(case)?);
+    }
+    println!("{calmed} of them drawn with calmer random numbers, in every version");
+    let texts = cases.iter().flat_map(|case| {
+        let texts = [Some(&case.ours), case.single.as_ref()];
+        texts.into_iter().flatten().map(|text| (&*case.name, text))
+    });
+    let valid = validate(texts, &work.join("quest-texts"))?;
+    println!("{valid} texts with a geometry stage are valid OpenGL ES 3.2, linked");
     println!("{shadows} left out, because we drop their shadows on purpose");
 
     let tools = Tools {
@@ -97,56 +195,11 @@ pub fn run() -> Result<()> {
         runner: &runner,
         libraries: &libraries,
     };
-    let mut results: BTreeMap<usize, Scores> = BTreeMap::new();
-    let mut left: Vec<usize> = (0..cases.len()).collect();
-    for seed in 0..SEEDS {
-        for (index, scores) in tools.draw_all(&cases, &left, seed)? {
-            results.insert(index, scores);
-        }
-        left.retain(|index| {
-            let ours = results.get(index).and_then(|scores| scores.ours.as_ref());
-            matches!(ours, Some(Ok(score)) if score.drawn == 0)
-        });
-        if left.is_empty() {
-            break;
-        }
-    }
-    // A shader can magnify rounding until its image is arbitrary. Such a shader
-    // also changes when its own settings move a little.
-    let mut unstable = BTreeSet::new();
-    let different: Vec<_> = results
-        .iter()
-        .filter_map(|(index, scores)| match &scores.ours {
-            Some(Ok(score)) if score.drawn > 0 && !score.matches() => {
-                Some((*index, score, scores.seed))
-            }
-            _ => None,
-        })
-        .collect();
-    let chosen: Vec<_> = different
-        .iter()
-        .map(|(index, _, seed)| (&cases[*index], *seed))
-        .collect();
-    for ((index, score, _), nudged) in different.iter().zip(tools.nudge(&chosen)?) {
-        println!(
-            "{}: {} pixels differ; {} when the D3D11 version is drawn with nudged settings",
-            cases[*index].name,
-            score.different + score.edges,
-            nudged.different + nudged.edges
-        );
-        if 2 * (nudged.different + nudged.edges) >= score.different + score.edges {
-            unstable.insert(*index);
-        }
-    }
-    report(&cases, &results, &unstable)
+    report(&cases, &tools.judge(&cases)?)
 }
 
-fn report(
-    cases: &[QuestCase],
-    results: &BTreeMap<usize, Scores>,
-    unstable: &BTreeSet<usize>,
-) -> Result<()> {
-    let describe = |score: &Option<Result<Score, String>>| match score {
+fn report(cases: &[QuestCase], results: &BTreeMap<usize, Scores>) -> Result<()> {
+    let describe = |score: Option<&Result<Score, String>>| match score {
         None => "none".to_owned(),
         Some(Err(error)) => format!("failed: {error}"),
         Some(Ok(score)) => format!(
@@ -155,68 +208,35 @@ fn report(
         ),
     };
     let good =
-        |score: &Option<Result<Score, String>>| matches!(score, Some(Ok(score)) if score.matches());
+        |score: Option<&Result<Score, String>>| matches!(score, Some(Ok(score)) if score.matches());
     let (mut matched, mut both, mut unity_only, mut neither, mut alone) = (0, 0, 0, 0, 0);
-    let (mut blank, mut shaky, mut same, mut unexplained) = (0, 0, 0, 0);
+    let (mut blank, mut shaky, mut listed, mut split) = (0, 0, 0, 0);
     for (index, case) in cases.iter().enumerate() {
         let scores = results.get(&index).context("no result")?;
-        if matches!(&scores.ours, Some(Ok(score)) if score.drawn == 0) {
-            blank += 1;
-            println!("{}: drew nothing", case.name);
-            continue;
-        }
-        match (good(&scores.ours), good(&scores.unity), &scores.unity) {
-            (true, true, _) => both += 1,
-            (true, false, None) => matched += 1,
-            (true, false, Some(_)) => {
-                alone += 1;
-                println!(
-                    "{}: only Unity's differs: {}",
-                    case.name,
-                    describe(&scores.unity)
-                );
-            }
-            (false, _, _) if unstable.contains(&index) => {
-                shaky += 1;
-                println!(
-                    "{}: unstable, as the D3D11 version is: {}",
-                    case.name,
-                    describe(&scores.ours)
-                );
-            }
-            (false, false, Some(Ok(unity)))
-                if matches!(&scores.ours, Some(Ok(ours))
-                    if ours.different <= unity.different && ours.edges <= unity.edges) =>
-            {
-                same += 1;
-                println!(
-                    "{}: differs, but no more than Unity's: {}; Unity's: {}",
-                    case.name,
-                    describe(&scores.ours),
-                    describe(&scores.unity)
-                );
-            }
-            (false, true, _) => {
-                unity_only += 1;
-                println!(
-                    "{}: ONLY OURS DIFFERS: {}",
-                    case.name,
-                    describe(&scores.ours)
-                );
-            }
-            _ if UNEXPLAINED.iter().any(|name| case.name.starts_with(name)) => {
-                unexplained += 1;
-                println!("{}: unexplained: {}", case.name, describe(&scores.ours));
-            }
-            (false, false, _) => {
-                neither += 1;
-                println!(
-                    "{}: differs: {}; Unity's: {}",
-                    case.name,
-                    describe(&scores.ours),
-                    describe(&scores.unity)
-                );
-            }
+        let (ours, unity) = (Some(&scores.ours), scores.unity.as_ref());
+        let is_listed = |score: &Score| score.is_listed(&case.name, RENDERERS_DISAGREE);
+        let (count, what) = match (good(ours), good(unity), scores.verdict()) {
+            _ if scores.eye_differs() => (&mut split, "NOT LIKE OUR VERSION FOR ONE EYE"),
+            (true, true, _) => (&mut both, ""),
+            (true, false, _) if unity.is_none() => (&mut matched, ""),
+            (true, false, _) => (&mut alone, "only Unity's differs"),
+            (false, _, Verdict::Blank) => (&mut blank, "drew nothing"),
+            (false, _, Verdict::Unstable) => (&mut shaky, "unstable, as the D3D11 version is"),
+            (false, true, _) => (&mut unity_only, "ONLY OURS DIFFERS"),
+            _ if scores.ours.as_ref().is_ok_and(is_listed) => (&mut listed, "as expected"),
+            _ => (&mut neither, "DIFFERS"),
+        };
+        *count += 1;
+        if !what.is_empty() {
+            println!(
+                "{}: {what}: {}; Unity's: {}; our version for one eye: {}; {} pixels differ when \
+                 the D3D11 version is nudged",
+                case.name,
+                describe(ours),
+                describe(unity),
+                describe(scores.single.as_ref()),
+                scores.nudged.as_ref().map_or(0, Score::pixels)
+            );
         }
     }
     println!(
@@ -227,15 +247,23 @@ fn report(
     println!("  {both} where Unity's Quest version does too");
     println!("  {alone} where Unity's Quest version does not");
     println!("  {matched} with no Quest version by Unity");
-    println!("{same} differ, but no more than Unity's Quest version does");
     println!(
         "{shaky} differ, but so does the D3D11 version from itself with barely changed settings"
     );
-    println!("{unexplained} differ for an unknown reason, and are listed in the code");
+    println!("{listed} differ for a reason given in the code");
     println!(
         "{unity_only} differ where Unity's matches, {neither} differ otherwise, {blank} drew nothing"
     );
-    ensure!(unity_only + neither == 0, "some variants differ");
+    let staged = results.values().filter(|scores| scores.single.is_some());
+    println!(
+        "{} of {} with a geometry stage look like our version for one eye, in both eyes",
+        staged
+            .clone()
+            .filter(|scores| !scores.eye_differs())
+            .count(),
+        staged.count()
+    );
+    ensure!(unity_only + neither + split == 0, "some variants differ");
     Ok(())
 }
 
@@ -254,7 +282,7 @@ fn collect_quest(
     let after = shaders(&fs::read(ours)?)?;
     let unity = match fs::read(other("unity")) {
         Ok(bytes) => shaders(&bytes)?,
-        Err(_) => HashMap::new(),
+        Err(_) => BTreeMap::new(),
     };
     for (path_id, old) in &before {
         let new = after.get(path_id).context("shader is missing")?;
@@ -266,11 +294,8 @@ fn collect_quest(
         let unity_programs = unity
             .map(|shader| ShaderBlob::read_player(shader, 9, &limits))
             .transpose()?;
-        for (index, (old, new)) in passes(old)?.into_iter().zip(passes(new)?).enumerate() {
-            let vertices = by_keywords(old, "progVertex", &old_programs)?;
-            let fragments = by_keywords(old, "progFragment", &old_programs)?;
-            let hulls = by_keywords(old, "progHull", &old_programs)?;
-            let domains = by_keywords(old, "progDomain", &old_programs)?;
+        for (index, (old, new)) in paired_passes(old, new)?.into_iter().enumerate() {
+            let variants = all_stages(old, &old_programs)?;
             let theirs = match (unity, &unity_programs) {
                 (Some(shader), Some(programs)) => {
                     let pass = passes(shader)?.get(index).copied().context("no pass")?;
@@ -278,34 +303,39 @@ fn collect_quest(
                 }
                 _ => BTreeMap::new(),
             };
-            for (keywords, program) in by_keywords(new, "progVertex", &new_programs)? {
-                if !keywords.contains("STEREO_MULTIVIEW_ON") {
-                    continue;
+            let made = by_keywords(new, "progVertex", &new_programs)?;
+            // On PC, Unity picks a program for each stage by itself. So also start
+            // from what can run there, to notice a variant that we did not make.
+            let [vertices, .., fragments] = variants
+                .each_ref()
+                .map(|stage| stage.keys().cloned().collect());
+            let mut wanted = combinations(&vertices, &fragments);
+            for keywords in made.keys() {
+                let mut plain = keywords.clone();
+                if plain.remove(MULTIVIEW) {
+                    wanted.insert(plain);
                 }
-                if keywords.contains("SHADOWS_SCREEN") {
+            }
+            for plain in wanted {
+                if plain.contains("SHADOWS_SCREEN") {
                     *shadows += 1;
                     continue;
                 }
-                let mut plain = keywords.clone();
-                plain.remove("STEREO_MULTIVIEW_ON");
-                let vertex = vertices.get(&plain).context("no such PC variant")?;
-                let fragment = closest(&fragments, &plain).context("no PC fragment variant")?;
-                let hull = closest(&hulls, &plain);
-                let domain = closest(&domains, &plain);
-                ensure!(
-                    hulls.is_empty() || hull.is_some() && domain.is_some(),
-                    "no PC tessellation variant"
-                );
+                let mut keywords = plain.clone();
+                keywords.insert(MULTIVIEW.into());
+                let program = closest(&made, &keywords)
+                    .filter(|program| program.has_keyword(MULTIVIEW))
+                    .with_context(|| format!("{name}: no Quest variant for {plain:?}"))?;
+                let before = programs_for(&variants, &plain)?;
                 let theirs = theirs.get(&keywords).cloned();
+                let mut single = None;
+                if std::str::from_utf8(&program.code)?.contains(GEOMETRY) {
+                    let mono = closest(&made, &plain).cloned();
+                    single = Some(mono.with_context(|| format!("{name}: only for both eyes"))?);
+                }
                 let mut hash = Vec::new();
-                for part in [
-                    Some(vertex),
-                    hull,
-                    domain,
-                    Some(fragment),
-                    Some(&program),
-                    theirs.as_ref(),
-                ] {
+                let parts = before.iter().map(Option::as_ref);
+                for part in parts.chain([Some(program), theirs.as_ref()]) {
                     hash.extend(Md5::digest(part.map_or(&[][..], |part| &part.code)));
                 }
                 if seen.insert(hash) {
@@ -313,14 +343,11 @@ fn collect_quest(
                     cases.push(QuestCase {
                         kind: Kind::Eyes,
                         name: format!("{id} {name} pass {index} [{}]", words.join(" ")),
-                        before: [
-                            Some(vertex.clone()),
-                            hull.cloned(),
-                            domain.cloned(),
-                            Some(fragment.clone()),
-                        ],
-                        ours: program,
+                        before,
+                        ours: program.clone(),
+                        single,
                         unity: theirs,
+                        original: None,
                     });
                 }
             }
@@ -329,11 +356,62 @@ fn collect_quest(
     Ok(())
 }
 
-pub(super) fn by_keywords(
-    pass: &Value,
-    stage: &str,
-    programs: &PlayerBlob,
-) -> Result<BTreeMap<BTreeSet<String>, ShaderProgram>> {
+/// The keywords of every vertex and fragment variant for one eye that can run
+/// together on PC, which are those that agree on the keywords both stages have.
+fn combinations(
+    vertices: &BTreeSet<BTreeSet<String>>,
+    fragments: &BTreeSet<BTreeSet<String>>,
+) -> BTreeSet<BTreeSet<String>> {
+    const STEREO: [&str; 2] = ["UNITY_SINGLE_PASS_STEREO", "STEREO_INSTANCING_ON"];
+    let mono = |words: &&BTreeSet<String>| STEREO.iter().all(|word| !words.contains(*word));
+    let known: BTreeSet<_> = fragments.iter().flatten().collect();
+    let shared: BTreeSet<_> = vertices.iter().flatten().cloned().collect();
+    let shared: BTreeSet<_> = shared
+        .into_iter()
+        .filter(|word| known.contains(word))
+        .collect();
+    let mut found = BTreeSet::new();
+    for vertex in vertices.iter().filter(mono) {
+        for fragment in fragments.iter().filter(mono) {
+            if vertex & &shared == fragment & &shared {
+                found.insert(vertex | fragment);
+            }
+        }
+    }
+    found
+}
+
+/// The variants of one stage.
+type Variants<T = ShaderProgram> = BTreeMap<BTreeSet<String>, T>;
+
+/// The variants of each of [`STAGES`].
+pub(super) fn all_stages(pass: &Value, programs: &PlayerBlob) -> Result<[Variants; 5]> {
+    let mut found: [Variants; 5] = Default::default();
+    for (found, stage) in found.iter_mut().zip(STAGES) {
+        *found = by_keywords(pass, stage, programs)?;
+    }
+    Ok(found)
+}
+
+/// The programs that Direct3D uses for some keywords.
+pub(super) fn programs_for<T: Clone>(
+    variants: &[Variants<T>; 5],
+    keywords: &BTreeSet<String>,
+) -> Result<[Option<T>; 5]> {
+    let found = variants
+        .each_ref()
+        .map(|stage| closest(stage, keywords).cloned());
+    for (stage, name) in STAGES.iter().enumerate() {
+        let is_needed = matches!(stage, 0 | PIXEL) || !variants[stage].is_empty();
+        ensure!(
+            found[stage].is_some() || !is_needed,
+            "no {name} variant on PC for {keywords:?}"
+        );
+    }
+    Ok(found)
+}
+
+pub(super) fn by_keywords(pass: &Value, stage: &str, programs: &PlayerBlob) -> Result<Variants> {
     let mut found = BTreeMap::new();
     for item in stage_variants(pass, stage)? {
         let program = programs.resolve(pass, stage, &item)?;
@@ -344,10 +422,7 @@ pub(super) fn by_keywords(
     Ok(found)
 }
 
-pub(super) fn closest<'a>(
-    variants: &'a BTreeMap<BTreeSet<String>, ShaderProgram>,
-    keywords: &BTreeSet<String>,
-) -> Option<&'a ShaderProgram> {
+fn closest<'a, T>(variants: &'a Variants<T>, keywords: &BTreeSet<String>) -> Option<&'a T> {
     variants
         .iter()
         .filter(|(words, _)| words.is_subset(keywords))
@@ -365,65 +440,153 @@ pub(super) struct Tools<'a> {
 }
 
 impl Tools<'_> {
-    pub fn draw_all(
+    /// Draws every case, and again with other settings while that says nothing.
+    pub fn judge(&self, cases: &[QuestCase]) -> Result<BTreeMap<usize, Scores>> {
+        let mut found: BTreeMap<usize, Scores> = BTreeMap::new();
+        let mut left: Vec<usize> = (0..cases.len()).collect();
+        for seed in 0..SEEDS {
+            let mut drawn: BTreeMap<_, _> =
+                self.draw_all(cases, &left, seed)?.into_iter().collect();
+            let differs = |scores: &Scores| scores.ours.as_ref().is_ok_and(|s| !s.matches());
+            let different = drawn.iter().filter(|(_, scores)| differs(scores));
+            let different: Vec<_> = different.map(|(index, _)| *index).collect();
+            for (index, nudged) in self.nudge(cases, &different, seed)? {
+                drawn.get_mut(&index).context("not drawn")?.nudged = Some(nudged);
+            }
+            for (index, scores) in drawn {
+                let old = found.get(&index);
+                if old.is_none_or(|old| old.verdict() < scores.verdict()) {
+                    found.insert(index, scores);
+                }
+            }
+            left.retain(|index| found[index].verdict() != Verdict::Clear);
+            if left.is_empty() {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    fn draw_all(
         &self,
         cases: &[QuestCase],
         chosen: &[usize],
         seed: u64,
     ) -> Result<Vec<(usize, Scores)>> {
-        let batches: Vec<_> = chosen.chunks(BATCH).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let workers: Vec<_> = (0..WORKERS)
-                .map(|worker| {
-                    let (batches, next) = (&batches, &next);
-                    scope.spawn(move || {
-                        let mut all = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(batch) = batches.get(index) else {
-                                return Ok::<_, anyhow::Error>(all);
-                            };
-                            all.extend(self.draw(cases, batch, seed, worker)?);
-                        }
-                    })
-                })
-                .collect();
-            let mut all = Vec::new();
-            for worker in workers {
-                match worker.join() {
-                    Ok(results) => all.extend(results?),
-                    Err(_) => bail!("a render worker panicked"),
-                }
-            }
-            Ok(all)
+        in_batches(chosen, BATCH, |batch, worker| {
+            self.draw(cases, batch, seed, worker)
         })
     }
 
-    /// Compares the D3D11 version of each case with itself after moving its
-    /// settings a little.
-    pub fn nudge(&self, cases: &[(&QuestCase, u64)]) -> Result<Vec<Score>> {
+    /// Compares GLES programs with what they became.
+    fn draw_glsl(
+        &self,
+        cases: &[GlslCase],
+        batch: &[usize],
+        seed: u64,
+        worker: usize,
+    ) -> Result<Vec<(usize, Result<Score, String>)>> {
+        let dir = self.work.join(worker.to_string());
+        empty(&dir)?;
+        let path = |index: usize, kind: &str| dir.join(format!("{index}-{kind}"));
+        let mut draws = Draws::default();
+        for &index in batch {
+            let case = &cases[index];
+            for (kind, program) in [("original", &case.original), ("rewritten", &case.rewritten)] {
+                gles_draws(
+                    &mut draws,
+                    case.kind,
+                    program,
+                    &path(index, kind),
+                    (seed, false),
+                )?;
+            }
+        }
+        let log = self.run_gles(&dir, &draws)?;
+        let score = |&index: &usize| {
+            let read = |kind| gles_image(&path(index, kind), cases[index].kind, (&draws, &log));
+            let score = || Ok(compare(&read("original")?, &read("rewritten")?));
+            (index, score())
+        };
+        Ok(batch.iter().map(score).collect())
+    }
+
+    /// Compares the PC version of each case with itself after a nudge.
+    fn nudge(
+        &self,
+        cases: &[QuestCase],
+        chosen: &[usize],
+        seed: u64,
+    ) -> Result<Vec<(usize, Score)>> {
         let dir = self.work.join("quest-nudged");
-        fs::create_dir_all(&dir)?;
+        empty(&dir)?;
         let path = |index: usize, nudged: bool| dir.join(format!("{index}-{nudged}"));
         let mut jobs = String::new();
-        for (index, (case, seed)) in cases.iter().enumerate() {
-            for nudged in [false, true] {
-                let job = direct3d_job(case, "nudge", *seed, nudged, &path(index, nudged))?;
+        for &index in chosen {
+            let case = &cases[index];
+            // Not a translation of ours. A wrong one could excuse itself.
+            let stages = case.original.as_ref().unwrap_or(&case.before);
+            for (nudged, nudge) in [(false, Nudge::Nothing), (true, Nudge::SettingsAndImage)] {
+                let path = path(index, nudged);
+                let version = (stages, Kind::Eyes, &case.ours);
+                let job = direct3d_job(&index.to_string(), version, (seed, nudge), &path)?;
                 writeln!(jobs, "{job}")?;
             }
         }
+        if let Some((index, error)) = self.run_direct3d(&dir, &jobs, WORKERS)?.iter().next() {
+            bail!("{}, nudged: {error}", cases[index.parse::<usize>()?].name);
+        }
+        let read = |index, nudged| image(&path(index, nudged));
+        let scores = chosen
+            .iter()
+            .map(|&index| Ok((index, compare(&read(index, false)?, &read(index, true)?))));
+        scores.collect()
+    }
+
+    /// Runs jobs with Direct3D, and returns the errors by job.
+    fn run_direct3d(
+        &self,
+        dir: &Path,
+        jobs: &str,
+        worker: usize,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut errors = BTreeMap::new();
+        if jobs.is_empty() {
+            return Ok(errors);
+        }
         let (input, output) = (dir.join("jobs.jsonl"), dir.join("results.jsonl"));
         fs::write(&input, jobs)?;
-        start(self.direct3d, self.work, &input, &output, WORKERS)?;
-        (0..cases.len())
-            .map(|index| {
-                Ok(compare(
-                    &image(&path(index, false))?,
-                    &image(&path(index, true))?,
-                ))
-            })
-            .collect()
+        start(self.direct3d, self.work, &input, &output, worker)?;
+        for line in fs::read_to_string(&output)?.lines() {
+            let outcome: Outcome = serde_json::from_str(line)?;
+            if let Some(error) = outcome.error {
+                errors.insert(outcome.name, error);
+            }
+        }
+        Ok(errors)
+    }
+
+    /// Runs the draws of each backend. One that fails leaves no proper image,
+    /// and the reason is in the logs that this returns.
+    fn run_gles(&self, dir: &Path, draws: &Draws) -> Result<Draws> {
+        let mut logs = Draws::default();
+        for (index, (draws, log)) in draws.0.iter().zip(&mut logs.0).enumerate() {
+            if draws.is_empty() {
+                continue;
+            }
+            let input = dir.join(format!("draws-{index}.txt"));
+            fs::write(&input, draws)?;
+            let output = Command::new(self.runner)
+                .arg(self.libraries)
+                .args(BACKENDS[index])
+                .arg(&input)
+                .output()
+                .context("starting the GLES renderer")?;
+            let output = [output.stdout, output.stderr].concat();
+            *log = String::from_utf8_lossy(&output).into_owned();
+            fs::write(dir.join(format!("log-{index}.txt")), &*log)?;
+        }
+        Ok(logs)
     }
 
     fn draw(
@@ -434,83 +597,66 @@ impl Tools<'_> {
         worker: usize,
     ) -> Result<Vec<(usize, Scores)>> {
         let dir = self.work.join(format!("quest-{worker}"));
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        fs::create_dir_all(&dir)?;
-        let (mut jobs, mut draws) = (String::new(), String::new());
+        empty(&dir)?;
+        let (mut jobs, mut draws) = (String::new(), Draws::default());
         for index in batch {
             let case = &cases[*index];
             let path = dir.join(format!("{index}-d3d11"));
-            let job = direct3d_job(case, &index.to_string(), seed, false, &path)
+            let version = (&case.before, case.kind, &case.ours);
+            let look = (seed, Nudge::Nothing);
+            let job = direct3d_job(&index.to_string(), version, look, &path)
                 .with_context(|| case.name.clone())?;
             writeln!(jobs, "{job}")?;
             for (kind, program) in [("ours", Some(&case.ours)), ("unity", case.unity.as_ref())] {
                 if let Some(program) = program {
-                    let path = dir.join(format!("{index}-{kind}.glsl"));
-                    fs::write(&path, &program.code)?;
-                    let output = dir.join(format!("{index}-{kind}"));
-                    if case.kind != Kind::Mono {
-                        draw_text(&mut draws, program, &path, &output, seed, View::Both)?;
-                        continue;
-                    }
-                    for eye in 0..2 {
-                        let view = View::Eye(eye, Layout::Separate);
-                        let output = output.with_extension(eye.to_string());
-                        draw_text(&mut draws, program, &path, &output, seed, view)?;
-                    }
+                    let path = dir.join(format!("{index}-{kind}"));
+                    gles_draws(&mut draws, case.kind, program, &path, (seed, false))?;
+                }
+            }
+            if let Some(single) = &case.single {
+                // Here the same renderer draws both, so it may split triangles.
+                for (name, kind, program) in [
+                    ("split", case.kind, &case.ours),
+                    ("single", Kind::Mono, single),
+                ] {
+                    let path = dir.join(format!("{index}-{name}"));
+                    gles_draws(&mut draws, kind, program, &path, (seed, true))?;
                 }
             }
         }
-        let (input, output) = (dir.join("jobs.jsonl"), dir.join("results.jsonl"));
-        fs::write(&input, jobs)?;
-        start(self.direct3d, self.work, &input, &output, worker)?;
-        let mut errors = HashMap::new();
-        for line in fs::read_to_string(&output)?.lines() {
-            let outcome: Outcome = serde_json::from_str(line)?;
-            if let Some(error) = outcome.error {
-                errors.insert(outcome.name, error);
-            }
+        if let Some((index, error)) = self.run_direct3d(&dir, &jobs, worker)?.iter().next() {
+            bail!("{}: D3D11: {error}", cases[index.parse::<usize>()?].name);
         }
-        let input = dir.join("draws.txt");
-        fs::write(&input, draws)?;
-        // It fails if any draw does, which shows as a missing image below.
-        let log = Command::new(self.runner)
-            .arg(self.libraries)
-            .arg(&input)
-            .output()
-            .context("starting the GLES renderer")?;
-        fs::write(dir.join("log.txt"), [log.stdout, log.stderr].concat())?;
+        let log = self.run_gles(&dir, &draws)?;
 
         let mut results = Vec::new();
         for index in batch {
-            if let Some(error) = errors.get(&index.to_string()) {
-                bail!("{}: D3D11: {error}", cases[*index].name);
-            }
+            let case = &cases[*index];
             let expected = image(&dir.join(format!("{index}-d3d11")))?;
-            let actual = |kind: &str| {
-                let path = dir.join(format!("{index}-{kind}"));
-                if cases[*index].kind != Kind::Mono {
-                    return image(&path);
-                }
-                let eye = |eye: &str| read_image(&path.with_extension(eye), 1);
-                Ok([eye("0")?, eye("1")?].concat())
+            let read = |name: &str, kind| {
+                let path = dir.join(format!("{index}-{name}"));
+                gles_image(&path, kind, (&draws, &log))
             };
-            let score = |kind: &str| match actual(kind) {
-                Ok(actual) => Ok(compare(&expected, &actual)),
-                Err(_) => Err(format!("see {}", dir.join("log.txt").display())),
+            let score = |name: &str| Ok(compare(&expected, &read(name, case.kind)?));
+            let single = || {
+                Ok(compare(
+                    &read("single", Kind::Mono)?,
+                    &read("split", case.kind)?,
+                ))
             };
             results.push((
                 *index,
                 Scores {
-                    seed,
-                    ours: Some(score("ours")),
-                    unity: cases[*index].unity.as_ref().map(|_| score("unity")),
+                    ours: score("ours"),
+                    unity: case.unity.as_ref().map(|_| score("unity")),
+                    single: case.single.as_ref().map(|_| single()),
+                    nudged: None,
                 },
             ));
         }
         let failed = results.iter().any(|(_, scores)| {
-            matches!(scores.ours, Some(Err(_))) || matches!(scores.unity, Some(Err(_)))
+            let others = [&scores.unity, &scores.single];
+            scores.ours.is_err() || others.iter().any(|other| matches!(other, Some(Err(_))))
         });
         if failed {
             // Keep the evidence from the next batch.
@@ -524,17 +670,191 @@ impl Tools<'_> {
     }
 }
 
-/// A job for `harness/d3d11` that draws the original once for each eye.
+/// Makes an empty folder, so that no old image can pass for a new one.
+fn empty(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(fs::create_dir_all(dir)?)
+}
+
+/// What to draw with each of [`BACKENDS`], or what they said about it.
+#[derive(Default)]
+struct Draws([String; 2]);
+
+/// Options of `harness/gles`. OpenGL ES on the CPU has no geometry shaders, so
+/// they run in Apple's OpenGL 4.1.
+const BACKENDS: [&[&str]; 2] = [&[], &["--backend", "opengl"]];
+
+const GEOMETRY: &str = "#ifdef GEOMETRY";
+
+/// Adds the draws of a GLES program, whose text it saves beside the images.
+fn gles_draws(
+    draws: &mut Draws,
+    kind: Kind,
+    program: &ShaderProgram,
+    path: &Path,
+    look: (u64, bool),
+) -> Result<()> {
+    let text = path.with_extension("glsl");
+    let code = std::str::from_utf8(&program.code)?;
+    fs::write(&text, spell_out_tiny_floats(code))?;
+    let draws = &mut draws.0[usize::from(code.contains(GEOMETRY))];
+    if kind != Kind::Mono {
+        return draw_text(draws, program, &text, path, look, View::Both);
+    }
+    for eye in 0..2 {
+        let output = path.with_extension(eye.to_string());
+        let view = View::Eye(eye, Layout::Separate);
+        draw_text(draws, program, &text, &output, look, view)?;
+    }
+    Ok(())
+}
+
+/// Grass and the like scatter with `frac(sin(x) * 43758.5)`, where the last bit
+/// of `x` decides everything. No two renderers round alike, and Apple's OpenGL
+/// does not even do so twice. A smaller factor leaves the rest of the shader as
+/// it is, and lets the images be compared.
+const RANDOM: f32 = 43758.547;
+const CALM: f32 = 43.75;
+
+/// Replaces [`RANDOM`] by [`CALM`] in a program, if it has it.
+fn calm_code(code: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(start) = code.windows(4).position(|bytes| bytes == b"DXBC") else {
+        let text = std::str::from_utf8(code)?;
+        let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+        let mut out = String::with_capacity(text.len());
+        for part in text.split_inclusive(|c| !word(c)) {
+            let number = part.trim_end_matches(|c| !word(c));
+            if number.parse() == Ok(RANDOM) {
+                out.push_str(&CALM.to_string());
+                out.push_str(&part[number.len()..]);
+            } else {
+                out.push_str(part);
+            }
+        }
+        return Ok((out != text).then(|| out.into_bytes()));
+    };
+    let mut out = code.to_vec();
+    let mut found = false;
+    for word in out[start..].as_chunks_mut::<4>().0 {
+        if *word == RANDOM.to_le_bytes() {
+            *word = CALM.to_le_bytes();
+            found = true;
+        }
+    }
+    let sum = dxbc::checksum(&out[start..])?;
+    out[start + 4..start + 20].copy_from_slice(&sum);
+    Ok(found.then_some(out))
+}
+
+/// Calms every version of a case alike. Says whether there was anything to do.
+fn calm(case: &mut QuestCase) -> Result<bool> {
+    let change = |program: &mut ShaderProgram| -> Result<bool> {
+        let calmed = calm_code(&program.code)?;
+        let found = calmed.is_some();
+        program.code = calmed.unwrap_or_else(|| std::mem::take(&mut program.code));
+        Ok(found)
+    };
+    let mut before = false;
+    for program in case.before.iter_mut().flatten() {
+        before |= change(program)?;
+    }
+    let ours = change(&mut case.ours)?;
+    ensure!(ours == before, "{}: only one has random numbers", case.name);
+    for program in case.single.iter_mut().chain(&mut case.unity) {
+        change(program)?;
+    }
+    Ok(ours)
+}
+
+/// The text of each stage in a program that we wrote, with the file ending that
+/// `glslangValidator` knows it by.
+fn stage_texts(code: &str) -> Vec<(&'static str, &str)> {
+    let stages = [
+        ("VERTEX", "vert"),
+        ("HULL", "tesc"),
+        ("DOMAIN", "tese"),
+        ("GEOMETRY", "geom"),
+        ("FRAGMENT", "frag"),
+    ];
+    let start = |name: &str| Some(code.find(&format!("#ifdef {name}\n"))? + 8 + name.len());
+    let found = stages.iter().filter_map(|(name, ending)| {
+        let text = &code[start(name)?..];
+        // Up to the next stage, and without the end of this one.
+        let next = stages
+            .iter()
+            .filter_map(|(name, _)| text.find(&format!("#ifdef {name}\n")));
+        let text = &text[..next.min().unwrap_or(text.len())];
+        Some((*ending, text.rsplit_once("#endif")?.0))
+    });
+    found.collect()
+}
+
+/// Checks the texts with a geometry stage as OpenGL ES, since they are drawn
+/// with another OpenGL. Returns how many there are.
+fn validate<'a>(
+    programs: impl Iterator<Item = (&'a str, &'a ShaderProgram)>,
+    dir: &Path,
+) -> Result<usize> {
+    empty(dir)?;
+    let mut seen = HashSet::new();
+    for (name, program) in programs {
+        let code = std::str::from_utf8(&program.code)?;
+        if !code.contains(GEOMETRY) || !seen.insert(code) {
+            continue;
+        }
+        let mut command = Command::new("glslangValidator");
+        command.arg("-l");
+        for (ending, text) in stage_texts(code) {
+            let path = dir.join(format!("{}.{ending}", seen.len()));
+            fs::write(&path, text)?;
+            command.arg(path);
+        }
+        let output = command
+            .output()
+            .context("starting glslangValidator, which `brew install glslang` installs")?;
+        let said = String::from_utf8_lossy(&output.stdout);
+        ensure!(output.status.success(), "{name} is not valid: {said}");
+    }
+    Ok(seen.len())
+}
+
+/// Reads both eyes of what [`gles_draws`] drew. If that failed, says why.
+fn gles_image(
+    path: &Path,
+    kind: Kind,
+    (draws, logs): (&Draws, &Draws),
+) -> Result<Vec<[f32; 4]>, String> {
+    let read = |path: &Path, eyes| {
+        read_image(path, eyes).map_err(|_| {
+            let line = format!("output \"{}\"", path.display());
+            let reason = draws.0.iter().zip(&logs.0).find_map(|(draws, log)| {
+                let mut outputs = draws.lines().filter(|line| line.starts_with("output "));
+                let number = outputs.position(|output| output == line)? + 1;
+                let message = format!("draw {number}: ");
+                log.lines().find_map(|line| line.strip_prefix(&message))
+            });
+            reason.unwrap_or("no image").to_owned()
+        })
+    };
+    if kind != Kind::Mono {
+        return read(path, 2);
+    }
+    let eye = |eye: &str| read(&path.with_extension(eye), 1);
+    Ok([eye("0")?, eye("1")?].concat())
+}
+
+/// A job for `harness/d3d11` that draws both eyes of a D3D11 version, with the
+/// inputs that `gles` gets.
 fn direct3d_job(
-    case: &QuestCase,
     name: &str,
-    seed: u64,
-    nudged: bool,
+    (stages, kind, gles): (&Stages, Kind, &ShaderProgram),
+    (seed, nudge): (u64, Nudge),
     pixels: &Path,
 ) -> Result<serde_json::Value> {
-    let is_screen = |_: usize, _: u32, name: &str| {
-        let mut bindings = case.ours.bindings.iter();
-        bindings.any(|binding| {
+    let is_array = |program: &ShaderProgram, name: &str| {
+        program.bindings.iter().any(|binding| {
             let is_array = matches!(
                 binding.kind,
                 ShaderBindingKind::Texture { dimension: 5, .. }
@@ -542,26 +862,32 @@ fn direct3d_job(
             binding.name == name && is_array
         })
     };
+    // The textures that became arrays. Others were arrays before.
+    let is_screen = |stage: usize, _: u32, name: &str| {
+        let before = stages[stage].as_ref();
+        is_array(gles, name) && !before.is_some_and(|before| is_array(before, name))
+    };
     let eye = |eye| {
         let scene = Scene {
             view: View::Eye(eye, Layout::Separate),
             seed,
             depth: Depth::Reversed,
-            nudged,
+            nudge,
+            split: false,
         };
-        describe(&case.before, scene, true, &is_screen)
+        describe(stages, scene, true, &is_screen)
     };
-    if case.kind == Kind::Instanced {
+    if kind == Kind::Instanced {
         let scene = Scene {
             view: View::Both,
             seed,
             depth: Depth::Reversed,
-            nudged,
+            nudge,
+            split: false,
         };
-        let both = describe(&case.before, scene, true, &is_screen)?;
+        let both = describe(stages, scene, true, &is_screen)?;
         return Ok(json!({
-            "name": name, "eyes": [both, both], "stereo": both, "reversed": true,
-            "linear": true, "pixels": pixels,
+            "name": name, "both": both, "reversed": true, "linear": true, "pixels": pixels,
         }));
     }
     Ok(json!({
@@ -582,7 +908,9 @@ fn read_image(path: &Path, eyes: usize) -> Result<Vec<[f32; 4]>> {
         "image has the wrong size"
     );
     let pixels: Vec<[f32; 4]> = bytes
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|pixel| {
             std::array::from_fn(|c| {
                 f32::from_le_bytes([
@@ -652,151 +980,140 @@ struct GlslCase {
     name: String,
     original: ShaderProgram,
     rewritten: ShaderProgram,
-    multiview: bool,
+    kind: Kind,
 }
 
-pub fn run_glsl() -> Result<()> {
+/// Draws every Quest program whose name contains `only`, before and after
+/// reading and writing it.
+pub fn run_glsl(only: &str) -> Result<()> {
     let root = crate::root().canonicalize()?;
     let work = root.join("target/render/glsl");
     fs::create_dir_all(&work)?;
     let (runner, libraries) = gles_runner(&root, &work)?;
-    let programs = crate::glsl::programs()?;
-    let total = programs.len();
+    let tools = Tools {
+        work: &work,
+        direct3d: Path::new(""),
+        runner: &runner,
+        libraries: &libraries,
+    };
+    let mut programs = crate::glsl::programs()?;
+    programs.retain(|_, (name, _)| name.contains(only));
+    ensure!(!programs.is_empty(), "no program's name contains {only:?}");
+    let (total, mut refused) = (programs.len(), 0);
     let limits = Limits::default();
-    let mut cases = BTreeMap::new();
-    for (index, (_, (name, original))) in programs.into_iter().enumerate() {
-        let make = || -> Result<_> {
-            let parsed = parse(std::str::from_utf8(&original.code)?, &limits)?;
-            let options = Options {
-                multiview: parsed.multiview,
-                es31: parsed.es31,
-            };
-            let mut rewritten = original.clone();
-            rewritten.code = write_glsl(&parsed.vertex, &parsed.fragment, options)?
-                .source
-                .into_bytes();
-            Ok((rewritten, parsed.multiview))
+    let mut cases = Vec::new();
+    for (name, original) in programs.into_values() {
+        let parsed = match parse(std::str::from_utf8(&original.code)?, &limits) {
+            Ok(parsed) => parsed,
+            Err(error) if crate::glsl::refusal(&error.to_string()).is_some() => {
+                refused += 1;
+                continue;
+            }
+            Err(error) => return Err(error).context(name),
         };
-        match make() {
-            Ok((rewritten, multiview)) => {
-                cases.insert(
-                    index,
-                    GlslCase {
-                        name,
-                        original,
-                        rewritten,
-                        multiview,
-                    },
-                );
-            }
-            Err(error) => eprintln!("{index} {name}: {error}"),
-        }
-    }
-    println!("{} of {total} distinct programs prepared", cases.len());
-    let mut scores = BTreeMap::new();
-    let mut retry: Vec<_> = cases.keys().copied().collect();
-    for seed in 0..SEEDS {
-        if retry.is_empty() {
-            break;
-        }
-        let mut config = String::new();
-        for index in &retry {
-            let case = &cases[index];
-            let views: &[View] = if case.multiview {
-                &[View::Both]
+        let options = Options {
+            multiview: parsed.multiview,
+            es31: parsed.es31,
+        };
+        let written = write_glsl(&parsed.vertex, &parsed.fragment, options);
+        let mut rewritten = original.clone();
+        rewritten.code = written.with_context(|| name.clone())?.source.into_bytes();
+        cases.push(GlslCase {
+            name,
+            original,
+            rewritten,
+            kind: if parsed.multiview {
+                Kind::Eyes
             } else {
-                &[
-                    View::Eye(0, Layout::Separate),
-                    View::Eye(1, Layout::Separate),
-                ]
-            };
-            for (kind, shader) in [("original", &case.original), ("rewritten", &case.rewritten)] {
-                let path = work.join(format!("{index}-{kind}.glsl"));
-                fs::write(&path, &shader.code)?;
-                for (eye, view) in views.iter().enumerate() {
-                    let output = work.join(format!("{index}-{kind}-{eye}"));
-                    if output.exists() {
-                        fs::remove_file(&output)?;
-                    }
-                    draw_text(&mut config, shader, &path, &output, seed, *view)?;
-                }
-            }
-        }
-        let config_path = work.join("draws.txt");
-        fs::write(&config_path, config)?;
-        let log = Command::new(&runner)
-            .arg(&libraries)
-            .arg("--backend")
-            .arg("vulkan")
-            .arg(&config_path)
-            .output()
-            .context("starting the GLES renderer")?;
-        fs::write(
-            work.join(format!("log-{seed}.txt")),
-            [log.stdout, log.stderr].concat(),
-        )?;
-        for index in &retry {
-            scores.insert(*index, glsl_scores(&work, *index, cases[index].multiview));
-        }
-        retry.retain(|index| matches!(&scores[index], Ok(eyes) if eyes.iter().all(|eye| eye.drawn == 0 && eye.edges == 0)));
-    }
-    let (mut matches, mut blank, mut errors, mut different) = (0, 0, 0, 0);
-    for (index, result) in scores {
-        let name = &cases[&index].name;
-        match result {
-            Ok(eyes) if eyes.iter().all(|eye| eye.drawn == 0 && eye.edges == 0) => {
-                blank += 1;
-                println!("{index} {name}: both eyes clear");
-            }
-            Ok(eyes)
-                if eyes
-                    .iter()
-                    .all(|eye| eye.matches() || (eye.drawn == 0 && eye.edges == 0)) =>
-            {
-                matches += 1
-            }
-            Ok(eyes) => {
-                different += 1;
-                for (eye, score) in eyes.iter().enumerate() {
-                    println!(
-                        "{index} {name} eye {eye}: {} drawn, {} coverage differences, {} color differences, {:.3} largest",
-                        score.drawn, score.edges, score.different, score.largest
-                    );
-                }
-            }
-            Err(error) => {
-                errors += 1;
-                eprintln!("{index} {name}: {error:#}");
-            }
-        }
+                Kind::Mono
+            },
+        });
     }
     println!(
-        "{matches} of {total} match, {blank} clear in both eyes, {different} differ, {errors} draw errors"
+        "{total} distinct programs, and {refused} of them left out because we cannot read them"
     );
-    ensure!(matches + blank == total, "GLSL render comparison failed");
+    let mut scores = BTreeMap::new();
+    let mut left: Vec<_> = (0..cases.len()).collect();
+    for seed in 0..SEEDS {
+        scores.extend(in_batches(&left, BATCH, |batch, worker| {
+            tools.draw_glsl(&cases, batch, seed, worker)
+        })?);
+        left.retain(|index| scores[index].as_ref().is_ok_and(Score::is_blank));
+        if left.is_empty() {
+            break;
+        }
+    }
+    let (mut matches, mut blank, mut different, mut failed) = (0, 0, 0, 0);
+    for (index, score) in &scores {
+        let name = &cases[*index].name;
+        match score {
+            Ok(score) if score.is_blank() => {
+                blank += 1;
+                println!("{name}: drew nothing");
+            }
+            Ok(score) if score.matches() => matches += 1,
+            Ok(score) => {
+                different += 1;
+                println!(
+                    "{name}: {} of {} pixels differ, by up to {:.3}, {} at edges",
+                    score.different, score.drawn, score.largest, score.edges
+                );
+            }
+            Err(error) => {
+                failed += 1;
+                println!("{name}: {error}");
+            }
+        }
+    }
+    println!("{matches} match, {blank} drew nothing, {different} differ, {failed} failed");
+    ensure!(
+        different + failed == 0,
+        "{different} programs differ, and {failed} could not be drawn"
+    );
     Ok(())
 }
 
-fn glsl_scores(work: &Path, index: usize, multiview: bool) -> Result<[Score; 2]> {
-    let read = |kind, eye| {
-        let path = work.join(format!("{index}-{kind}-{eye}"));
-        read_image(&path, if multiview { 2 } else { 1 })
-            .with_context(|| format!("{}", path.display()))
-    };
-    let (original, actual) = (read("original", 0)?, read("rewritten", 0)?);
-    if multiview {
-        let (left_original, right_original) = original.split_at(SIZE * SIZE);
-        let (left_actual, right_actual) = actual.split_at(SIZE * SIZE);
-        Ok([
-            compare(left_original, left_actual),
-            compare(right_original, right_actual),
-        ])
-    } else {
-        Ok([
-            compare(&original, &actual),
-            compare(&read("original", 1)?, &read("rewritten", 1)?),
-        ])
+/// Unity keeps integers in float variables, so it writes 1 as `1.40129846e-45`.
+/// ANGLE reads that as 0, and then loops that count this way never end.
+fn spell_out_tiny_floats(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(first) = rest.chars().next() {
+        // Take a whole word, or a number with its exponent.
+        let is_number = first.is_ascii_digit() || first == '.';
+        let mut before = first;
+        let is_over = |c: char| {
+            let is_sign = matches!(c, '+' | '-') && matches!(before, 'e' | 'E');
+            before = c;
+            let is_word = c.is_ascii_alphanumeric() || c == '_';
+            !(is_word || is_number && (c == '.' || is_sign))
+        };
+        let end = rest.find(is_over).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end.max(first.len_utf8()));
+        match word.parse::<f32>() {
+            Ok(value) if is_number && value.is_subnormal() => {
+                out.push_str(&format!("uintBitsToFloat({}u)", value.to_bits()));
+            }
+            _ => out.push_str(word),
+        }
+        rest = after;
     }
+    out
+}
+
+/// The type of value to give a uniform, if the program declares it. Unity's
+/// records do not always tell signed integers from others.
+fn uniform_type(source: &str, name: &str) -> Option<&'static str> {
+    source.lines().find_map(|line| {
+        let mut words = line.trim_end_matches(';').split_whitespace().rev();
+        let is_it = words.next()?.split('[').next() == Some(name);
+        let kind = words.next()?;
+        (is_it && words.any(|word| word == "uniform")).then(|| match kind.chars().next() {
+            Some('u') => "uint",
+            Some('i' | 'b') => "int",
+            _ => "float",
+        })
+    })
 }
 
 /// Describes a draw for `harness/gles`, whose source documents the format.
@@ -805,14 +1122,15 @@ fn draw_text(
     program: &ShaderProgram,
     path: &Path,
     output: &Path,
-    seed: u64,
+    (seed, split): (u64, bool),
     view: View,
 ) -> Result<()> {
     let scene = Scene {
         view,
         seed,
         depth: Depth::Gl,
-        nudged: false,
+        nudge: Nudge::Nothing,
+        split,
     };
     let source = std::str::from_utf8(&program.code)?;
     writeln!(out, "draw\nprogram \"{}\"", path.display())?;
@@ -836,14 +1154,8 @@ fn draw_text(
     for name in declared.collect::<BTreeSet<_>>() {
         let semantic = name.trim_start_matches("in_");
         let letters = semantic.trim_end_matches(|c: char| c.is_ascii_digit());
-        let index: usize = semantic[letters.len()..].parse().unwrap_or(0);
-        let attribute = match letters {
-            "POSITION" => 0,
-            "NORMAL" => 1,
-            "TANGENT" => 2,
-            "COLOR" => 3,
-            _ => 4 + index.min(7),
-        };
+        let index = semantic[letters.len()..].parse().unwrap_or(0);
+        let attribute = vertex_attribute(letters, index) as usize;
         write!(out, "attr {name} {}", vertices.len())?;
         for vertex in &vertices {
             for value in vertex[attribute.min(4)] {
@@ -876,18 +1188,20 @@ fn draw_text(
                 0 => ("", 1),
                 _ => ("hlslcc_mtx4x4", 4),
             };
-            let kind = if item.component == 0 { "float" } else { "int" };
+            let name = format!("{prefix}{}", item.name);
+            let Some(kind) = uniform_type(source, &name) else {
+                continue;
+            };
             let elements = item.array_size.max(1);
             write!(
                 out,
-                "uniform {prefix}{} {kind} {} {}",
-                item.name,
+                "uniform {name} {kind} {} {}",
                 item.columns,
                 elements * rows
             )?;
             for element in 0..elements {
-                for word in values(item, element as usize, scene).chunks_exact(4) {
-                    let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                for word in values(item, element as usize, scene).as_chunks::<4>().0 {
+                    let word = u32::from_le_bytes(*word);
                     write!(out, " {word:08x}")?;
                 }
             }
@@ -972,4 +1286,206 @@ fn hex(data: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers_written_as_tiny_floats_are_spelled_out() {
+        let code = "x1 = 1.40129846e-45; y = vec2(-2.80259693e-45, 1.5e-5); z.x = 0.0 + 4e-2;";
+        let expected = "x1 = uintBitsToFloat(1u); y = vec2(-uintBitsToFloat(2u), 1.5e-5); \
+                        z.x = 0.0 + 4e-2;";
+        assert_eq!(spell_out_tiny_floats(code), expected);
+        let name = "f(u_xlat1.x, x2e-45, 16u, 0x1e-4)";
+        assert_eq!(spell_out_tiny_floats(name), name);
+    }
+
+    fn score(drawn: usize, edges: usize, different: usize) -> Score {
+        Score {
+            drawn,
+            edges,
+            different,
+            largest: 1.0,
+        }
+    }
+
+    #[test]
+    fn only_the_original_can_show_that_a_variant_is_unstable() {
+        let verdict = |ours: Score, unity: Option<Score>, nudged: Option<Score>| {
+            let scores = Scores {
+                ours: Ok(ours),
+                unity: unity.map(Ok),
+                single: None,
+                nudged,
+            };
+            scores.verdict()
+        };
+        let matching = || score(8000, 5, 20);
+        assert_eq!(verdict(matching(), None, None), Verdict::Clear);
+        let differs = || score(8000, 5, 995);
+        let shaky = || Some(score(8000, 0, 500));
+        assert_eq!(verdict(differs(), None, shaky()), Verdict::Unstable);
+        assert_eq!(
+            verdict(differs(), Some(differs()), shaky()),
+            Verdict::Unstable
+        );
+        // Unity's version shows that it can be done.
+        assert_eq!(
+            verdict(differs(), Some(matching()), shaky()),
+            Verdict::Clear
+        );
+        let steady = || Some(score(8000, 0, 499));
+        assert_eq!(verdict(differs(), None, steady()), Verdict::Clear);
+        let nothing = || score(0, 0, 0);
+        assert_eq!(verdict(nothing(), None, Some(nothing())), Verdict::Blank);
+        // Only ours drew something, and no other settings can excuse that.
+        assert_eq!(
+            verdict(score(0, 900, 0), None, Some(nothing())),
+            Verdict::Clear
+        );
+    }
+
+    #[test]
+    fn a_listed_variant_may_not_get_worse() {
+        const LIST: Listed = &[("3976 Custom/Fractal pass 0 ", 1600)];
+        let name = "spi 3976 Custom/Fractal pass 0 []";
+        assert!(score(8898, 5, 1595).is_listed(name, LIST));
+        assert!(!score(8898, 6, 1595).is_listed(name, LIST));
+        assert!(!score(8898, 5, 1595).is_listed("4666 Custom/Fractal pass 0 []", LIST));
+    }
+
+    #[test]
+    fn an_eye_unlike_the_version_for_one_eye_is_never_excused() {
+        let verdict = |single: Result<Score, String>| {
+            let scores = Scores {
+                ours: Ok(score(8000, 5, 995)),
+                unity: None,
+                single: Some(single),
+                nudged: Some(score(8000, 0, 5000)),
+            };
+            (scores.eye_differs(), scores.verdict())
+        };
+        assert_eq!(verdict(Ok(score(8000, 5, 20))), (false, Verdict::Unstable));
+        assert_eq!(verdict(Ok(score(8000, 5, 995))), (true, Verdict::Clear));
+        assert_eq!(verdict(Err("no image".into())), (true, Verdict::Clear));
+    }
+
+    #[test]
+    fn random_numbers_are_calmed_in_bytecode_and_text() {
+        let blob = |factor: f32| {
+            let data = [&[7; 4][..], &factor.to_le_bytes(), &[1; 5]].concat();
+            let chunk = dxbc::Chunk {
+                tag: *b"SHEX",
+                data: &data,
+            };
+            dxbc::build(&[chunk]).unwrap()
+        };
+        // Unity's prefix need not end at a multiple of four bytes.
+        let program = |factor| [&[9; 38][..], &blob(factor)].concat();
+        let calmed = |code: &[u8]| calm_code(code).unwrap();
+        assert_eq!(calmed(&program(RANDOM)), Some(program(CALM)));
+        assert_eq!(calmed(&program(2.0)), None);
+        assert_eq!(
+            calmed(b"a = (b * 43758.547);\nc = 143758.547;"),
+            Some(b"a = (b * 43.75);\nc = 143758.547;".to_vec())
+        );
+        assert_eq!(calmed(b"a = (b * 4.0);"), None);
+    }
+
+    #[test]
+    fn stages_are_told_apart() {
+        let code = "#ifdef VERTEX\n#version 310 es\n#if A\n#endif\nv\n#endif\n\
+                    #ifdef FRAGMENT\nf\n\n#endif\n#ifdef GEOMETRY\ng\n#endif\n";
+        assert_eq!(
+            stage_texts(code),
+            [
+                ("vert", "#version 310 es\n#if A\n#endif\nv\n"),
+                ("geom", "g\n"),
+                ("frag", "f\n\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_image_is_explained_by_the_log_of_its_own_draw() {
+        let dir = Path::new("/nowhere");
+        let draw = |name| format!("draw\noutput \"{}\"\nend\n", dir.join(name).display());
+        let draws = Draws([
+            ["7-ours.0", "7-ours.1", "8-ours"].map(draw).concat(),
+            draw("6-ours"),
+        ]);
+        let logs = Draws([
+            "draw 1 mode=single_eye\ndraw 1: no link\ndraw 3 mode=emulated\ndraw 3: no buffer\n"
+                .into(),
+            "draw 1 mode=layered_geometry\ndraw 1: no layer\n".into(),
+        ]);
+        let error =
+            |name: &str, kind| gles_image(&dir.join(name), kind, (&draws, &logs)).unwrap_err();
+        assert_eq!(error("6-ours", Kind::Eyes), "no layer");
+        assert_eq!(error("7-ours", Kind::Mono), "no link");
+        assert_eq!(error("8-ours", Kind::Eyes), "no buffer");
+        assert_eq!(error("9-ours", Kind::Eyes), "no image");
+    }
+
+    #[test]
+    fn uniforms_get_values_of_their_declared_type() {
+        let source = "uniform \tvec4 _Color;\nuniform \tuint _Rows;\nuniform int _RowsY;\n\
+                      uniform highp uvec4 _Masks[3];\nuniform mediump ivec2 _Size;";
+        assert_eq!(uniform_type(source, "_Color"), Some("float"));
+        assert_eq!(uniform_type(source, "_Rows"), Some("uint"));
+        assert_eq!(uniform_type(source, "_RowsY"), Some("int"));
+        assert_eq!(uniform_type(source, "_Masks"), Some("uint"));
+        assert_eq!(uniform_type(source, "_Size"), Some("int"));
+        assert_eq!(uniform_type(source, "_Unused"), None);
+    }
+
+    #[test]
+    fn each_stage_uses_the_variant_with_most_of_the_keywords() {
+        let words = |text: &str| -> BTreeSet<String> {
+            text.split_whitespace().map(str::to_owned).collect()
+        };
+        let stage = |list: &[&'static str]| -> Variants<&'static str> {
+            list.iter().map(|text| (words(text), *text)).collect()
+        };
+        let none = || stage(&[]);
+        let vertices = stage(&["", "A", "A UNITY_SINGLE_PASS_STEREO"]);
+        let fragments = stage(&["", "A", "A F", "G"]);
+        let found = programs_for(
+            &[vertices, none(), none(), none(), fragments],
+            &words("A F V"),
+        );
+        assert_eq!(found.unwrap(), [Some("A"), None, None, None, Some("A F")]);
+        // Every stage that a pass has is needed.
+        let missing = [
+            stage(&[""]),
+            stage(&["T"]),
+            stage(&["T"]),
+            none(),
+            stage(&[""]),
+        ];
+        let error = programs_for(&missing, &words("A")).unwrap_err();
+        assert!(error.to_string().contains("progHull"), "{error}");
+        let missing = [stage(&[""]), none(), none(), stage(&["G"]), stage(&[""])];
+        let error = programs_for(&missing, &words("A")).unwrap_err();
+        assert!(error.to_string().contains("progGeometry"), "{error}");
+        let error = programs_for(&[none(), none(), none(), none(), stage(&[""])], &words("A"));
+        assert!(error.is_err(), "no vertex stage");
+    }
+
+    #[test]
+    fn pairs_agree_on_the_keywords_that_both_stages_have() {
+        let sets = |list: &[&str]| -> BTreeSet<BTreeSet<String>> {
+            let words = |text: &&str| text.split_whitespace().map(str::to_owned).collect();
+            list.iter().map(words).collect()
+        };
+        // `V` only matters to the vertex stage, and `F` to the fragment stage.
+        let vertices = sets(&["", "A", "A V", "A STEREO_INSTANCING_ON"]);
+        let fragments = sets(&["", "A", "A F", "A UNITY_SINGLE_PASS_STEREO"]);
+        assert_eq!(
+            combinations(&vertices, &fragments),
+            sets(&["", "A", "A F", "A V", "A F V"])
+        );
+    }
 }

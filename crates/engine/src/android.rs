@@ -1,11 +1,13 @@
 //! Turns a Windows bundle into an Android one for Quest.
 
+use std::collections::BTreeMap;
+
 use bundle_fairy_core::{Error, Limits, Pipeline, Platform, Report, Result};
-use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
+use bundle_fairy_unity::{BuildTarget, Bundle, SerializedFile};
 
 use crate::{
     bump::BumpDefaults,
-    convert::IS_SERIALIZED,
+    convert::{IS_SERIALIZED, compression},
     data::{self, Resources},
     multiview, urp,
 };
@@ -14,15 +16,15 @@ const GLES3: u64 = 9;
 const MATERIAL: i32 = 21;
 
 /// Converts a whole bundle. `name` replaces the name that the bundle gives
-/// itself.
+/// itself. Return the verified bundle too so the packager can reuse
+/// its allocation for the archive.
 pub fn convert_bundle(
-    input: &[u8],
+    bundle: Bundle,
     name: Option<&str>,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
-) -> Result<Vec<u8>> {
-    let mut bundle = Bundle::parse(input, limits)?;
+) -> Result<(Vec<u8>, Bundle)> {
     let closed = pipeline == Pipeline::BuiltIn
         && bundle
             .files
@@ -30,7 +32,7 @@ pub fn convert_bundle(
             .filter(|f| f.flags & IS_SERIALIZED != 0)
             .count()
             == 1;
-    let mut rebuilt = Vec::new();
+    let mut rebuilt = BTreeMap::new();
     let mut resources = Resources::for_android(pipeline);
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
@@ -52,11 +54,15 @@ pub fn convert_bundle(
         )?;
         if let Some(defaults) = defaults {
             // Apply all changes to the same material before serializing it.
-            for object in file.objects.clone() {
-                if file.object_type(&object)?.class_id != MATERIAL {
+            for index in 0..file.objects.len() {
+                let object = file
+                    .objects
+                    .get(index)
+                    .ok_or_else(|| Error::Malformed("missing object".into()))?;
+                if file.object_type(object)?.class_id != MATERIAL {
                     continue;
                 }
-                let mut material = file.read_object(&object, limits)?;
+                let mut material = file.read_object(object, limits)?;
                 let cleared = material
                     .get_mut("stringTagMap")
                     .is_some_and(|tags| multiview::set_camera_depth_tag(tags, false));
@@ -85,20 +91,17 @@ pub fn convert_bundle(
             multiview::point_mesh::apply(&mut file, &point_shaders, limits, &mut report.entries)?;
         }
         file.raw_target = BuildTarget::ANDROID;
-        rebuilt.push((entry.path.clone(), file.write()?));
+        rebuilt.insert(entry.path.clone(), file.write_parts()?);
     }
     rebuilt.extend(resources.files);
-    for (path, bytes) in rebuilt {
-        bundle.replace(&path, bytes)?;
-    }
-    let output = bundle.write(Compression::Lz4)?;
-    check(&output, pipeline, limits)?;
-    Ok(output)
+    let output = bundle.write_replacing(compression(name), rebuilt)?;
+    let verify = bundle.reparse(&output, limits)?;
+    check(&verify, pipeline, limits)?;
+    Ok((output, verify))
 }
 
 /// Reads a finished bundle back.
-fn check(output: &[u8], pipeline: Pipeline, limits: &Limits) -> Result<()> {
-    let bundle = Bundle::parse(output, limits)?;
+fn check(bundle: &Bundle, pipeline: Pipeline, limits: &Limits) -> Result<()> {
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
             continue;
@@ -111,7 +114,7 @@ fn check(output: &[u8], pipeline: Pipeline, limits: &Limits) -> Result<()> {
         if pipeline == Pipeline::Universal {
             urp::check_shaders(&file, GLES3, limits)?;
         }
-        data::check(&file, &bundle, Platform::Android, limits)?;
+        data::check(&file, bundle, Platform::Android, limits)?;
     }
     Ok(())
 }

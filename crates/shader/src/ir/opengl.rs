@@ -259,18 +259,9 @@ mod tests {
             array_size: 0,
         });
         Module {
-            stage,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
             uniforms: uniforms.collect(),
-            blocks: Vec::new(),
-            textures: Vec::new(),
-            buffers: Vec::new(),
-            immediates: Vec::new(),
-            indexable: Vec::new(),
             body,
-            uses_clip_space: false,
-            is_direct3d_position: false,
+            ..Module::new(stage)
         }
     }
 

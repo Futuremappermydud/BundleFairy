@@ -14,8 +14,8 @@ use crate::{
         self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout, SignatureSemantic,
     },
     sm5::{
-        Component, ComponentMask, Components, Declaration, Dimension, Index, Instruction,
-        Interpolation, MinPrecision, Opcode, Operand, OperandKind, Operation, Program,
+        Component, ComponentMask, Components, Declaration, Dimension, Index, InputPrimitive,
+        Instruction, Interpolation, MinPrecision, Opcode, Operand, OperandKind, Operation, Program,
         RegisterFile, Stage, System, SystemName, SystemValue,
     },
 };
@@ -29,6 +29,8 @@ const IDENTITY_SCALE_OFFSET: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 
 /// Maximum number of temporary registers allowed in SM4/SM5 bytecode.
 const MAX_TEMPS: u32 = 4096;
+/// Maximum number of 32-bit values that one run of a geometry shader may emit.
+const MAX_GEOMETRY_VALUES: u64 = 1024;
 /// Set in `SFI0` by shaders that choose a slice outside a geometry shader.
 const ARRAY_INDEX_FROM_ANY_STAGE: u64 = 0x2000;
 /// Carries the eye between tessellation stages.
@@ -43,6 +45,8 @@ pub struct StereoInput {
     pub eye_register: u32,
     /// True if the pass has hull and domain stages.
     pub tessellated: bool,
+    /// True if the pass has a geometry stage.
+    pub geometry: bool,
     /// The slot of `UnityStereoEyeIndex`. Its slot is removed, and higher
     /// slots move down by one.
     pub eye_buffer: Option<u32>,
@@ -111,11 +115,8 @@ pub fn highest_varying(container: &[u8]) -> Result<Option<u32>> {
 pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
     let chunks = dxbc::chunks(container)?;
     let mut program = decode_program(&chunks)?;
-    if matches!(program.stage, Stage::Geometry | Stage::Compute) {
-        return Err(unsupported(format!(
-            "stereo for {} programs",
-            program.stage
-        )));
+    if program.stage == Stage::Compute {
+        return Err(unsupported("stereo for cs programs"));
     }
     let limit = if program.major >= 5 { 32 } else { 16 };
     if input.eye_register >= limit {
@@ -133,14 +134,34 @@ pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
         input,
         stage: program.stage,
         vertex_input: None,
-        control_points: control_points(&program),
+        instance: None,
+        instance_output: None,
+        points: input_points(&program),
         added_globals: None,
         next_slot: next_slot(&program),
         reads_eye: false,
     };
-    if pass.stage == Stage::Vertex {
-        pass.vertex_input = Some(instance_input(&mut signatures)?);
+    if pass.stage == Stage::Geometry {
+        check_geometry_values(check_geometry(&program)?, &signatures)?;
     }
+    pass.instance_output = match pass.stage {
+        Stage::Vertex | Stage::Domain | Stage::Geometry => {
+            passed_instance(&signatures, SignatureDirection::Output)?
+        }
+        _ => None,
+    };
+    pass.instance = if pass.stage == Stage::Vertex {
+        let input = instance_input(&mut signatures)?;
+        pass.vertex_input = Some(input);
+        input.declared.then_some(Lane(input.register, Component::X))
+    } else {
+        passed_instance(&signatures, SignatureDirection::Input)?
+    };
+    check_computed(
+        &program,
+        [pass.instance, None],
+        [pass.instance_output, None],
+    )?;
     let changed = pass.program(&mut program)?;
     if !changed {
         return Ok(StereoOutput {
@@ -150,7 +171,7 @@ pub fn instance(container: &[u8], input: &StereoInput) -> Result<StereoOutput> {
     }
     pass.signatures(&mut signatures)?;
 
-    let features = if pass.selects_slice() {
+    let features = if pass.selects_slice() && pass.stage != Stage::Geometry {
         FeatureEdit::SetArrayIndex
     } else {
         FeatureEdit::Keep
@@ -252,8 +273,12 @@ struct Pass<'a> {
     stage: Stage,
     /// The register holding the instance id, in vertex shaders.
     vertex_input: Option<InstanceInput>,
-    /// Points in the input patch, for hull and domain shaders.
-    control_points: u32,
+    /// Where the program reads the instance id, with the eye in its low bit.
+    instance: Option<Lane>,
+    /// Where it passes that on to the next stage.
+    instance_output: Option<Lane>,
+    /// Vertices that hull, domain and geometry shaders take in at a time.
+    points: u32,
     added_globals: Option<u32>,
     next_slot: u32,
     reads_eye: bool,
@@ -285,8 +310,9 @@ const EYE_FLOAT: Component = Component::W;
 impl Pass<'_> {
     fn selects_slice(&self) -> bool {
         match self.stage {
-            Stage::Vertex => !self.input.tessellated,
-            Stage::Domain => true,
+            Stage::Vertex => !self.input.tessellated && !self.input.geometry,
+            Stage::Domain => !self.input.geometry,
+            Stage::Geometry => true,
             _ => false,
         }
     }
@@ -427,16 +453,32 @@ impl Pass<'_> {
         let mut code = Vec::new();
         for mut instruction in body.drain(..) {
             if let Instruction::Operation(operation) = &mut instruction {
-                for operand in &mut operation.operands {
-                    self.operand(operand, temp, &mut needs)?;
+                // As Unity does, pass on the whole id. Each stage halves it.
+                if !self.passes_instance(operation) {
+                    if let Some(lane) = self.instance_output {
+                        lane.check_made_up(operation)?;
+                    }
+                    for operand in &mut operation.operands {
+                        self.operand(operand, temp, &mut needs)?;
+                    }
                 }
                 if let Some(moves) = self.sample(operation, temp, coordinates, &mut needs)? {
                     code.extend(moves.map(Instruction::Operation));
                 }
+                // Every output has to be written again for each vertex.
+                if matches!(
+                    operation.opcode,
+                    Opcode::Emit
+                        | Opcode::Emitthencut
+                        | Opcode::EmitStream
+                        | Opcode::EmitthencutStream
+                ) {
+                    code.push(Instruction::Operation(self.write_eye(temp)));
+                }
             }
             code.push(instruction);
         }
-        let writes_eye = matches!(self.stage, Stage::Vertex | Stage::Domain);
+        let writes_eye = matches!(self.stage, Stage::Vertex | Stage::Domain | Stage::Geometry);
         needs.eye |= writes_eye || needs.matrix_row || needs.eye_float;
         *body = code;
         if !needs.eye && !needs.instance {
@@ -447,12 +489,43 @@ impl Pass<'_> {
         Ok(true)
     }
 
+    fn passes_instance(&self, operation: &Operation) -> bool {
+        match (self.instance, self.instance_output, &operation.operands[..]) {
+            (Some(lane), Some(output), [dest, source]) => lane.passes_to(
+                output,
+                operation.opcode,
+                dest,
+                source,
+                input_file(self.stage),
+            ),
+            _ => false,
+        }
+    }
+
+    fn write_eye(&self, temp: u32) -> Operation {
+        Operation::new(
+            Opcode::Mov,
+            vec![
+                write(RegisterFile::Output, self.input.eye_register, Component::X),
+                read(RegisterFile::Temp, temp, EYE),
+            ],
+        )
+    }
+
     /// Declares what the body needs and computes it before the first operation.
     fn prologue(&self, body: &mut Vec<Instruction>, temp: u32, needs: &Needs) -> Result<()> {
         let eye = self.input.eye_register;
         let mut declarations = Vec::new();
-        let source = match (self.stage, self.vertex_input) {
+        let mut code = Vec::new();
+        let mut set = |opcode, component, mut sources: Vec<Operand>| {
+            sources.insert(0, write(RegisterFile::Temp, temp, component));
+            code.push(Operation::new(opcode, sources));
+        };
+        let temp_read = |component| read(RegisterFile::Temp, temp, component);
+        let eye_input = Lane(eye, Component::X).read(self.stage);
+        match (self.stage, self.vertex_input) {
             (Stage::Vertex, Some(instance)) => {
+                let lane = Lane(instance.register, Component::X);
                 if !instance.declared {
                     declarations.push(Declaration::Input {
                         interpolation: None,
@@ -463,8 +536,9 @@ impl Pass<'_> {
                         }),
                     });
                 }
-                vec![Index::Immediate(instance.register)]
+                set(Opcode::And, EYE, vec![lane.read(self.stage), scalar(1)]);
             }
+            _ if !needs.eye => {}
             (Stage::Pixel, _) => {
                 declarations.push(Declaration::Input {
                     interpolation: Some(Interpolation::Constant),
@@ -474,39 +548,27 @@ impl Pass<'_> {
                         name: SystemName::RenderTargetArrayIndex,
                     }),
                 });
-                vec![Index::Immediate(eye)]
+                set(Opcode::Mov, EYE, vec![eye_input]);
             }
             _ => {
                 declarations.push(Declaration::Input {
                     interpolation: None,
                     register: register(
-                        RegisterFile::InputControlPoint,
-                        vec![Index::Immediate(self.control_points), Index::Immediate(eye)],
+                        input_file(self.stage),
+                        vec![Index::Immediate(self.points), Index::Immediate(eye)],
                         Components::Mask(mask(Component::X)),
                     ),
                     system: None,
                 });
-                vec![Index::Immediate(0), Index::Immediate(eye)]
+                set(Opcode::Mov, EYE, vec![eye_input]);
             }
-        };
-        let file = match self.stage {
-            Stage::Vertex | Stage::Pixel => RegisterFile::Input,
-            _ => RegisterFile::InputControlPoint,
-        };
-        let source = register(file, source, Components::Select(Component::X));
-        let mut code = Vec::new();
-        let mut set = |opcode, component, mut sources: Vec<Operand>| {
-            sources.insert(0, write(RegisterFile::Temp, temp, component));
-            code.push(Operation::new(opcode, sources));
-        };
-        let temp_read = |component| read(RegisterFile::Temp, temp, component);
-        if self.stage == Stage::Vertex {
-            set(Opcode::And, EYE, vec![source.clone(), scalar(1)]);
-            if needs.instance {
-                set(Opcode::Ushr, INSTANCE, vec![source, scalar(1)]);
-            }
-        } else {
-            set(Opcode::Mov, EYE, vec![source]);
+        }
+        if let Some(lane) = self.instance.filter(|_| needs.instance) {
+            set(
+                Opcode::Ushr,
+                INSTANCE,
+                vec![lane.read(self.stage), scalar(1)],
+            );
         }
         if needs.matrix_row {
             set(Opcode::Ishl, MATRIX_ROW, vec![temp_read(EYE), scalar(2)]);
@@ -514,21 +576,31 @@ impl Pass<'_> {
         if needs.eye_float {
             set(Opcode::Utof, EYE_FLOAT, vec![temp_read(EYE)]);
         }
-        if matches!(self.stage, Stage::Vertex | Stage::Domain) {
-            declarations.push(Declaration::Output {
-                register: write(RegisterFile::Output, eye, Component::X),
-                system: self.selects_slice().then_some(SystemValue {
-                    system: System::Interpreted,
-                    name: SystemName::RenderTargetArrayIndex,
-                }),
-            });
-            code.push(Operation::new(
-                Opcode::Mov,
-                vec![
-                    write(RegisterFile::Output, eye, Component::X),
-                    temp_read(EYE),
-                ],
-            ));
+        let output = Declaration::Output {
+            register: write(RegisterFile::Output, eye, Component::X),
+            system: self.selects_slice().then_some(SystemValue {
+                system: System::Interpreted,
+                name: SystemName::RenderTargetArrayIndex,
+            }),
+        };
+        match self.stage {
+            Stage::Vertex | Stage::Domain => {
+                declarations.push(output);
+                code.push(self.write_eye(temp));
+            }
+            // An output belongs to the stream declared before it, so it has to
+            // follow the others.
+            Stage::Geometry => {
+                let is_output = |item: &Instruction| {
+                    matches!(item, Instruction::Declaration(Declaration::Output { .. }))
+                };
+                let last = body
+                    .iter()
+                    .rposition(is_output)
+                    .ok_or_else(|| Error::Malformed("geometry shader without outputs".into()))?;
+                body.insert(last + 1, Instruction::Declaration(output));
+            }
+            _ => {}
         }
 
         // One more temporary if texture coordinates are rebuilt.
@@ -574,6 +646,12 @@ impl Pass<'_> {
 
     /// Replaces reads of anything that depends on the eye or the instance.
     fn operand(&mut self, operand: &mut Operand, temp: u32, needs: &mut Needs) -> Result<()> {
+        if let Some(lane) = self.instance
+            && lane.overlaps(operand, input_file(self.stage))
+        {
+            needs.instance = true;
+            return use_temp(operand, lane.1, temp, INSTANCE);
+        }
         let OperandKind::Register { file, indices } = &mut operand.kind else {
             return Ok(());
         };
@@ -587,13 +665,6 @@ impl Pass<'_> {
             Some(Index::Immediate(slot)) => *slot,
             _ => return Ok(()),
         };
-        if let (RegisterFile::Input, Some(instance)) = (file, self.vertex_input)
-            && instance.declared
-            && slot == instance.register
-        {
-            needs.instance = true;
-            return use_temp(operand, temp, INSTANCE);
-        }
         if file != RegisterFile::ConstantBuffer {
             return Ok(());
         }
@@ -607,7 +678,7 @@ impl Pass<'_> {
                 return Err(unsupported("indexed read of the eye index"));
             }
             needs.eye = true;
-            return use_temp(operand, temp, EYE);
+            return use_temp(operand, Component::X, temp, EYE);
         }
         if Some(slot) == self.input.globals && row >= SCALE_OFFSET_ROW {
             needs.changed = true;
@@ -624,7 +695,7 @@ impl Pass<'_> {
             let (component, first) = match value.source {
                 StereoSource::EyeIndex => {
                     needs.eye = true;
-                    return use_temp(operand, temp, EYE);
+                    return use_temp(operand, Component::X, temp, EYE);
                 }
                 StereoSource::Matrix(first) => {
                     needs.matrix_row = true;
@@ -723,7 +794,7 @@ impl Pass<'_> {
                 (Stage::Vertex, true) | (Stage::Pixel, false) => continue,
                 (Stage::Pixel, true) if !self.reads_eye => continue,
                 (Stage::Pixel, true) => true,
-                (Stage::Vertex | Stage::Domain, false) => self.selects_slice(),
+                (Stage::Vertex | Stage::Domain | Stage::Geometry, false) => self.selects_slice(),
                 _ => false,
             };
             let register = self.input.eye_register;
@@ -747,12 +818,210 @@ impl Pass<'_> {
             } else {
                 (EYE_SEMANTIC, SignatureSemantic::None)
             };
-            signature
-                .elements
-                .push(element(name, system, register, usage));
+            // Game Porting Toolkit crashes if this follows an element without a
+            // register, such as the primitive's number.
+            let elements = &mut signature.elements;
+            let at = elements
+                .iter()
+                .position(|item| item.register.is_none())
+                .unwrap_or(elements.len());
+            elements.insert(at, element(name, system, register, usage));
         }
         Ok(())
     }
+}
+
+/// Component of a register that a stage shares with another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lane(u32, Component);
+
+impl Lane {
+    fn from_element(element: &SignatureElement) -> Result<Self> {
+        let register = element
+            .register
+            .ok_or_else(|| Error::Malformed("stereo semantic without a register".into()))?;
+        let mut components = element.mask.components();
+        match (components.next(), components.next()) {
+            (Some(component), None) => Ok(Self(register, component)),
+            _ => Err(unsupported("stereo semantic with several components")),
+        }
+    }
+
+    /// Whether an operand includes this. Computed indices do not, after
+    /// [`check_computed`].
+    fn overlaps(self, operand: &Operand, file: RegisterFile) -> bool {
+        matches!(&operand.kind, OperandKind::Register { file: actual, indices }
+            if *actual == file && indices.last() == Some(&Index::Immediate(self.0)))
+            && self.shares_component(operand)
+    }
+
+    fn shares_component(self, operand: &Operand) -> bool {
+        match operand.components {
+            Components::Select(component) => component == self.1,
+            Components::Mask(mask) => mask.contains(self.1),
+            Components::Swizzle(components) => components.contains(&self.1),
+            _ => true,
+        }
+    }
+
+    /// Fails if a computed index in `operand` may pick this. `ranges` are those
+    /// that the program declares.
+    fn check_computed(
+        self,
+        operand: &Operand,
+        file: RegisterFile,
+        ranges: &[(&Operand, u32)],
+    ) -> Result<()> {
+        let OperandKind::Register {
+            file: actual,
+            indices,
+        } = &operand.kind
+        else {
+            return Ok(());
+        };
+        for index in indices {
+            if let Index::Relative { base, .. } = index {
+                self.check_computed(base, file, ranges)?;
+            }
+        }
+        if *actual != file
+            || !matches!(indices.last(), Some(Index::Relative { .. }))
+            || !self.shares_component(operand)
+        {
+            return Ok(());
+        }
+        let mut declared = ranges
+            .iter()
+            .filter_map(|(register, count)| match &register.kind {
+                OperandKind::Register {
+                    file: actual,
+                    indices,
+                } if *actual == file => match indices.last() {
+                    Some(Index::Immediate(first)) => Some((*first, *count)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .peekable();
+        // Without a range it could be any register.
+        if declared.peek().is_none()
+            || declared.any(|(first, count)| (first..first.saturating_add(count)).contains(&self.0))
+        {
+            return Err(unsupported(
+                "computed index near the stereo eye or instance id",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an operand is just this, from any vertex.
+    fn is(self, operand: &Operand, file: RegisterFile) -> bool {
+        matches!(&operand.kind, OperandKind::Register { file: actual, indices }
+            if *actual == file && indices.last() == Some(&Index::Immediate(self.0)))
+            && operand.components == Components::Select(self.1)
+            && !operand.negate
+            && !operand.absolute
+    }
+
+    /// An input of `stage`, from the first vertex if it has several.
+    fn read(self, stage: Stage) -> Operand {
+        let mut indices = vec![Index::Immediate(self.0)];
+        if matches!(stage, Stage::Hull | Stage::Domain | Stage::Geometry) {
+            indices.insert(0, Index::Immediate(0));
+        }
+        register(input_file(stage), indices, Components::Select(self.1))
+    }
+
+    /// Whether `opcode dest, source` copies this input to an output and does
+    /// nothing else.
+    fn passes_to(
+        self,
+        output: Self,
+        opcode: Opcode,
+        dest: &Operand,
+        source: &Operand,
+        file: RegisterFile,
+    ) -> bool {
+        opcode == Opcode::Mov
+            && self.is(source, file)
+            && dest.components == Components::Mask(mask(output.1))
+            && output.overlaps(dest, RegisterFile::Output)
+    }
+
+    /// Fails if an operation that is no copy writes something else than zero to
+    /// this output. Zero is the first instance, with or without the eye.
+    fn check_made_up(self, operation: &Operation) -> Result<()> {
+        let targets = operation.opcode.destinations();
+        let mut targets = operation.operands.iter().take(targets);
+        if !writes_zero(operation)
+            && targets.any(|target| self.overlaps(target, RegisterFile::Output))
+        {
+            return Err(unsupported("passing on another value as the instance id"));
+        }
+        Ok(())
+    }
+}
+
+fn writes_zero(operation: &Operation) -> bool {
+    operation.opcode == Opcode::Mov
+        && operation.operands.get(1).is_some_and(|source| {
+            matches!(
+                source.kind,
+                OperandKind::Immediate(0) | OperandKind::Immediate4([0, 0, 0, 0])
+            )
+        })
+}
+
+/// Fails if a computed index may pick one of these inputs or outputs. Direct3D
+/// has programs declare which registers they pick from.
+fn check_computed(
+    program: &Program,
+    inputs: [Option<Lane>; 2],
+    outputs: [Option<Lane>; 2],
+) -> Result<()> {
+    let ranges: Vec<_> = program
+        .instructions
+        .iter()
+        .filter_map(|item| match item {
+            Instruction::Declaration(Declaration::IndexRange { register, count }) => {
+                Some((register, *count))
+            }
+            _ => None,
+        })
+        .collect();
+    let inputs = inputs.map(|lane| (lane, input_file(program.stage)));
+    let outputs = outputs.map(|lane| (lane, RegisterFile::Output));
+    for (lane, file) in inputs.into_iter().chain(outputs) {
+        let Some(lane) = lane else { continue };
+        for item in &program.instructions {
+            if let Instruction::Operation(operation) = item {
+                for operand in &operation.operands {
+                    lane.check_computed(operand, file, &ranges)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The registers that a stage takes in.
+fn input_file(stage: Stage) -> RegisterFile {
+    match stage {
+        Stage::Hull | Stage::Domain => RegisterFile::InputControlPoint,
+        _ => RegisterFile::Input,
+    }
+}
+
+/// Finds the instance id that one stage passes to the next. Unity gives it the
+/// name of the system value.
+fn passed_instance(signatures: &Signatures, direction: SignatureDirection) -> Result<Option<Lane>> {
+    signatures
+        .iter()
+        .filter(|item| item.1 == direction)
+        .flat_map(|item| &item.2.elements)
+        .find(|item| item.name.eq_ignore_ascii_case("SV_InstanceID"))
+        .map(Lane::from_element)
+        .transpose()
 }
 
 /// Finds the instance id input of a vertex shader, or adds one.
@@ -802,12 +1071,59 @@ fn decode_program(chunks: &[Chunk]) -> Result<Program> {
     Program::decode(chunk.data)
 }
 
-fn control_points(program: &Program) -> u32 {
+/// Vertices that a hull, domain or geometry shader takes in at a time.
+fn input_points(program: &Program) -> u32 {
     let count = |item: &Instruction| match item {
         Instruction::Declaration(Declaration::InputControlPoints(count)) => Some(*count),
+        Instruction::Declaration(Declaration::GsInputPrimitive(primitive)) => {
+            Some(match primitive {
+                InputPrimitive::Point => 1,
+                InputPrimitive::Line => 2,
+                InputPrimitive::Triangle => 3,
+                InputPrimitive::LineAdjacency => 4,
+                InputPrimitive::TriangleAdjacency => 6,
+                InputPrimitive::Patch(points) => u32::from(*points),
+            })
+        }
         _ => None,
     };
     program.instructions.iter().find_map(count).unwrap_or(0)
+}
+
+/// Refuses geometry shaders that we have no example of. Returns how many
+/// vertices this one may emit.
+fn check_geometry(program: &Program) -> Result<u32> {
+    let mut vertices = 0;
+    for item in &program.instructions {
+        match item {
+            Instruction::Declaration(Declaration::Stream(stream))
+                if !matches!(stream.register(), Some((_, Some(0)))) =>
+            {
+                return Err(unsupported("several output streams"));
+            }
+            Instruction::Declaration(Declaration::GsInstances(count)) if *count > 1 => {
+                return Err(unsupported("geometry shader instances"));
+            }
+            Instruction::Declaration(Declaration::GsMaxOutputVertices(count)) => vertices = *count,
+            _ => {}
+        }
+    }
+    Ok(vertices)
+}
+
+/// Fails if a geometry shader cannot emit the slice as well.
+fn check_geometry_values(vertices: u32, signatures: &Signatures) -> Result<()> {
+    let outputs = signatures
+        .iter()
+        .filter(|item| item.1 == SignatureDirection::Output)
+        .flat_map(|item| &item.2.elements);
+    let values = 1 + outputs
+        .map(|item| item.mask.components().count())
+        .sum::<usize>();
+    if u64::from(vertices) * values as u64 > MAX_GEOMETRY_VALUES {
+        return Err(unsupported("too many output values for stereo"));
+    }
+    Ok(())
 }
 
 /// The slot after every declared constant buffer.
@@ -836,13 +1152,11 @@ fn element(name: &str, system: SignatureSemantic, register: u32, usage: u32) -> 
     }
 }
 
-/// Points an operand that reads only X at a component of `temp`.
-fn use_temp(operand: &mut Operand, temp: u32, component: Component) -> Result<()> {
+/// Points an operand that reads only `from` at a component of `temp`.
+fn use_temp(operand: &mut Operand, from: Component, temp: u32, component: Component) -> Result<()> {
     operand.components = match operand.components {
-        Components::Select(Component::X) => Components::Select(component),
-        Components::Swizzle([Component::X, Component::X, Component::X, Component::X]) => {
-            Components::Swizzle([component; 4])
-        }
+        Components::Select(found) if found == from => Components::Select(component),
+        Components::Swizzle(found) if found == [from; 4] => Components::Swizzle([component; 4]),
         _ => return Err(unsupported("eye or instance id read as a vector")),
     };
     operand.kind = OperandKind::Register {
@@ -931,6 +1245,8 @@ fn unsupported(what: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod geometry;
 
     fn swizzle(file: RegisterFile, indices: Vec<Index>) -> Operand {
         register(file, indices, Components::Swizzle(Component::ALL))
@@ -1501,12 +1817,23 @@ mod tests {
 
     #[test]
     fn never_panics_on_damaged_input() {
-        let good = container(Stage::Vertex, vec![declare_buffer(0, 1)]);
-        for index in 0..good.len() {
-            let mut bad = good.clone();
-            bad[index] ^= 0xff;
-            let _ = instance(&bad, &StereoInput::default());
-            let _ = instance(&good[..index], &StereoInput::default());
+        let input = StereoInput {
+            eye_register: 1,
+            ..Default::default()
+        };
+        for good in [
+            container(Stage::Vertex, vec![declare_buffer(0, 1)]),
+            geometry::example(),
+            geometry::uses_instance(Stage::Geometry),
+            geometry::uses_instance(Stage::Domain),
+        ] {
+            for index in 0..good.len() {
+                let mut bad = good.clone();
+                bad[index] ^= 0xff;
+                let _ = instance(&bad, &input);
+                let _ = instance(&good[..index], &input);
+                let _ = single_pass(&bad, &SinglePassInput::default());
+            }
         }
     }
 }

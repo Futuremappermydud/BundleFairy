@@ -111,18 +111,8 @@ mod tests {
 
     fn stage(stage: Stage, uniforms: Vec<Uniform>) -> Module {
         Module {
-            stage,
             uniforms,
-            inputs: vec![],
-            outputs: vec![],
-            blocks: vec![],
-            textures: vec![],
-            buffers: vec![],
-            immediates: vec![],
-            indexable: vec![],
-            body: vec![],
-            uses_clip_space: false,
-            is_direct3d_position: false,
+            ..Module::new(stage)
         }
     }
 

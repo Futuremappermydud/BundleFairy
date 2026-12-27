@@ -1,10 +1,12 @@
 //! Turns a Quest bundle into a Windows one, for assets that have no other.
 
+use std::collections::BTreeMap;
+
 use bundle_fairy_core::{Error, Limits, Pipeline, Platform, Report, Result, StereoMode};
-use bundle_fairy_unity::{BuildTarget, Bundle, Compression, SerializedFile};
+use bundle_fairy_unity::{BuildTarget, Bundle, SerializedFile};
 
 use crate::{
-    convert::IS_SERIALIZED,
+    convert::{IS_SERIALIZED, compression},
     d3d11,
     data::{self, Resources},
     shader_object::D3D11,
@@ -17,15 +19,14 @@ const WINDOWS_64: i32 = 19;
 /// Converts a whole bundle. `name` replaces the name that the bundle gives
 /// itself.
 pub fn convert_bundle(
-    input: &[u8],
+    bundle: Bundle,
     name: Option<&str>,
     stereo: StereoMode,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
-    let mut bundle = Bundle::parse(input, limits)?;
-    let mut rebuilt = Vec::new();
+    let mut rebuilt = BTreeMap::new();
     let mut resources = Resources::default();
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
@@ -49,20 +50,17 @@ pub fn convert_bundle(
             &mut report.entries,
         )?;
         file.raw_target = WINDOWS_64;
-        rebuilt.push((entry.path.clone(), file.write()?));
+        rebuilt.insert(entry.path.clone(), file.write_parts()?);
     }
     rebuilt.extend(resources.files);
-    for (path, bytes) in rebuilt {
-        bundle.replace(&path, bytes)?;
-    }
-    let output = bundle.write(Compression::Lz4)?;
-    check(&output, pipeline, limits)?;
+    let output = bundle.write_replacing(compression(name), rebuilt)?;
+    let verify = bundle.reparse(&output, limits)?;
+    check(&verify, pipeline, limits)?;
     Ok(output)
 }
 
 /// Reads a finished bundle back.
-fn check(output: &[u8], pipeline: Pipeline, limits: &Limits) -> Result<()> {
-    let bundle = Bundle::parse(output, limits)?;
+fn check(bundle: &Bundle, pipeline: Pipeline, limits: &Limits) -> Result<()> {
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
             continue;
@@ -75,7 +73,7 @@ fn check(output: &[u8], pipeline: Pipeline, limits: &Limits) -> Result<()> {
         if pipeline == Pipeline::Universal {
             urp::check_shaders(&file, D3D11, limits)?;
         }
-        data::check(&file, &bundle, Platform::Windows, limits)?;
+        data::check(&file, bundle, Platform::Windows, limits)?;
     }
     Ok(())
 }

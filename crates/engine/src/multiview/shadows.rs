@@ -14,10 +14,9 @@ type Translation = (ShaderProgram, BTreeSet<&'static str>);
 pub(super) fn pair(
     out: &mut Output<'_>,
     vertex: &Variant,
-    fragments: &[Variant],
+    fragment: &Variant,
     stereo: &StereoTextures,
 ) -> Option<[Translation; 2]> {
-    let fragment = matching(vertex, fragments).ok()?;
     let mut bindings = fragment.program.bindings.iter().filter(|b| b.name == MAP);
     if vertex.keywords != fragment.keywords
         || vertex.group != fragment.group
@@ -49,8 +48,19 @@ pub(super) fn pair(
     // depth texture on Android is shared by both eyes.
     screens.remove(MAP);
     let mut translate = |mv| {
-        out.translate(vertex, fragment, None, false, mv, &screens)
-            .ok()
+        out.translate(
+            Stages {
+                vertex,
+                fragment,
+                patch: None,
+                geometry: None,
+                authored_hull: None,
+            },
+            Origin::SingleEye,
+            mv,
+            &screens,
+        )
+        .ok()
     };
     Some([translate(false)?, translate(true)?])
 }
@@ -348,6 +358,7 @@ mod tests {
             })),
         );
         Module {
+            layout: Default::default(),
             stage: Stage::Pixel,
             inputs: vec![],
             outputs: vec![],

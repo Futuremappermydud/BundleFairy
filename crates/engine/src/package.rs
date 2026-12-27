@@ -1,7 +1,10 @@
 //! Makes `.whacker` archives: from a `.saber`, or from a `.whacker` that lacks
 //! its Quest bundle.
 
-use std::io::{Cursor, Write};
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Write},
+};
 
 use bundle_fairy_core::{
     Error, Fidelity, Limits, Pipeline, Report, ReportEntry, Result, StereoMode,
@@ -22,21 +25,6 @@ const MANIFEST: &str = "package.json";
 const THUMBNAIL: &str = "thumbnail.png";
 const ASSET_BUNDLE: i32 = 142;
 
-/// True if the bundle holds a saber for PC mods, which needs its prefab mapped
-/// before a Quest mod can use it.
-pub fn is_saber(input: &[u8], limits: &Limits) -> Result<bool> {
-    let bundle = Bundle::parse(input, limits)?;
-    for entry in &bundle.files {
-        if entry.flags & IS_SERIALIZED != 0 {
-            let file = SerializedFile::parse(bundle.contents(entry), limits)?;
-            if holds_saber(&file, limits)? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
     for object in &file.objects {
         if file.object_type(object)?.class_id == ASSET_BUNDLE {
@@ -49,14 +37,13 @@ fn holds_saber(file: &SerializedFile, limits: &Limits) -> Result<bool> {
     Ok(false)
 }
 
-/// Maps a saber to a whacker with bundles for both platforms.
-pub fn from_saber(
-    input: &[u8],
+/// Maps a saber to a whacker. Other assets stay bare bundles.
+pub fn to_quest(
+    bundle: Bundle,
     pipeline: Pipeline,
     limits: &Limits,
     report: &mut Report,
 ) -> Result<Vec<u8>> {
-    let mut bundle = Bundle::parse(input, limits)?;
     let mut mapped = None;
     for entry in &bundle.files {
         if entry.flags & IS_SERIALIZED == 0 {
@@ -89,33 +76,35 @@ pub fn from_saber(
         rename(&mut file, &names[0], limits)?;
         mapped = Some((
             entry.path.clone(),
-            file.write()?,
+            file.write_parts()?,
             descriptor,
             thumbnail,
             names,
         ));
         break;
     }
-    let (path, bytes, descriptor, thumbnail, [pc_name, android_name]) =
-        mapped.ok_or_else(|| Error::Unsupported("no saber in the bundle".into()))?;
-    bundle.replace(&path, bytes)?;
-    let pc = bundle.write(Compression::Lz4)?;
-    let android = android::convert_bundle(&pc, Some(&android_name), pipeline, limits, report)?;
+    let Some((path, bytes, descriptor, thumbnail, [pc_name, android_name])) = mapped else {
+        return Ok(android::convert_bundle(bundle, None, pipeline, limits, report)?.0);
+    };
+    let pc = bundle.write_replacing(Compression::Lz4, BTreeMap::from([(path, bytes)]))?;
+    let checked = bundle.reparse(&pc, limits)?;
+    let (android, verified) =
+        android::convert_bundle(checked, Some(&android_name), pipeline, limits, report)?;
     let manifest = whacker::package_json(&descriptor, &pc_name, &android_name)?;
 
-    let mut output = ZipWriter::new(Cursor::new(Vec::new()));
-    let mut files = vec![
-        (pc_name.as_str(), pc.as_slice()),
-        (&android_name, &android),
-        (MANIFEST, manifest.as_bytes()),
-    ];
-    if let Some(png) = &thumbnail {
-        files.push((THUMBNAIL, png));
+    // Verification is finished. Its unpacked bytes can now hold the ZIP.
+    let mut output = ZipWriter::new(Cursor::new(verified.into_buffer()));
+    add(&mut output, &pc_name, &pc)?;
+    drop(pc);
+    add(&mut output, &android_name, &android)?;
+    drop(android);
+    add(&mut output, MANIFEST, manifest.as_bytes())?;
+    if let Some(png) = thumbnail {
+        add(&mut output, THUMBNAIL, &png)?;
     }
-    for (name, bytes) in files {
-        add(&mut output, name, bytes)?;
-    }
-    Ok(output.finish().map_err(malformed)?.into_inner())
+    let mut bytes = output.finish().map_err(malformed)?.into_inner();
+    bytes.shrink_to_fit();
+    Ok(bytes)
 }
 
 /// Adds a Quest bundle to an archive that only has the PC one at `pc_path`.
@@ -132,7 +121,16 @@ pub fn add_android(
         ["_pc", "_android"],
         "androidFileName",
         limits,
-        |pc, name| android::convert_bundle(pc, Some(name), pipeline, limits, report),
+        |pc, name| {
+            android::convert_bundle(
+                Bundle::parse(pc, limits)?,
+                Some(name),
+                pipeline,
+                limits,
+                report,
+            )
+            .map(|(bytes, _)| bytes)
+        },
     )
 }
 
@@ -152,8 +150,30 @@ pub fn add_windows(
         suffixes,
         "pcFileName",
         limits,
-        |quest, name| windows::convert_bundle(quest, Some(name), stereo, pipeline, limits, report),
+        |quest, name| {
+            windows::convert_bundle(
+                Bundle::parse(quest, limits)?,
+                Some(name),
+                stereo,
+                pipeline,
+                limits,
+                report,
+            )
+        },
     )
+}
+
+/// Refuses to change or add to the bundles of a Vivify map. Its `Info.dat` holds
+/// a CRC of each one, and Vivify does not load a bundle that differs.
+pub fn refuse_vivify_map(path: &str) -> Result<()> {
+    if path.to_ascii_lowercase().ends_with(".vivify") {
+        return Err(Error::Unsupported(
+            "changing the bundles of a Vivify map, because its Info.dat holds their CRCs; \
+             convert a bundle by itself instead"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Makes the missing half of an archive from the one at `path`. The new name
@@ -166,7 +186,11 @@ fn add_half(
     limits: &Limits,
     convert: impl FnOnce(&[u8], &str) -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
+    refuse_vivify_map(path)?;
     let mut archive = ZipArchive::new(Cursor::new(input)).map_err(malformed)?;
+    if archive.index_for_name(MANIFEST).is_none() {
+        return Err(Error::Unsupported(format!("archive has no {MANIFEST}")));
+    }
     let mut read = |name: &str| {
         let mut entry = archive.by_name(name).map_err(malformed)?;
         read_entry(&mut entry, limits.max_unpacked_bytes)
@@ -280,6 +304,34 @@ fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tries to add a second bundle to an archive that only has the one at `path`.
+    fn add_to_archive_with(path: &str) -> Result<Vec<u8>> {
+        let mut input = ZipWriter::new(Cursor::new(Vec::new()));
+        add(&mut input, path, b"bundle").unwrap();
+        let input = input.finish().unwrap().into_inner();
+        let suffixes = ["_pc", "_android"];
+        let limits = Limits::default();
+        add_half(&input, path, suffixes, "field", &limits, |_, _| {
+            Ok(b"new".to_vec())
+        })
+    }
+
+    #[test]
+    fn needs_a_manifest_to_add_a_bundle() {
+        assert!(matches!(
+            add_to_archive_with("saber_pc"),
+            Err(Error::Unsupported(why)) if why.contains(MANIFEST)
+        ));
+    }
+
+    #[test]
+    fn refuses_to_add_a_bundle_to_a_vivify_map() {
+        assert!(matches!(
+            add_to_archive_with("bundleWindows2019.vivify"),
+            Err(Error::Unsupported(why)) if why.contains("Vivify map")
+        ));
+    }
 
     #[test]
     fn file_names_are_safe() {

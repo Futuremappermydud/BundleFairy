@@ -44,9 +44,10 @@ public static class BundleHarness
         public string exception = "";
         public List<string> assetPaths = new();
         public List<ObjectInfo> assets = new();
-        /// The object chosen as the saber, and whether it could be instantiated.
-        public string prefab = "";
-        public bool instantiated;
+        /// Most bundles have one prefab. Those of Vivify maps have any number.
+        public List<string> prefabs = new();
+        /// How many of them could be instantiated, and what those contain together.
+        public int instantiated;
         public Hierarchy hierarchy = new();
         public List<MeshInfo> meshes = new();
         public List<MaterialInfo> materials = new();
@@ -166,13 +167,13 @@ public static class BundleHarness
             if (type != LogType.Log) list.Add(message.Replace(path, "<bundle>").Trim());
         };
         AssetBundle bundle = null;
-        GameObject instance = null;
+        var instances = new List<GameObject>();
         Application.logMessageReceived += log;
         try
         {
             bundle = AssetBundle.LoadFromFile(path);
             result.loaded = bundle != null;
-            if (result.loaded) Describe(bundle, result, out instance);
+            if (result.loaded) Describe(bundle, result, instances);
         }
         catch (Exception exception)
         {
@@ -180,7 +181,7 @@ public static class BundleHarness
         }
         finally
         {
-            if (instance != null) Object.DestroyImmediate(instance);
+            foreach (var instance in instances) Object.DestroyImmediate(instance);
             if (bundle != null) bundle.Unload(true);
             // Covers a bundle that half loaded and gave us no handle.
             AssetBundle.UnloadAllAssetBundles(true);
@@ -190,22 +191,22 @@ public static class BundleHarness
         return result;
     }
 
-    static void Describe(AssetBundle bundle, Result result, out GameObject instance)
+    static void Describe(AssetBundle bundle, Result result, List<GameObject> instances)
     {
-        instance = null;
         result.bundleName = bundle.name;
         result.assetPaths = bundle.GetAllAssetNames().OrderBy(name => name, StringComparer.Ordinal).ToList();
         var assets = bundle.LoadAllAssets();
         result.assets = Infos(assets);
 
-        var prefab = FindSaber(assets);
-        if (prefab != null)
+        var prefabs = assets.OfType<GameObject>().OrderBy(item => item.name, StringComparer.Ordinal).ToArray();
+        result.prefabs = prefabs.Select(item => item.name).ToList();
+        foreach (var prefab in prefabs)
         {
-            result.prefab = prefab.name;
-            instance = Object.Instantiate(prefab);
-            result.instantiated = instance != null;
-            if (result.instantiated) result.hierarchy = Examine(instance);
+            var instance = Object.Instantiate(prefab);
+            if (instance != null) instances.Add(instance);
         }
+        result.instantiated = instances.Count;
+        result.hierarchy = Examine(instances);
 
         var objects = EditorUtility.CollectDependencies(assets).Where(item => item != null).ToArray();
         result.objects = Infos(objects);
@@ -215,17 +216,12 @@ public static class BundleHarness
         result.textures = Sorted(objects.OfType<Texture>().Select(Info));
     }
 
-    /// `.saber` bundles name their prefab `_CustomSaber`, and `.whacker` ones `_Whacker`.
-    static GameObject FindSaber(Object[] assets)
+    static Hierarchy Examine(List<GameObject> roots)
     {
-        var prefabs = assets.OfType<GameObject>().ToArray();
-        return prefabs.FirstOrDefault(item => item.name is "_CustomSaber" or "_Whacker")
-            ?? prefabs.FirstOrDefault();
-    }
-
-    static Hierarchy Examine(GameObject root)
-    {
-        var objects = root.GetComponentsInChildren<Transform>(true).Select(item => item.gameObject).ToArray();
+        var objects = roots
+            .SelectMany(root => root.GetComponentsInChildren<Transform>(true))
+            .Select(item => item.gameObject)
+            .ToArray();
         var components = objects.SelectMany(item => item.GetComponents<Component>()).ToArray();
         return new Hierarchy
         {

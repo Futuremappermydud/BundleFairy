@@ -3,10 +3,10 @@ use std::{borrow::Cow, collections::HashSet};
 use bundle_fairy_core::{Error, Limits, Result};
 
 use crate::{
-    BuildTarget,
+    BuildTarget, FileParts,
     reader::Reader,
     type_tree::TypeTree,
-    value::{Value, read_value, write_value},
+    value::{Value, read_fields, read_value, write_value},
     wire::{Endian, EndianReader, EndianWriter},
 };
 
@@ -368,6 +368,23 @@ impl<'a> SerializedFile<'a> {
         read_value(self.object_tree(object)?, &object.data, self.endian, limits)
     }
 
+    /// Reads selected top-level fields, still validating the rest of the
+    /// object. A non-struct root is returned in full.
+    pub fn read_fields(
+        &self,
+        object: &Object,
+        limits: &Limits,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<Value> {
+        read_fields(
+            self.object_tree(object)?,
+            &object.data,
+            self.endian,
+            limits,
+            keep,
+        )
+    }
+
     /// Replaces an object's bytes. Offsets and sizes are worked out on write.
     pub fn replace_bytes(&mut self, path_id: i64, data: Vec<u8>) -> Result<()> {
         let object = self
@@ -394,41 +411,72 @@ impl<'a> SerializedFile<'a> {
     }
 
     pub fn write(&self) -> Result<Vec<u8>> {
-        let (starts, data) = self.write_data();
+        self.serialize(None)
+    }
+
+    /// Like [`Self::write`], keeping large unmodified objects in place.
+    pub fn write_parts(&self) -> Result<FileParts<'a>> {
+        let mut parts = FileParts::default();
+        let last = self.serialize(Some(&mut parts))?;
+        parts.push(Cow::Owned(last));
+        Ok(parts)
+    }
+
+    fn serialize(&self, mut parts: Option<&mut FileParts<'a>>) -> Result<Vec<u8>> {
+        // The table precedes the payload. Compute offsets without building a
+        // second copy of every mesh, texture and shader.
+        let mut order: Vec<_> = self.objects.iter().enumerate().collect();
+        order.sort_by_key(|(_, object)| object.rank);
+        let mut starts = vec![0; order.len()];
+        let mut size = 0usize;
+        for &(index, object) in &order {
+            size += object.gap.unwrap_or_default().len();
+            size = size.next_multiple_of(self.align);
+            if let Some(start) = starts.get_mut(index) {
+                *start = size as u64;
+            }
+            size += object.data.len();
+        }
         let mut out = EndianWriter::new(self.endian);
         let header_size = if self.format >= 22 { 48 } else { 20 };
-        out.bytes(&vec![0; header_size]);
+        out.out.resize(header_size, 0);
         self.write_metadata(&mut out, &starts)?;
 
         let metadata_size = out.out.len() - header_size;
         out.bytes(self.data_gap.unwrap_or_default());
         out.align(self.data_align);
         let data_offset = out.out.len();
-        out.bytes(&data);
-
-        let mut out = out.out;
-        let header = self.write_header(metadata_size, out.len(), data_offset)?;
-        for (to, from) in out.iter_mut().zip(header) {
+        let header = self.write_header(
+            metadata_size,
+            data_offset + size + self.tail.len(),
+            data_offset,
+        )?;
+        for (to, from) in out.out.iter_mut().zip(header) {
             *to = from;
         }
-        Ok(out)
-    }
-
-    /// Lays out the data section. Returns each object's start, in table order.
-    fn write_data(&self) -> (Vec<u64>, Vec<u8>) {
-        let mut order: Vec<_> = self.objects.iter().enumerate().collect();
-        order.sort_by_key(|(_, object)| object.rank);
-        let mut placed = Vec::with_capacity(order.len());
-        let mut data = Vec::new();
-        for (index, object) in order {
-            data.extend_from_slice(object.gap.unwrap_or_default());
-            data.resize(data.len().next_multiple_of(self.align), 0);
-            placed.push((index, data.len() as u64));
-            data.extend_from_slice(&object.data);
+        if parts.is_none() {
+            out.out.reserve_exact(size + self.tail.len());
         }
-        data.extend_from_slice(self.tail);
-        placed.sort_unstable();
-        (placed.into_iter().map(|(_, start)| start).collect(), data)
+        for (index, object) in order {
+            out.bytes(object.gap.unwrap_or_default());
+            if let Some(&start) = starts.get(index) {
+                let written = parts.as_ref().map_or(0, |parts| parts.len());
+                out.out.resize(data_offset + start as usize - written, 0);
+            }
+            // Coalesce small objects so the list stays short even for files
+            // with many tiny components.
+            if let Some(parts) = &mut parts
+                && let Cow::Borrowed(bytes) = object.data
+                && bytes.len() >= 16 * 1024
+            {
+                parts.push(Cow::Owned(std::mem::take(&mut out.out)));
+                parts.push(Cow::Borrowed(bytes));
+            } else {
+                out.bytes(&object.data);
+            }
+        }
+        out.bytes(self.tail);
+        Ok(out.out)
     }
 
     fn write_metadata(&self, out: &mut EndianWriter, starts: &[u64]) -> Result<()> {
@@ -904,6 +952,31 @@ mod tests {
                 assert_eq!(parse(&input).unwrap().write().unwrap(), input);
             }
         }
+    }
+
+    #[test]
+    fn splitting_large_objects_keeps_offsets_padding_and_tail() {
+        let input = Sample {
+            align: 16,
+            junk: [b"x", b"gap", b"tail"],
+            ..SAMPLE
+        }
+        .build();
+        let mut file = parse(&input).unwrap();
+        file.replace_bytes(9, vec![47; 100_011]).unwrap();
+        file.replace_bytes(-5, vec![66; 80_033]).unwrap();
+        let input = file.write().unwrap();
+        let mut file = parse(&input).unwrap();
+        file.replace_bytes(1, vec![1; 35]).unwrap();
+        let chunks = file.write_parts().unwrap();
+        let pieces: Vec<_> = chunks.chunks().collect();
+        assert!(
+            pieces
+                .iter()
+                .any(|piece| std::ptr::eq(*piece, file.object(9).unwrap().data.as_ref()))
+        );
+        assert_eq!(pieces.concat(), file.write().unwrap());
+        assert_eq!(chunks.len(), file.write().unwrap().len());
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Converts the PC half of each `.whacker` for Quest and compares the result
-//! with the Quest half that Unity made from the same project.
+//! Converts the PC bundle of each asset for Quest. For a `.whacker`, compares
+//! the result with the Quest half that Unity made from the same project.
 
 // A failed index here is a bug in a test tool, not a way to crash a host.
 #![allow(clippy::indexing_slicing)]
@@ -9,34 +9,19 @@ use std::{
     fs,
     io::{Cursor, Read},
     path::PathBuf,
-    sync::Mutex,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use bundle_fairy::{Limits, Platform, TargetProfile, convert, inspect};
+use bundle_fairy::{Container, Limits, Platform, TargetProfile, convert, inspect};
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 use zip::{ZipArchive, ZipWriter};
+
+use crate::corpus::{Asset, count, note};
 
 const SHADER: i32 = 48;
 pub const TEXTURES: [i32; 2] = [28, 89];
 const ASSET_BUNDLE: i32 = 142;
-const TARGET: &str = "quest-birp-multiview";
-
-/// Counts by what they count, and notes about single assets.
-static SUMMARY: Mutex<(BTreeMap<String, usize>, BTreeSet<String>)> =
-    Mutex::new((BTreeMap::new(), BTreeSet::new()));
-
-pub fn count(what: impl Into<String>) {
-    if let Ok(mut summary) = SUMMARY.lock() {
-        *summary.0.entry(what.into()).or_default() += 1;
-    }
-}
-
-pub fn note(what: String) {
-    if let Ok(mut summary) = SUMMARY.lock() {
-        summary.1.insert(what);
-    }
-}
+pub const TARGET: &str = "quest-birp-multiview";
 
 pub fn dir() -> PathBuf {
     crate::root().join("target/quest")
@@ -51,39 +36,27 @@ pub fn prepare() -> Result<()> {
     Ok(())
 }
 
-pub fn print_summary() {
-    if let Ok(summary) = SUMMARY.lock() {
-        for (what, count) in &summary.0 {
-            println!("{count:6} {what}");
-        }
-        for note in &summary.1 {
-            println!("  {note}");
-        }
-    }
-}
-
 /// Converts an asset without its Quest half, and compares the two halves where
-/// there is one. Refusing to convert is not a failure here, but is counted.
-pub fn check(id: u32, asset: &[u8]) -> Result<()> {
+/// there is one.
+pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let target = TargetProfile::by_id(TARGET)?;
-    let pc = half(asset, Platform::Windows)?.context("no PC bundle")?;
-    let quest = half(asset, Platform::Android)?;
-    let mut input = asset.to_vec();
+    let id = asset.id;
+    let Some(pc) = half(bytes, Platform::Windows)? else {
+        count("assets without a PC bundle, skipped");
+        return Ok(());
+    };
+    let quest = half(bytes, Platform::Android)?;
+    let mut input = bytes.to_vec();
     if quest.is_some() {
         ensure!(
-            convert(asset, target, &limits)?.bytes == asset,
+            convert(bytes, target, &limits)?.bytes == bytes,
             "an asset for Quest changed"
         );
-        input = without(asset, Platform::Android)?;
+        input = without(bytes, Platform::Android)?;
     }
-    let output = match convert(&input, target, &limits) {
-        Ok(output) => output,
-        Err(error) => {
-            note(format!("{id} refused: {error}"));
-            count("assets refused");
-            return Ok(());
-        }
+    let Some(output) = asset.convert(&input, target)? else {
+        return Ok(());
     };
     ensure!(
         convert(&input, target, &limits)?.bytes == output.bytes,
@@ -93,7 +66,6 @@ pub fn check(id: u32, asset: &[u8]) -> Result<()> {
         convert(&output.bytes, target, &limits)?.bytes == output.bytes,
         "output is not stable"
     );
-    count("assets converted");
     for entry in &output.report.entries {
         if entry.kind != "texture" && entry.kind != "shader" {
             let what = entry.note.as_deref().unwrap_or_default();
@@ -103,8 +75,16 @@ pub fn check(id: u32, asset: &[u8]) -> Result<()> {
             ));
         }
     }
-    check_archive(&input, &output.bytes)?;
-    fs::write(dir().join(format!("{id}.whacker")), &output.bytes)?;
+    // Only sabers have a Quest mod whose package we know how to make.
+    let is_archive = inspect(&output.bytes, &limits)?.container == Container::Archive;
+    ensure!(
+        is_archive == asset.kind.starts_with("saber"),
+        "wrong container"
+    );
+    if is_archive {
+        check_archive(&input, &output.bytes)?;
+        fs::write(dir().join(format!("{id}.whacker")), &output.bytes)?;
+    }
     let ours = half(&output.bytes, Platform::Android)?.context("no Quest bundle")?;
     fs::write(dir().join(format!("{id}-pc.bundle")), &pc)?;
     fs::write(dir().join(format!("{id}-ours.bundle")), &ours)?;
@@ -124,8 +104,14 @@ pub(crate) fn half(asset: &[u8], platform: Platform) -> Result<Option<Vec<u8>>> 
     Ok(half.map(|(_, (_, bytes))| bytes))
 }
 
+/// An asset without the bundle for one platform. A bare bundle has no other to
+/// remove.
 pub fn without(asset: &[u8], platform: Platform) -> Result<Vec<u8>> {
-    let found = inspect(asset, &Limits::default())?.bundles;
+    let found = inspect(asset, &Limits::default())?;
+    if found.container == Container::Bundle {
+        return Ok(asset.to_vec());
+    }
+    let found = found.bundles;
     let mut archive = ZipArchive::new(Cursor::new(asset))?;
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..archive.len() {
@@ -272,14 +258,14 @@ pub fn pixels(bundle: &Bundle, value: &Value) -> Result<Vec<u32>> {
     let mut out = vec![0; width * height];
     let decoded = match number(value, "m_TextureFormat")? {
         3 => {
-            for (out, pixel) in out.iter_mut().zip(data.chunks_exact(3)) {
-                *out = u32::from_le_bytes([pixel[2], pixel[1], pixel[0], 255]);
+            for (out, &[r, g, b]) in out.iter_mut().zip(data.as_chunks::<3>().0) {
+                *out = u32::from_le_bytes([b, g, r, 255]);
             }
             Ok(())
         }
         4 => {
-            for (out, pixel) in out.iter_mut().zip(data.chunks_exact(4)) {
-                *out = u32::from_le_bytes([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            for (out, &[r, g, b, a]) in out.iter_mut().zip(data.as_chunks::<4>().0) {
+                *out = u32::from_le_bytes([b, g, r, a]);
             }
             Ok(())
         }

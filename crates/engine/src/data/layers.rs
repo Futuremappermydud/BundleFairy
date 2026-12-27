@@ -2,11 +2,11 @@
 //! levels in Unity order. Transfer encoding and sampling belong to the array.
 
 use super::{
-    BC7, Bundle, DXT1, DXT1_CRUNCHED, DXT5, DXT5_CRUNCHED, Limits, RGB24, RGBA32, Source, Stream,
-    TEXTURE_2D, Value, check_crunch, compressed, integer, size, texture_bytes, texture_layout,
-    to_rgba8,
+    BC7, Bundle, DXT1, DXT1_CRUNCHED, DXT3, DXT5, DXT5_CRUNCHED, Limits, RGB24, RGBA32, Source,
+    Stream, TEXTURE_2D, Value, compressed, crunch_payload, integer, size, texture_bytes,
+    texture_layout, to_rgba8,
 };
-use bundle_fairy_texture::{unity_crunch_to_rgba8, volume_texels};
+use bundle_fairy_texture::{uncrunch, volume_texels};
 
 /// Decline ambiguous or unsupported input so the original textures can stay in use.
 pub(crate) fn decode(bundle: &Bundle, value: &Value, limits: &Limits) -> Option<Vec<u8>> {
@@ -50,7 +50,7 @@ fn decode_data(value: &Value, data: &[u8], limits: &Limits) -> Option<Vec<u8>> {
             }
             out
         }
-        DXT1 | DXT5 | BC7 => {
+        DXT1 | DXT3 | DXT5 | BC7 => {
             // Match the palette used for a standalone PC texture.
             let source = if format == DXT1 && data.len() > 1024 {
                 Source::Bc1Pc
@@ -59,9 +59,10 @@ fn decode_data(value: &Value, data: &[u8], limits: &Limits) -> Option<Vec<u8>> {
             };
             to_rgba8(data, source, layout, limits).ok()?.data
         }
-        DXT1_CRUNCHED | DXT5_CRUNCHED if layout.mips == 1 => {
-            check_crunch(value, TEXTURE_2D, data, format, limits).ok()?;
-            unity_crunch_to_rgba8(data, limits).ok()?
+        DXT1_CRUNCHED | DXT5_CRUNCHED => {
+            let payload = crunch_payload(value, TEXTURE_2D, data, format, limits).ok()?;
+            let (source, blocks) = uncrunch(payload, layout, limits).ok()?;
+            to_rgba8(&blocks, source, layout, limits).ok()?.data
         }
         _ => return None,
     };
@@ -109,7 +110,7 @@ mod tests {
 
     #[test]
     fn checks_blocks_for_each_mip_including_the_tail() {
-        for (format, block) in [(DXT1, 8), (DXT5, 16), (BC7, 16)] {
+        for (format, block) in [(DXT1, 8), (DXT3, 16), (DXT5, 16), (BC7, 16)] {
             let limits = Limits::default();
             let full = vec![1; 2 * block];
             let src = texture(format, 2, full.len());

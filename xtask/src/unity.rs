@@ -1,7 +1,7 @@
 //! Loads bundles in a real Unity editor. See `harness/README.md`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
     fs,
@@ -63,10 +63,24 @@ impl Entry {
         if result["loaded"] != true {
             return Some(format!("did not load: {}", result["errors"]));
         }
-        if result["instantiated"] != true {
-            return Some("no prefab could be instantiated".into());
+        let count = |field: &str| result[field].as_array().map_or(0, Vec::len);
+        if count("assets") == 0 {
+            return Some("has no assets".into());
+        }
+        let (prefabs, instantiated) = (count("prefabs"), &result["instantiated"]);
+        if *instantiated != prefabs {
+            return Some(format!(
+                "{instantiated} of {prefabs} prefabs could be instantiated"
+            ));
         }
         None
+    }
+
+    /// The first line of each error that Unity logged.
+    fn errors(&self) -> BTreeSet<&str> {
+        let errors = self.result.get("errors").and_then(Value::as_array);
+        let errors = errors.into_iter().flatten().filter_map(Value::as_str);
+        errors.filter_map(|error| error.lines().next()).collect()
     }
 
     fn compared(&self) -> Value {
@@ -458,6 +472,10 @@ fn summarize(entries: &[Entry]) -> Result<()> {
             failed += 1;
             println!("FAILED {}: {failure}", entry.label());
         }
+        // Some originals log errors as well, so this is no failure by itself.
+        for error in entry.errors() {
+            println!("logged by {}: {error}", entry.label());
+        }
         let result = &entry.result;
         errors += usize::from(len(&result["errors"]) > 0);
         warnings += usize::from(len(&result["warnings"]) > 0);
@@ -516,12 +534,41 @@ mod tests {
         entry
     }
 
+    fn loaded(prefabs: &[&str], instantiated: usize) -> Value {
+        json!({
+            "loaded": true, "assets": [{ "type": "Material" }],
+            "prefabs": prefabs, "instantiated": instantiated,
+        })
+    }
+
+    #[test]
+    fn every_prefab_must_be_instantiated() {
+        let failure = |result| entry_with(result).failure();
+        assert_eq!(failure(loaded(&["_CustomSaber"], 1)), None);
+        assert_eq!(
+            failure(loaded(&["Sky", "Floor"], 1)).unwrap(),
+            "1 of 2 prefabs could be instantiated"
+        );
+        // Some bundles of Vivify maps only have materials.
+        assert_eq!(failure(loaded(&[], 0)), None);
+        let empty = json!({ "loaded": true, "assets": [], "prefabs": [], "instantiated": 0 });
+        assert_eq!(failure(empty).unwrap(), "has no assets");
+    }
+
+    #[test]
+    fn lists_each_logged_error_once() {
+        let entry = entry_with(json!({ "errors": ["b\nat x", "a", "b\nat y"] }));
+        assert_eq!(entry.errors(), BTreeSet::from(["a", "b"]));
+        assert!(entry_with(json!({})).errors().is_empty());
+    }
+
     #[test]
     fn only_the_path_may_differ() {
         let result = |path: &str, bundle: &str| {
-            entry_with(json!({
-                "path": path, "bundleName": bundle, "loaded": true, "instantiated": true,
-            }))
+            let mut result = loaded(&["_CustomSaber"], 1);
+            result["path"] = path.into();
+            result["bundleName"] = bundle.into();
+            entry_with(result)
         };
         let count = |a, b| pair(&[a], &[b], Entry::label);
         assert_eq!(count(result("a", "x"), result("b", "x")), 0);

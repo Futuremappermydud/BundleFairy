@@ -1,7 +1,7 @@
 //! Reads and edits Unity's `Shader` objects: the parsed form, which has
 //! keywords, state and bindings, and the compiled programs it refers to.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::RangeInclusive};
 
 use bundle_fairy_core::{Error, Limits, Result};
 use bundle_fairy_unity::{
@@ -264,6 +264,36 @@ pub fn segment(shader: &Value, field: &str, platform: usize) -> Result<(u64, boo
         .as_u64()
         .ok_or_else(|| Error::Malformed(format!("{field} is not a number")))?;
     Ok((value, segmented))
+}
+
+/// `m_GpuProgramType` for Direct3D 11.
+pub const D3D11_PROGRAMS: RangeInclusive<i64> = 15..=22;
+/// The same for OpenGL ES 3.1 with extensions, 3.1 and 3.0.
+pub const GLES3_PROGRAMS: RangeInclusive<i64> = 2..=4;
+
+/// Leaves only the records of one graphics API. The legacy parsed form mixes
+/// those of all, each with places in its own segment. The program type tells
+/// them apart.
+pub fn keep_programs(pass: &mut Value, types: RangeInclusive<i64>) -> Result<()> {
+    for stage in STAGES {
+        let Some(stage) = pass.get_mut(stage) else {
+            continue;
+        };
+        let records = array_mut(stage.field_mut("m_SubPrograms")?)?;
+        if records.is_empty() {
+            continue;
+        }
+        records.retain(|record| {
+            let kind = record.get("m_GpuProgramType").and_then(Value::as_i64);
+            kind.is_some_and(|kind| types.contains(&kind))
+        });
+        if records.is_empty() {
+            return Err(Error::Unsupported(
+                "a stage without variants for this graphics API".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A pass's `m_NameIndices`, which gives every name in it a number.

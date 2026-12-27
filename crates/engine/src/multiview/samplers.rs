@@ -374,6 +374,7 @@ mod tests {
             })
             .collect();
         Module {
+            layout: Default::default(),
             stage: Stage::Pixel,
             inputs: vec![],
             outputs: vec![],

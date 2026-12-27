@@ -1,21 +1,30 @@
-//! Converts the Quest half of each `.whacker` for PC and compares the result
-//! with the PC half that Unity made from the same project.
+//! Converts Quest bundles for PC. For a `.whacker`, compares the result with the
+//! PC half that Unity made from the same project.
 
 #![allow(clippy::indexing_slicing)]
 
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use bundle_fairy::{Limits, Platform, TargetProfile, convert};
+use bundle_fairy::{Container, Limits, Platform, TargetProfile, convert, inspect};
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
-use crate::quest::{
-    TEXTURES, check_archive, count, half, note, number, pixels, psnr, text, without,
+use crate::{
+    corpus::{Asset, count, expect, note},
+    quest::{TEXTURES, check_archive, half, number, pixels, psnr, text, without},
+    render::{passes, shaders},
+    serialized::check_components,
 };
 
 const SHADER: i32 = 48;
 const ASSET_BUNDLE: i32 = 142;
 const TARGETS: [&str; 2] = ["pc-birp-spi", "pc-birp-sp"];
+/// Why Quest shaders from Unity 2021 or later cannot be converted yet.
+const NEW_QUEST_SHADER: &str = "a Quest shader from Unity 2021 or later";
+/// Why none with a geometry stage can.
+const QUEST_GEOMETRY: &str = "tessellation and geometry shaders from Quest";
+/// The bit of a geometry stage in `m_ProgramMask`.
+const GEOMETRY_BIT: u64 = 1 << 3;
 
 pub fn dir() -> PathBuf {
     crate::root().join("target/pc")
@@ -30,46 +39,71 @@ pub fn prepare() -> Result<()> {
     Ok(())
 }
 
-/// Assets without a Quest half are converted to Quest first.
-pub fn check(id: u32, asset: &[u8]) -> Result<()> {
+/// Assets without a Quest half are converted to Quest first. All of those have to
+/// make it back, except the ones from Unity 2021 or later, or with a geometry shader.
+pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let limits = Limits::default();
+    let id = asset.id;
     let save =
         |kind: &str, bundle: &[u8]| fs::write(dir().join(format!("{id}-{kind}.bundle")), bundle);
-    let unity = half(asset, Platform::Windows)?;
-    let has_quest = half(asset, Platform::Android)?.is_some();
+    let unity = half(bytes, Platform::Windows)?;
+    let has_quest = half(bytes, Platform::Android)?.is_some();
     let input = if has_quest {
-        without(asset, Platform::Windows)?
+        without(bytes, Platform::Windows)?
     } else {
         let quest = TargetProfile::by_id("quest-birp-multiview")?;
-        without(&convert(asset, quest, &limits)?.bytes, Platform::Windows)?
+        let Some(quest) = asset.convert(bytes, quest)? else {
+            return Ok(());
+        };
+        without(&quest.bytes, Platform::Windows)?
     };
     let quest = half(&input, Platform::Android)?.context("no Quest bundle")?;
     save("quest", &quest)?;
+    // The version to draw next to ours, see `render pc`.
+    if let Some(original) = &unity {
+        save(if has_quest { "unity" } else { "original" }, original)?;
+    }
     // Without a Quest half by Unity there is nothing to compare metadata with.
     let unity = unity.filter(|_| has_quest);
-    if let Some(unity) = &unity {
-        save("unity", unity)?;
-    }
     let from = if has_quest {
         "Unity's Quest"
     } else {
         "our own Quest"
     };
+    let bundles = inspect(bytes, &limits)?.bundles;
+    let is_new = bundles.iter().any(|bundle| {
+        let major = bundle.unity_version.split('.').next();
+        major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 2021))
+    });
+    let refusal = if has_geometry(&quest)? {
+        Some(QUEST_GEOMETRY)
+    } else {
+        is_new.then_some(NEW_QUEST_SHADER)
+    };
     for target in TARGETS {
         let profile = TargetProfile::by_id(target)?;
-        let output = match convert(&input, profile, &limits) {
-            Ok(output) => output,
-            Err(error) => {
-                note(format!("{id} {target} refused: {error}"));
-                count(format!("{target} from {from}: refused"));
-                continue;
+        let output = if has_quest {
+            asset.convert(&input, profile)?
+        } else {
+            let output = convert(&input, profile, &limits);
+            let output = expect(output, refusal).context(target)?;
+            if let Some(output) = &output {
+                check_components(&output.bytes).context(target)?;
             }
+            output
+        };
+        let Some(output) = output else {
+            note(format!("{id} {target} from {from}: refused"));
+            count(format!("{target} from {from}: refused"));
+            continue;
         };
         ensure!(
             convert(&input, profile, &limits)?.bytes == output.bytes,
             "output is not deterministic"
         );
-        check_archive(&input, &output.bytes)?;
+        if inspect(&input, &limits)?.container == Container::Archive {
+            check_archive(&input, &output.bytes)?;
+        }
         let ours = half(&output.bytes, Platform::Windows)?.context("no PC bundle")?;
         save(target, &ours)?;
         if let Some(unity) = &unity {
@@ -78,6 +112,18 @@ pub fn check(id: u32, asset: &[u8]) -> Result<()> {
         count(format!("{target} from {from}: converted"));
     }
     Ok(())
+}
+
+fn has_geometry(bundle: &[u8]) -> Result<bool> {
+    for shader in shaders(bundle)?.values() {
+        for pass in passes(shader)? {
+            let mask = pass.field("m_ProgramMask")?.as_u64().unwrap_or_default();
+            if mask & GEOMETRY_BIT != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {

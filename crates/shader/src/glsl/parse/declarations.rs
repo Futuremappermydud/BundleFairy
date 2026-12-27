@@ -271,8 +271,11 @@ impl<'a> Parser<'a, '_> {
             );
         }
         let (semantic, index) = if prefix == "SV_Target" {
+            // As the author wrote it, and HLSL does not care about case.
             let suffix = name
-                .strip_prefix(prefix)
+                .split_at_checked(prefix.len())
+                .filter(|(start, _)| start.eq_ignore_ascii_case(prefix))
+                .map(|(_, suffix)| suffix)
                 .ok_or_else(|| self.unknown("fragment output name"))?;
             let index = suffix
                 .parse()

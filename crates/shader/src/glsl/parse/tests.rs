@@ -31,6 +31,15 @@ fn expressions(module: &Module) -> Vec<Expr> {
 }
 
 #[test]
+fn outputs_can_be_named_in_any_case() {
+    let shader = parse_pair(
+        "void main() { gl_Position = vec4(1.); }",
+        &fragment().replace("SV_Target0", "SV_TARGET0"),
+    );
+    assert_eq!(shader.fragment.outputs[0].name, "SV_TARGET");
+}
+
+#[test]
 fn preprocessor_scopes_macros_per_stage() {
     let vertex = r#"
         #define ID(t) t
@@ -452,5 +461,21 @@ fn unknown_qualifiers_types_and_functions_are_unsupported() {
             parse(&source(vertex, fragment(), 310), &Limits::default()),
             Err(Error::Unsupported(_))
         ));
+    }
+}
+
+#[test]
+fn programs_with_more_stages_are_unsupported() {
+    let pair = source("void main(){gl_Position=vec4(0.);}", fragment(), 310);
+    assert!(parse(&pair, &Limits::default()).is_ok());
+    for stage in ["HULL", "DOMAIN", "GEOMETRY"] {
+        let more = format!("{pair}#ifdef {stage}\n#version 310 es\nvoid main(){{}}\n#endif\n");
+        assert!(
+            matches!(
+                parse(&more, &Limits::default()),
+                Err(Error::Unsupported(reason)) if reason == "tessellation and geometry stages in GLSL"
+            ),
+            "{stage}"
+        );
     }
 }

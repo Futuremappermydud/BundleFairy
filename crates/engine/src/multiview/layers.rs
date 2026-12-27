@@ -165,6 +165,7 @@ mod tests {
 
     fn stage(count: usize) -> Module {
         Module {
+            layout: Default::default(),
             stage: if count == 0 {
                 Stage::Vertex
             } else {
