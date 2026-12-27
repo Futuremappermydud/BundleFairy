@@ -186,7 +186,7 @@ impl<'a> Unity<'a> {
         let (vs, ps) = if let Some(fragment) = fragment {
             let lower = |stage, variant: &StageVariant| {
                 let program = self.blob.resolve(pass, stage, variant)?;
-                ir::lower_for_hlsl(&stage_input(&program)?)
+                ir::lower(&stage_input(&program)?)
             };
             (
                 lower("progVertex", vertex)?,

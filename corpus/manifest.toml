@@ -1926,7 +1926,6 @@ map = "43999"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "texture of class 117"
 quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
@@ -1942,7 +1941,6 @@ map = "43999"
 
 [asset.refused]
 pc-urp-spi = "more than two forward passes"
-quest-birp-multiview = "texture of class 117"
 quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
@@ -2074,10 +2072,6 @@ md5 = "b9a6fcc7102e16978d977969c4203685"
 url = "https://cdn.repo.totalbs.dev/2815762046.vivify"
 map = "51304"
 
-[asset.refused]
-quest-birp-multiview = "translating bfi to GLSL"
-quest-urp-multiview = "translating bfi to GLSL"
-
 [[asset]]
 id = 148150000
 name = "[RSIH] Fall Away (Windows 2021)"
@@ -2089,10 +2083,6 @@ md5 = "91668b61e74d9e801b063a64c57d0ab1"
 url = "https://cdn.repo.totalbs.dev/148150000.vivify"
 map = "51304"
 
-[asset.refused]
-quest-birp-multiview = "translating bfi to GLSL"
-quest-urp-multiview = "translating bfi to GLSL"
-
 [[asset]]
 id = 3574805476
 name = "[RSIH] Fall Away (Android 2021)"
@@ -2103,11 +2093,6 @@ license = "none stated"
 md5 = "04ad6ab23fbacfc5fe23779a7481ea9c"
 url = "https://cdn.repo.totalbs.dev/3574805476.vivify"
 map = "51304"
-
-[asset.refused]
-pc-birp-spi = "texture of class 187"
-pc-urp-spi = "texture of class 187"
-pc-birp-sp = "texture of class 187"
 
 [[asset]]
 id = 1425085518

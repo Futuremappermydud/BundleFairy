@@ -99,7 +99,6 @@ struct Lower<'a> {
     passes_position: bool,
     /// The number of this instance of a hull phase.
     phase_instance: Option<u32>,
-    hlsl: bool,
 }
 
 type SignatureElements = Vec<SignatureElement>;
@@ -133,22 +132,11 @@ fn decode(input: &StageInput) -> Result<(Program, SignatureElements, SignatureEl
 
 /// Translates a vertex or pixel program.
 pub fn lower(input: &StageInput) -> Result<Module> {
-    lower_stage(input, false)
-}
-
-/// Permit export-only operations without changing which programs the
-/// platform converter accepts.
-pub fn lower_for_hlsl(input: &StageInput) -> Result<Module> {
-    lower_stage(input, true)
-}
-
-fn lower_stage(input: &StageInput, hlsl: bool) -> Result<Module> {
     let (program, inputs, outputs) = decode(input)?;
     if !matches!(program.stage, Stage::Vertex | Stage::Pixel) {
         return Err(unsupported(format!("{} program", program.stage)));
     }
     let mut lower = Lower::new(&program, input, Module::new(program.stage), false)?;
-    lower.hlsl = hlsl;
     lower.signature_inputs(&inputs)?;
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
@@ -178,7 +166,6 @@ impl<'a> Lower<'a> {
             temp_base: 0,
             passes_position,
             phase_instance: None,
-            hlsl: false,
         })
     }
 
@@ -1274,10 +1261,18 @@ impl Lower<'_> {
             _ => None,
         };
         if let Some(function) = function {
-            return Ok(unary(
-                function,
-                self.argument(operation, 0, lanes, Scalar::Float)?,
-            ));
+            let input = self.argument(operation, 0, lanes, Scalar::Float)?;
+            if opcode == O::Log && is_lowered(self.module.body.last(), &input) {
+                // Direct3D gives NaN for a negative number. OpenGL leaves it
+                // undefined, and Adreno GPUs can use the absolute value.
+                let kind = ExprKind::Select(
+                    Box::new(compare(Comparison::Less, input.clone(), Expr::float(0.0))),
+                    Box::new(Expr::float(f32::NAN)),
+                    Box::new(unary(function, input)),
+                );
+                return Ok(Expr::new(Scalar::Float, 1, kind));
+            }
+            return Ok(unary(function, input));
         }
         let comparison = match opcode {
             O::Eq | O::Ieq => Some(Comparison::Equal),
@@ -1380,7 +1375,7 @@ impl Lower<'_> {
                 };
                 Ok(Expr::binary(operator, value, amount))
             }
-            O::Bfi if self.hlsl => {
+            O::Bfi => {
                 // Width and offset use the low five bits of each lane. Insert
                 // into the base without changing any bits outside the mask.
                 let width = self.shift(operation, 0, lanes)?;
@@ -1634,6 +1629,33 @@ impl Lower<'_> {
 }
 
 // Helpers
+
+/// Whether `input` is a component that the statement before it adds a negative
+/// constant to, as `pow(x - 0.5, y)` does. Others are rarely negative.
+fn is_lowered(previous: Option<&Statement>, input: &Expr) -> bool {
+    let ExprKind::Swizzle(read, lanes) = &input.kind else {
+        return false;
+    };
+    let Some(Statement::Assign {
+        place,
+        components,
+        value,
+    }) = previous
+    else {
+        return false;
+    };
+    let is_same = matches!(place, Place::Temp { int: false, .. })
+        && matches!(&read.kind, ExprKind::Read(from) if from == place)
+        && lanes.len() == 1
+        && lanes == components;
+    let is_negative = |value: &Expr| {
+        matches!(&value.kind, ExprKind::Literal(bits)
+            if matches!(bits.as_slice(), [bits] if f32::from_bits(*bits) < 0.0))
+    };
+    is_same
+        && matches!(&value.kind, ExprKind::Binary(Binary::Add, a, b)
+            if is_negative(a) || is_negative(b))
+}
 
 fn compare(comparison: Comparison, a: Expr, b: Expr) -> Expr {
     let kind = ExprKind::Compare(comparison, Box::new(a), Box::new(b));
