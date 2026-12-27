@@ -510,6 +510,44 @@ fn bfi_masks_counts_and_inserts_each_lane_into_its_base() {
 }
 
 #[test]
+fn signed_log_guards_only_the_biased_component() {
+    use RegisterFile::Temp;
+    let shader = |opcode, bias: f32, lane, absolute| {
+        let dst = operand(Temp, &[0], Components::Mask(ComponentMask::from_bits(1)));
+        let mut args = vec![dst.clone(), one(Temp, &[0], Component::Y)];
+        if opcode == Opcode::Mad {
+            args.push(one(Temp, &[0], Component::W));
+        }
+        args.push(Operand {
+            kind: OperandKind::Immediate(bias.to_bits()),
+            components: Components::Scalar,
+            ..dst.clone()
+        });
+        let mut input = one(Temp, &[0], lane);
+        input.absolute = absolute;
+        let code = vec![
+            operation(opcode, args),
+            operation(Opcode::Log, vec![dst, input]),
+            export(Component::X),
+        ];
+        let module = for_quest(lowered(&vertex_model(code, 5)).unwrap());
+        source(&module, &fragment())
+    };
+    let nan = "uintBitsToFloat(2143289344u)";
+    for op in [Opcode::Add, Opcode::Mad] {
+        let guarded = shader(op, -0.5, Component::X, false);
+        assert!(
+            guarded.contains(nan) && guarded.contains("< 0.0") && guarded.contains("log2("),
+            "{guarded}"
+        );
+        assert!(!shader(op, 0.5, Component::X, false).contains(nan));
+        assert!(!shader(op, 0.0, Component::X, false).contains(nan));
+        assert!(!shader(op, -0.5, Component::Y, false).contains(nan));
+        assert!(!shader(op, -0.5, Component::X, true).contains(nan));
+    }
+}
+
+#[test]
 fn bfi_with_register_counts_emits_es30_shifts() {
     use RegisterFile::{Output, Temp};
     let bfi = operation(

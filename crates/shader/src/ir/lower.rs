@@ -1335,10 +1335,21 @@ impl Lower<'_> {
             _ => None,
         };
         if let Some(function) = function {
-            return Ok(unary(
-                function,
-                self.argument(operation, 0, lanes, Scalar::Float)?,
-            ));
+            let input = self.argument(operation, 0, lanes, Scalar::Float)?;
+            if matches!(opcode, O::Log) && negative_bias(self.module.body.last(), &input) {
+                // SM4 log returns NaN for negative inputs. GLES leaves this
+                // undefined and Adreno can silently take the absolute value.
+                // Preserve zero (log2(0) = -inf) and propagate the NaN through
+                // any subsequent power calculation until the actual saturate.
+                let test = compare(Comparison::Less, input.clone(), Expr::float(0.0));
+                let kind = ExprKind::Select(
+                    Box::new(test),
+                    Box::new(Expr::float(f32::NAN)),
+                    Box::new(unary(function, input)),
+                );
+                return Ok(Expr::new(Scalar::Float, 1, kind));
+            }
+            return Ok(unary(function, input));
         }
         let comparison = match opcode {
             O::Eq | O::Ieq => Some(Comparison::Equal),
@@ -1668,6 +1679,37 @@ impl Lower<'_> {
 }
 
 // Helpers
+
+/// Recognize a scalar add or multiply-add with a negative bias feeding
+/// log directly. Leave clamped, absolute and unrelated inputs alone.
+fn negative_bias(previous: Option<&Statement>, input: &Expr) -> bool {
+    let ExprKind::Swizzle(base, lanes) = &input.kind else {
+        return false;
+    };
+    let ExprKind::Read(Place::Temp {
+        register,
+        int: false,
+    }) = &base.kind
+    else {
+        return false;
+    };
+    let Some(Statement::Assign {
+        place: Place::Temp {
+            register: written,
+            int: false,
+        },
+        components,
+        value,
+    }) = previous
+    else {
+        return false;
+    };
+    if register != written || lanes.len() != 1 || lanes != components {
+        return false;
+    }
+    let negative = |expr: &Expr| matches!(&expr.kind, ExprKind::Literal(words) if matches!(words.as_slice(), [bits] if f32::from_bits(*bits) < 0.0));
+    matches!(&value.kind, ExprKind::Binary(Binary::Add, a, b) if negative(a) || negative(b))
+}
 
 fn compare(comparison: Comparison, a: Expr, b: Expr) -> Expr {
     let kind = ExprKind::Compare(comparison, Box::new(a), Box::new(b));
