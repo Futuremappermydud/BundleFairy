@@ -45,6 +45,15 @@ pub fn lower_pipeline(
         None => None,
     };
     let geometry = lower_stage(geometry, Stage::Geometry)?;
+    // Tessellation makes triangles here, and OpenGL does not link others.
+    if let Layout::Geometry { input, .. } = geometry.layout
+        && patch.is_some()
+        && input != Primitive::Triangle
+    {
+        return Err(unsupported(
+            "a geometry shader that does not take the triangles of its tessellation",
+        ));
+    }
     let mut pipeline = Pipeline {
         vertex,
         patch,

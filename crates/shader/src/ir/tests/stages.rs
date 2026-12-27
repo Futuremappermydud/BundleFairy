@@ -475,6 +475,27 @@ fn hull_programs_that_do_more_are_refused() {
 }
 
 #[test]
+fn a_geometry_program_has_to_take_what_tessellation_makes() {
+    let run = |primitive| {
+        let mut code = vec![declare(Declaration::GsInputPrimitive(primitive))];
+        code.extend(passthrough());
+        let (hull, domain) = (hull(phases()), domain(Vec::new()));
+        lower_pipeline(
+            &input(&simple_vertex(plain())),
+            Some((&input(&hull), &input(&domain))),
+            &input(&geometry(code)),
+        )
+    };
+    assert!(run(InputPrimitive::Triangle).is_ok());
+    for other in [InputPrimitive::Point, InputPrimitive::Line] {
+        assert_eq!(
+            refusal(run(other)),
+            "a geometry shader that does not take the triangles of its tessellation"
+        );
+    }
+}
+
+#[test]
 fn a_domain_program_reads_its_point_in_the_triangle() {
     let code = vec![operation(
         Opcode::Mul,
