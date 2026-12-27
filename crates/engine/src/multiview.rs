@@ -361,12 +361,50 @@ fn keep_d3d11(pass: &mut Value) -> Result<()> {
 }
 
 /// One variant of a stage in the parsed form.
+#[derive(Clone)]
 pub struct Variant {
     /// Sorted, with local ones included.
     pub keywords: Vec<String>,
     pub program: ShaderProgram,
     pub parsed: Value,
     pub group: usize,
+}
+
+// On GLES the vertex record selects the entire linked program. When only the
+// fragment stage has permutations, its keys must drive the linked records.
+fn fragment_keys(vertices: &[Variant], fragments: &[Variant]) -> Result<bool> {
+    let [vertex] = vertices else { return Ok(false) };
+    if !vertex.keywords.is_empty() || fragments.iter().all(|f| f.keywords.is_empty()) {
+        return Ok(false);
+    }
+    let mut seen = BTreeSet::new();
+    for fragment in fragments {
+        if fragment.group != vertex.group
+            || fragment.parsed.get("m_ShaderHardwareTier")
+                != vertex.parsed.get("m_ShaderHardwareTier")
+            || !seen.insert(&fragment.keywords)
+        {
+            return Err(Error::Unsupported(
+                "ambiguous fragment-only variants".into(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn keyed_vertex(vertex: &Variant, fragment: &Variant) -> Result<Variant> {
+    let mut copy = vertex.clone();
+    copy.keywords.clone_from(&fragment.keywords);
+    copy.program.keywords.clone_from(&fragment.program.keywords);
+    copy.program
+        .local_keywords
+        .clone_from(&fragment.program.local_keywords);
+    for field in keyword_fields(&vertex.parsed) {
+        copy.parsed
+            .field_mut(field)?
+            .clone_from(fragment.parsed.field(field)?);
+    }
+    Ok(copy)
 }
 
 struct Output<'a> {
@@ -455,7 +493,18 @@ impl Output<'_> {
         let mut names = Names::empty();
         let (mut vertex_records, mut fragment_records) = (Records::default(), Records::default());
         let keyword = player.map(|(_, index)| *index);
-        for vertex in &vertices {
+        let by_fragment = !tessellated && fragment_keys(&vertices, &fragments)?;
+        let keys = if by_fragment { &fragments } else { &vertices };
+        for key in keys {
+            let specialized;
+            let vertex = if by_fragment && let [generic] = vertices.as_slice() {
+                self.notes
+                    .insert("linked a shared vertex program for each fragment keyword set");
+                specialized = keyed_vertex(generic, key)?;
+                &specialized
+            } else {
+                key
+            };
             let screen = vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS);
             // Only commit a receiver when both its mono and stereo programs
             // translate. Preserve the existing fallback for every other case.
@@ -503,6 +552,11 @@ impl Output<'_> {
             };
             for (multiview, (mut program, notes)) in [false, true].into_iter().zip(variants) {
                 program.keywords.clone_from(&vertex.program.keywords);
+                if by_fragment {
+                    program
+                        .local_keywords
+                        .clone_from(&vertex.program.local_keywords);
+                }
                 set_multiview(&mut program, multiview);
                 self.notes.extend(notes);
                 self.push_variant(
@@ -1601,6 +1655,37 @@ mod tests {
             (4, 4, 1)
         );
         assert_eq!((transforms.array_size, transforms.offset), (32, 192 * 16));
+    }
+
+    #[test]
+    fn shared_vertex_retains_fragment_choices_and_rejects_ambiguity() {
+        let mut vertex = variant(&[], &[]);
+        vertex.parsed = fields(vec![("m_KeywordIndices", Value::Array(vec![]))]);
+        let vertices = [vertex];
+        let mut fragments = [variant(&["A"], &[]), variant(&["B"], &[])];
+        for (index, fragment) in fragments.iter_mut().enumerate() {
+            fragment.parsed = fields(vec![(
+                "m_KeywordIndices",
+                Value::Array(vec![Value::U16(index as u16)]),
+            )]);
+        }
+        assert!(fragment_keys(&vertices, &fragments).unwrap());
+        assert_eq!(geometry::pair(&fragments, &vertices).unwrap(), [0, 0]);
+        for fragment in &fragments {
+            let linked = keyed_vertex(&vertices[0], fragment).unwrap();
+            assert_eq!(linked.parsed, fragment.parsed);
+            assert_eq!(linked.program.keywords, fragment.program.keywords);
+            assert_eq!(
+                matching(&linked, &fragments).unwrap().keywords,
+                fragment.keywords
+            );
+        }
+        assert!(vertices[0].keywords.is_empty());
+        assert!(!fragment_keys(&fragments, &vertices).unwrap());
+        fragments[1].group = 1;
+        assert!(fragment_keys(&vertices, &fragments).is_err());
+        fragments[1] = fragments[0].clone();
+        assert!(fragment_keys(&vertices, &fragments).is_err());
     }
 
     #[test]

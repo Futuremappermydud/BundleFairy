@@ -98,8 +98,10 @@ impl Output<'_> {
                 ));
             }
         }
-        let g = pair(&vertices, &geometries)?;
-        let f = pair(&vertices, &fragments)?;
+        let by_fragment = !tessellated && fragment_keys(&vertices, &fragments)?;
+        let keys = if by_fragment { &fragments } else { &vertices };
+        let g = pair(keys, &geometries)?;
+        let f = pair(keys, &fragments)?;
         let mut hulls = self.variants(form, pass, "progHull", false)?;
         let stereo_hulls = self.variants(form, pass, "progHull", true)?;
         let mut domains = self.variants(form, pass, "progDomain", false)?;
@@ -118,7 +120,7 @@ impl Output<'_> {
                 .insert("preserved hull and domain stages before geometry");
             h.into_iter().zip(d).map(Some).collect()
         } else {
-            vec![None; vertices.len()]
+            vec![None; keys.len()]
         };
         let mut screen_hints = [
             StereoTextures::default(),
@@ -134,13 +136,24 @@ impl Output<'_> {
             }
         }
         let mut records = Records::default();
-        for (((vertex, gi), fi), patch) in vertices.iter_mut().zip(g).zip(f).zip(patches) {
+        for (index, ((gi, fi), patch)) in g.into_iter().zip(f).zip(patches).enumerate() {
             let geom = geometries
                 .get(gi)
                 .ok_or_else(|| Error::Malformed("geometry variant index".into()))?;
             let fragment = fragments
                 .get(fi)
                 .ok_or_else(|| Error::Malformed("fragment variant index".into()))?;
+            let mut specialized;
+            let vertex = if by_fragment && let [generic] = vertices.as_slice() {
+                self.notes
+                    .insert("linked a shared vertex program for each fragment keyword set");
+                specialized = keyed_vertex(generic, fragment)?;
+                &mut specialized
+            } else {
+                vertices
+                    .get_mut(index)
+                    .ok_or_else(|| Error::Malformed("vertex variant index".into()))?
+            };
             let mut required = requirements(vertex) | requirements(geom) | requirements(fragment);
             let pair = if let Some((hi, di)) = patch {
                 let h = hulls
