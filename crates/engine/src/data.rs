@@ -4,7 +4,9 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, Platform, ReportEntry, Result};
-use bundle_fairy_texture::{Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, uncrunch};
+use bundle_fairy_texture::{
+    Astc, Layout, Source, Target, to_bc, to_etc2, to_rgba, to_rgba8, uncrunch,
+};
 use bundle_fairy_unity::{Bundle, FileParts, SerializedFile, Value};
 
 use crate::shader_object::{integer, set_integer};
@@ -37,6 +39,14 @@ const EAC_RG: i64 = 43;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
 const ETC2_RGBA8: i64 = 47;
+const ASTC: [(i64, Astc); 6] = [
+    (48, Astc::X4),
+    (49, Astc::X5),
+    (50, Astc::X6),
+    (51, Astc::X8),
+    (52, Astc::X10),
+    (53, Astc::X12),
+];
 /// Formats that both platforms read.
 const PORTABLE: [i64; 3] = [ALPHA8, RGB24, RGBA32];
 
@@ -64,7 +74,8 @@ pub fn check(
         }
         if [TEXTURE_2D, CUBEMAP].contains(&class) {
             let format = integer(&value, "m_TextureFormat")?;
-            if !PORTABLE.contains(&format) && !compressed.contains(&format) {
+            let is_astc = target == Platform::Android && astc(format).is_some();
+            if !PORTABLE.contains(&format) && !compressed.contains(&format) && !is_astc {
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
         }
@@ -351,8 +362,13 @@ fn compressed(format: i64) -> Option<Source> {
         ETC2_RGBA8 => Source::Etc2Rgba8,
         EAC_R => Source::EacR,
         EAC_RG => Source::EacRg,
-        _ => return None,
+        _ => Source::Astc(astc(format)?),
     })
+}
+
+fn astc(format: i64) -> Option<Astc> {
+    let known = ASTC.iter().find(|(number, _)| *number == format);
+    known.map(|(_, size)| *size)
 }
 
 struct Texture {
@@ -377,6 +393,7 @@ fn convert_texture(
         Platform::Windows => [DXT1, DXT3, DXT5, BC4, BC5, BC6H, BC7, ARGB32].contains(&format),
         Platform::Android => {
             [ETC1, EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA1, ETC2_RGBA8].contains(&format)
+                || astc(format).is_some()
         }
     };
     if PORTABLE.contains(&format) || is_native || data.is_empty() {
@@ -430,6 +447,9 @@ fn convert_texture(
         (Target::Etc2Rgba, _) => (ETC2_RGBA8, "from DXT or BC7 to ETC2 with alpha"),
         (Target::EacR, _) => (EAC_R, "from BC4 to EAC"),
         (Target::EacRg, _) => (EAC_RG, "from BC5 to EAC"),
+        (Target::Bc1, 48..) => (DXT1, "from ASTC to DXT1"),
+        (Target::Bc3, 48..) => (DXT5, "from ASTC to DXT5"),
+        (Target::Rgba8, 48..) => (RGBA32, "from ASTC to RGBA32, because of its size"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
         (Target::Bc4, _) => (BC4, "from EAC to BC4"),
@@ -546,6 +566,33 @@ mod tests {
         assert_eq!((whole.format, whole.data.len()), (DXT1, 16));
         let odd = converted(ETC1, [6, 4], &[0; 16], Platform::Windows).unwrap();
         assert_eq!((odd.format, odd.data.len()), (RGBA32, 6 * 4 * 4));
+    }
+
+    #[test]
+    fn converts_astc() {
+        // One colour with half its alpha, for blocks of each size.
+        let block = |alpha: u8| {
+            let start = [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+            [start, [0, 0, 0, 0, 0, 0, 0, alpha]].concat()
+        };
+        for (format, side) in [(48, 4), (49, 5), (50, 6), (51, 8), (52, 10), (53, 12)] {
+            for (alpha, expected, bytes) in [(255, DXT1, 8), (127, DXT5, 16)] {
+                let data = block(alpha).repeat((8usize).div_ceil(side).pow(2));
+                let texture = converted(format, [8, 8], &data, Platform::Windows).unwrap();
+                assert_eq!((texture.format, texture.data.len()), (expected, 4 * bytes));
+                assert!(
+                    texture.note.starts_with("from ASTC to DXT"),
+                    "{}",
+                    texture.note
+                );
+                assert!(!texture.loses_range);
+            }
+            // Quest has the format too.
+            assert!(converted(format, [8, 8], &block(255), Platform::Android).is_none());
+        }
+        let odd = converted(50, [6, 6], &block(255), Platform::Windows).unwrap();
+        assert_eq!((odd.format, odd.data.len()), (RGBA32, 6 * 6 * 4));
+        assert_eq!(odd.note, "from ASTC to RGBA32, because of its size");
     }
 
     #[test]

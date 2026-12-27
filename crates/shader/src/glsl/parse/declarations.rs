@@ -2,6 +2,26 @@ use super::*;
 use crate::glsl::STEREO_MATRICES;
 use crate::ir::{Block, ExprKind, Texture, Uniform, Varying};
 
+/// The only functions that are read, which have to be exactly these: the name,
+/// what it returns, and the tokens after the first bracket.
+const HELPERS: [(&str, Type, &str); 2] = [
+    // From our own writer.
+    (
+        "bf_toDirect3d",
+        VEC4,
+        "vec4 row ) { return vec4 ( row . x , - row . y , 0.5 * ( row . w - row . z ) , row . w ) ; }",
+    ),
+    // From Unity, for OpenGL ES 3.0, which does not have `bitfieldInsert`.
+    (
+        "int_bitfieldInsert",
+        INT,
+        "int base , int insert , int offset , int bits ) { \
+         uint mask = ~ ( uint ( 0xffffffffu ) << uint ( bits ) ) << uint ( offset ) ; \
+         return int ( ( uint ( base ) & ~ mask ) | \
+         ( ( uint ( insert ) << uint ( offset ) ) & mask ) ) ; }",
+    ),
+];
+
 #[derive(Clone)]
 pub(super) struct Member<'a> {
     name: &'a str,
@@ -227,21 +247,20 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn helper(&mut self, name: &str, data: DataType, q: &Qualifiers) -> Result<()> {
-        if name != "bf_toDirect3d"
-            || data != DataType::Vector(VEC4)
-            || !q.local()
-            || q.constant
-            || self.helper
-            || self.main
-        {
+        let known = HELPERS.iter().find(|(known, ..)| *known == name);
+        let Some((name, _, rest)) = known.filter(|(name, returned, _)| {
+            data == DataType::Vector(*returned)
+                && q.local()
+                && !q.constant
+                && !self.helpers.contains(name)
+                && !self.main
+        }) else {
             return Err(self.unknown(format_args!("function declaration {name}")));
-        }
-        // Recognize exactly the conversion the writer emits.
-        let expected = "vec4 row ) { return vec4 ( row . x , - row . y , 0.5 * ( row . w - row . z ) , row . w ) ; }";
-        for text in expected.split_whitespace() {
+        };
+        for text in rest.split_whitespace() {
             self.require(text)?;
         }
-        self.helper = true;
+        self.helpers.insert(name);
         Ok(())
     }
 
@@ -720,11 +739,11 @@ impl<'a> Parser<'a, '_> {
                 {
                     self.immediates(size)?;
                     self.bind(name, Binding::Immediates)?;
-                } else if !constant && data == DataType::Vector(Type::new(Scalar::Int, 4)) {
+                } else if !constant && matches!(data, DataType::Vector(ty) if ty.width == 4) {
                     let register = self.temp;
                     self.temp += 1;
                     self.module.indexable.push((register, size));
-                    self.bind(name, Binding::Indexable(register))?;
+                    self.bind(name, Binding::Indexable(register, data))?;
                 } else {
                     return Err(self.unknown("local or global array type"));
                 }

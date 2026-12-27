@@ -1,7 +1,7 @@
 //! Reads Unity's combined GLSL ES source into the shader IR.
 
 mod declarations;
-mod expression;
+pub(super) mod expression;
 mod flow;
 #[path = "lexer.rs"]
 mod lexer;
@@ -156,7 +156,7 @@ enum Binding {
         fields: BTreeMap<String, Field>,
         stride: u32,
     },
-    Indexable(u32),
+    Indexable(u32, DataType),
     Immediates,
 }
 
@@ -218,7 +218,8 @@ struct Parser<'a, 't> {
     temp: u32,
     scratch: u32,
     main: bool,
-    helper: bool,
+    /// The functions that the source has, other than `main`.
+    helpers: BTreeSet<&'static str>,
     multiview: bool,
     views: bool,
     loops: usize,
@@ -240,7 +241,7 @@ impl<'a, 't> Parser<'a, 't> {
             temp: 0,
             scratch: 0,
             main: false,
-            helper: false,
+            helpers: BTreeSet::new(),
             multiview,
             views: false,
             loops: 0,

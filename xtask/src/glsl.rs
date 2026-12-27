@@ -15,11 +15,7 @@ const GLES_KINDS: [i64; 3] = [2, 3, 4];
 
 /// What the parser does not support yet, and how many programs need it. All are
 /// from Vivify maps.
-const REFUSED: [(&str, usize); 3] = [
-    ("tessellation and geometry stages in GLSL", 30),
-    ("function declaration int_bitfieldInsert", 4),
-    ("local or global array type", 30),
-];
+const REFUSED: [(&str, usize); 1] = [("tessellation and geometry stages in GLSL", 30)];
 
 pub(crate) fn programs() -> Result<BTreeMap<Vec<u8>, (String, ShaderProgram)>> {
     let mut unique = BTreeMap::new();

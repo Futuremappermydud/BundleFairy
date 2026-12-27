@@ -283,7 +283,7 @@ fn collect_sources(
         let name = old.field("m_ParsedForm")?.field("m_Name")?;
         let name = name.as_str().unwrap_or_default();
         let blobs = [
-            ShaderBlob::read_player(old, 9, &limits)?,
+            ShaderBlob::read_among(old, 9, &limits)?,
             ShaderBlob::read_player(new, 4, &limits)?,
             ShaderBlob::read_player(original, 4, &limits)?,
         ];

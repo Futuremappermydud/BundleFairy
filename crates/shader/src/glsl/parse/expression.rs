@@ -95,7 +95,7 @@ pub(super) fn constant_int(expr: &Expr) -> Option<u32> {
     fold(expr)?.first().copied()
 }
 
-pub(super) fn fold(expr: &Expr) -> Option<Vec<u32>> {
+pub(in crate::glsl) fn fold(expr: &Expr) -> Option<Vec<u32>> {
     let values = match &expr.kind {
         ExprKind::Literal(words) => words.clone(),
         ExprKind::Swizzle(value, components) => {
@@ -465,13 +465,9 @@ impl<'a> Parser<'a, '_> {
                     false,
                 )
             }
-            Binding::Indexable(register) => {
+            Binding::Indexable(register, data) => {
                 let row = Box::new(self.index(depth)?);
-                read(
-                    Place::Indexable { register, row },
-                    DataType::Vector(Type::new(Scalar::Int, 4)),
-                    true,
-                )
+                read(Place::Indexable { register, row }, data, true)
             }
             Binding::Immediates => {
                 let row = Box::new(self.index(depth)?);

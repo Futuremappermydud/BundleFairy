@@ -15,7 +15,7 @@ use bundle_fairy_unity::{
 
 use crate::shader_object::{
     Blob, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, in_shader,
-    integer, keep_programs, set_integer,
+    integer, keep_programs, set_integer, set_platform,
 };
 
 const GLES3: u64 = 9;
@@ -69,6 +69,32 @@ pub fn convert_shaders(
         }
     }
     Ok(changed)
+}
+
+/// Refuses shaders that the built-in pipeline cannot draw. It skips each
+/// SubShader made for another pipeline, so one of its own has to be there.
+pub fn check_built_in(file: &SerializedFile, limits: &Limits) -> Result<()> {
+    for object in &file.objects {
+        if file.object_type(object)?.class_id != SHADER_CLASS {
+            continue;
+        }
+        let shader = file.read_fields(object, limits, |field| field == "m_ParsedForm")?;
+        let form = shader.field("m_ParsedForm")?;
+        let mut other = None;
+        for sub in form.field("m_SubShaders")?.as_array().unwrap_or_default() {
+            other = tag_value(sub.field("m_Tags")?, RENDER_PIPELINE);
+            if other.is_none() {
+                break;
+            }
+        }
+        if let Some(pipeline) = other {
+            let name = form.field("m_Name")?.as_str().unwrap_or_default();
+            return Err(Error::Unsupported(format!(
+                "shader {name}: translating it from {pipeline} to the built-in pipeline"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Verifies every shader in `file` is already URP and `convert_shaders` is a no-op.
@@ -139,14 +165,14 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
         .field("m_ParsedForm")?
         .get("m_KeywordNames")
         .is_some();
-    // Quest files of older Unity versions can have GLES2 programs too, which URP
-    // cannot use.
-    let several = !modern && shader.field("platforms")?.as_array().map_or(0, <[_]>::len) > 1;
+    // Quest files can have GLES2 or Vulkan programs too. The first cannot be used
+    // by URP, and the second not be read.
+    let several = shader.field("platforms")?.as_array().map_or(0, <[_]>::len) > 1;
     if several && api != GLES3 {
         return Err(Error::Unsupported("several graphics APIs".into()));
     }
     let mut player_blob = if has_programs && (modern || several) {
-        Some(Blob::read_player(shader, api, limits)?)
+        Some(Blob::read_among(shader, api, limits)?)
     } else {
         None
     };
@@ -176,6 +202,7 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
                 let kind = integer(&pass, "m_Type")?;
                 if several {
                     keep_programs(&mut pass, GLES3_PROGRAMS)?;
+                    set_platform(&mut pass, GLES3 as u8);
                 }
                 if kind == GRAB_PASS {
                     let tex = pass
@@ -265,12 +292,12 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
                 }
             }
         }
+        if stats.dropped_passes > 0 && modern {
+            compact_player_blob(shader, &mut blob)?;
+        }
         if several {
             blob.write_only(shader, GLES3 as u32)?;
         } else {
-            if stats.dropped_passes > 0 {
-                compact_player_blob(shader, &mut blob)?;
-            }
             blob.write(shader)?;
         }
     } else if let Some(mut blob) = legacy_blob.take() {
@@ -657,6 +684,10 @@ fn set_tag_ci(tag_map: &mut Value, key: &str, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        d3d11::tests::player::{UNITYS, shader},
+        shader_object::{passes, stage_variants, variant_keywords},
+    };
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {
         Value::Struct(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -801,6 +832,41 @@ mod tests {
         assert_eq!(mixed, pass(&[4, 3]));
         assert!(keep_programs(&mut pass(&[5]), GLES3_PROGRAMS).is_err());
         assert!(keep_programs(&mut pass(&[]), GLES3_PROGRAMS).is_ok());
+    }
+
+    /// Unity 2021 usually builds Quest shaders for Vulkan too.
+    #[test]
+    fn keeps_only_opengl_es_of_a_shader_with_vulkan() {
+        let limits = Limits::default();
+        let both = [&[][..], &[2], &[3]];
+        let mut converted = shader(UNITYS, &both);
+        let outcome = convert_shader(&mut converted, GLES3, &limits).unwrap();
+        assert!(matches!(outcome, ShaderOutcome::Converted(_)));
+        assert_eq!(
+            *converted.field("platforms").unwrap(),
+            Value::Array(vec![Value::U32(GLES3 as u32)])
+        );
+        assert_eq!(
+            *converted.field("stageCounts").unwrap(),
+            Value::Array(vec![Value::U32(1)])
+        );
+        let form = converted.field("m_ParsedForm").unwrap();
+        let pass = passes(form).unwrap()[0];
+        assert_eq!(*pass.field("m_Platforms").unwrap(), Value::Bytes(vec![9]));
+        // One for each hardware tier, and none of the three Vulkan ones.
+        let blob = Blob::read_player(&converted, GLES3, &limits).unwrap();
+        let variants = stage_variants(pass, "progVertex").unwrap();
+        let groups: Vec<_> = variants.iter().map(|variant| variant.group).collect();
+        assert_eq!(groups, [0, 0, 0, 1, 1, 1, 2, 2, 2]);
+        for variant in &variants {
+            let program = blob.resolve(pass, "progVertex", variant).unwrap();
+            assert_eq!(program.kind, 4);
+            let words = variant_keywords(form, pass, variant.record).unwrap();
+            assert_eq!(words, program.keywords);
+        }
+        // Nothing is left to do.
+        let again = convert_shader(&mut converted, GLES3, &limits).unwrap();
+        assert!(matches!(again, ShaderOutcome::Unchanged));
     }
 
     #[test]

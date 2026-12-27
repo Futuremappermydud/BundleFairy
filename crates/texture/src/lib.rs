@@ -2,6 +2,7 @@
 //!
 //! All arithmetic is on integers, so output is the same on every platform.
 
+mod astc;
 mod bc;
 mod crunch;
 mod etc2;
@@ -10,6 +11,7 @@ use std::cmp::Ordering;
 
 use bundle_fairy_core::{Error, Limits, Result};
 
+pub use astc::Astc;
 pub use crunch::unpack as uncrunch;
 
 /// A block-compressed format to read.
@@ -37,6 +39,8 @@ pub enum Source {
     EacR,
     /// Red and green, each as in `EacR`.
     EacRg,
+    /// Without a high dynamic range.
+    Astc(Astc),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +88,21 @@ impl Source {
             | Self::Bc6h
             | Self::Bc7
             | Self::Etc2Rgba8
-            | Self::EacRg => 16,
+            | Self::EacRg
+            | Self::Astc(_) => 16,
+        }
+    }
+
+    /// The width and height of a block.
+    fn side(self) -> usize {
+        match self {
+            Self::Astc(size) => size as usize,
+            _ => 4,
         }
     }
 
     /// Decodes one whole block, including any pixels outside the image.
-    /// Only called on exact chunks of `block_bytes()`.
+    /// Only called on exact chunks of `block_bytes()`, and not for ASTC.
     fn decode(self, data: &[u8]) -> Block {
         use texture2ddecoder as decoder;
         let mut pixels = [0xff00_0000; 16];
@@ -105,6 +118,7 @@ impl Source {
             Self::Etc2Rgb => decoder::decode_etc2_rgb_block(data, &mut pixels),
             Self::Etc2Rgba1 => decoder::decode_etc2_rgba1_block(data, &mut pixels),
             Self::Etc2Rgba8 => decoder::decode_etc2_rgba8_block(data, &mut pixels),
+            Self::Astc(_) => {}
             Self::EacR | Self::EacRg => {
                 // The EAC decoder reads the indices in the wrong byte order.
                 // The ETC2 alpha decoder uses the same blocks and gets it right.
@@ -158,7 +172,8 @@ struct Level<'a> {
 
 impl<'a> Level<'a> {
     fn take(rest: &mut &'a [u8], source: Source, width: usize, height: usize) -> Result<Self> {
-        let blocks = width.div_ceil(4).checked_mul(height.div_ceil(4));
+        let side = source.side();
+        let blocks = width.div_ceil(side).checked_mul(height.div_ceil(side));
         let (data, tail) = blocks
             .and_then(|count| count.checked_mul(source.block_bytes()))
             .and_then(|bytes| rest.split_at_checked(bytes))
@@ -173,11 +188,12 @@ impl<'a> Level<'a> {
     }
 
     fn blocks(&self) -> impl Iterator<Item = (&'a [u8], usize, usize)> {
-        let across = self.width.div_ceil(4);
+        let side = self.source.side();
+        let across = self.width.div_ceil(side);
         self.data
             .chunks_exact(self.source.block_bytes())
             .enumerate()
-            .map(move |(i, block)| (block, 4 * (i % across), 4 * (i / across)))
+            .map(move |(i, block)| (block, side * (i % across), side * (i / across)))
     }
 
     /// The encoder repeats the last row and column past an edge. Never
@@ -205,6 +221,15 @@ impl<'a> Level<'a> {
             _ => {}
         }
         self.blocks().any(|(data, x, y)| {
+            if let Source::Astc(size) = self.source {
+                // An error comes up again when the block is used.
+                let block = astc_block(data, size).unwrap_or([[255; TEXEL]; astc::MOST_PIXELS]);
+                let side = self.source.side();
+                let rows = block.chunks_exact(side).take(self.height - y);
+                return rows
+                    .flat_map(|row| row.iter().take(self.width - x))
+                    .any(|pixel| pixel[3] != 255);
+            }
             if self.source == Source::Bc1
                 && let &[a, b, c, d, i, j, k, l] = data
             {
@@ -219,26 +244,39 @@ impl<'a> Level<'a> {
         })
     }
 
-    fn decode_into(&self, output: &mut [[u8; TEXEL]]) {
+    fn decode_into(&self, output: &mut [[u8; TEXEL]]) -> Result<()> {
         for (data, x, y) in self.blocks() {
-            let block = self.source.decode(data);
-            let count = (self.width - x).min(4);
-            for (dy, row) in block
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .take(self.height - y)
-                .enumerate()
+            if let Source::Astc(size) = self.source {
+                self.place(&astc_block(data, size)?, x, y, output);
+            } else {
+                self.place(&self.source.decode(data), x, y, output);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the pixels of a block that are inside the image.
+    fn place(&self, block: &[[u8; TEXEL]], x: usize, y: usize, output: &mut [[u8; TEXEL]]) {
+        let side = self.source.side();
+        let count = (self.width - x).min(side);
+        let rows = block.chunks_exact(side).take((self.height - y).min(side));
+        for (dy, row) in rows.enumerate() {
+            let start = (y + dy) * self.width + x;
+            if let (Some(dest), Some(src)) =
+                (output.get_mut(start..start + count), row.get(..count))
             {
-                let start = (y + dy) * self.width + x;
-                if let (Some(dest), Some(src)) =
-                    (output.get_mut(start..start + count), row.get(..count))
-                {
-                    dest.copy_from_slice(src);
-                }
+                dest.copy_from_slice(src);
             }
         }
     }
+}
+
+fn astc_block(data: &[u8], size: Astc) -> Result<[[u8; TEXEL]; astc::MOST_PIXELS]> {
+    let block = data
+        .first_chunk()
+        .ok_or_else(|| Error::Malformed("truncated texture".into()))?;
+    astc::decode(block, size)
+        .ok_or_else(|| Error::Unsupported("an ASTC texture with a high dynamic range".into()))
 }
 
 /// Decodes one image to RGBA, in the order it is stored.
@@ -253,7 +291,7 @@ pub fn to_rgba(
     limits.check_unpacked(count.saturating_mul(TEXEL as u64))?;
     let level = Level::take(&mut data, source, width as usize, height as usize)?;
     let mut pixels = vec![[0; TEXEL]; count as usize];
-    level.decode_into(&mut pixels);
+    level.decode_into(&mut pixels)?;
     Ok(pixels)
 }
 
@@ -316,12 +354,14 @@ fn transcode(
     let mut target = opaque;
     let mut unpacked = 0u64;
     let mut used = 0;
+    let mut blocks = 0;
     for level in levels() {
         let level = level?;
         let pixels = (level.width as u64) * (level.height as u64);
         unpacked = unpacked.saturating_add(pixels.saturating_mul(TEXEL as u64));
         limits.check_unpacked(unpacked)?;
         used += level.data.len();
+        blocks += level.width.div_ceil(4) * level.height.div_ceil(4);
         if target != transparent && level.has_alpha() {
             target = transparent;
         }
@@ -340,10 +380,19 @@ fn transcode(
     let size = if target == Target::Rgba8 {
         unpacked as usize
     } else {
-        data.len() / source.block_bytes() * block_bytes
+        blocks * block_bytes
     };
     limits.check_unpacked(size as u64)?;
     let mut output = Vec::with_capacity(size);
+    if matches!(source, Source::Astc(_)) && target != Target::Rgba8 {
+        for level in levels() {
+            encode_in_strips(&level?, target, &mut output)?;
+        }
+        return Ok(Converted {
+            target,
+            data: output,
+        });
+    }
     // DXT3/5 and ETC2 RGBA store independent alpha and colour blocks.
     // Reuse either half even when the other one changes.
     let split = matches!(source, Source::Bc2 | Source::Bc3) && target == Target::Etc2Rgba;
@@ -360,7 +409,7 @@ fn transcode(
             let start = output.len();
             output.resize(start + level.width * level.height * TEXEL, 0);
             if let Some(dest) = output.get_mut(start..) {
-                level.decode_into(dest.as_chunks_mut::<TEXEL>().0);
+                level.decode_into(dest.as_chunks_mut::<TEXEL>().0)?;
             }
             continue;
         }
@@ -404,6 +453,34 @@ fn transcode(
         target,
         data: output,
     })
+}
+
+/// Encodes a level whose blocks are not 4 by 4, a few rows of them at a time.
+fn encode_in_strips(level: &Level, target: Target, output: &mut Vec<u8>) -> Result<()> {
+    let side = level.source.side();
+    // As many pixel rows as both kinds of blocks fill.
+    let mut rows = (1..4).map(|count| count * side);
+    let rows = rows.find(|rows| rows.is_multiple_of(4));
+    let most = rows.unwrap_or(4 * side).min(level.height);
+    let width = level.width;
+    let mut pixels = vec![[0; TEXEL]; width * most];
+    let mut rest = level.data;
+    for top in (0..level.height).step_by(most) {
+        let height = most.min(level.height - top);
+        let strip = Level::take(&mut rest, level.source, width, height)?;
+        strip.decode_into(&mut pixels)?;
+        for y in (0..height).step_by(4) {
+            for x in (0..width).step_by(4) {
+                // Past an edge the last row and column repeat.
+                let block = std::array::from_fn(|i| {
+                    let place = (y + i / 4).min(height - 1) * width + (x + i % 4).min(width - 1);
+                    pixels.get(place).copied().unwrap_or_default()
+                });
+                encode(&block, target, output);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A direct-mapped cache of earlier blocks in the same texture. Keep
@@ -707,5 +784,75 @@ mod tests {
         };
         let result = to_etc2(&bc1(1), Source::Bc1, layout(4, 4, 1, 1), &limits);
         assert!(matches!(result, Err(Error::LimitExceeded(_))));
+    }
+
+    /// An ASTC block of one colour.
+    fn astc([r, g, b, a]: [u8; 4]) -> [u8; 16] {
+        let start = [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut block = [0; 16];
+        block[..8].copy_from_slice(&start);
+        block[8..].copy_from_slice(&[r, r, g, g, b, b, a, a]);
+        block
+    }
+
+    #[test]
+    fn astc_blocks_need_not_line_up_with_others() {
+        // 14x8 has 3x2 blocks of 6x6, and then 7x4 has 2x1.
+        let color = |index: usize| [255 * (index as u8 % 2), 255 * (index as u8 / 3), 0, 255];
+        let data: Vec<u8> = (0..8).flat_map(|index| astc(color(index % 6))).collect();
+        let limits = Limits::default();
+        let source = Source::Astc(Astc::X6);
+        let pixels = to_rgba(&data[..96], source, 14, 8, &limits).unwrap();
+        let expected: Vec<_> = (0..8 * 14)
+            .map(|at| color(at / 14 / 6 * 3 + at % 14 / 6))
+            .collect();
+        assert_eq!(pixels, expected);
+        let layout = layout(14, 8, 2, 1);
+        let raw = to_rgba8(&data, source, layout, &limits).unwrap();
+        assert_eq!(raw.data.len(), (14 * 8 + 7 * 4) * 4);
+        assert_eq!(raw.data[..14 * 8 * 4], *expected.as_flattened());
+
+        // 4x2 and 2x1 blocks of 4x4.
+        let output = to_bc(&data, source, layout, &limits).unwrap();
+        assert_eq!(output.target, Target::Bc1);
+        assert_eq!(output.data.len(), (4 * 2 + 2) * 8);
+        let again = to_rgba(&output.data[..64], Source::Bc1, 14, 8, &limits).unwrap();
+        // Blocks with only two colours keep them, but for the ones that BC1
+        // cannot have between.
+        for (at, (found, expected)) in again.iter().zip(&expected).enumerate() {
+            let is_mixed = (4..8).contains(&(at / 14)) && (4..8).contains(&(at % 14));
+            assert!(
+                is_mixed || found == expected,
+                "{at}: {found:?} {expected:?}"
+            );
+        }
+        for bad in [&data[1..], &[&data[..], &[0; 16]].concat()] {
+            assert!(to_bc(bad, source, layout, &limits).is_err());
+        }
+    }
+
+    #[test]
+    fn astc_keeps_alpha_that_can_be_seen() {
+        let limits = Limits::default();
+        let source = Source::Astc(Astc::X4);
+        let data = [astc([9, 9, 9, 255]), astc([9, 9, 9, 77])].concat();
+        let output = to_bc(&data, source, layout(8, 4, 1, 1), &limits).unwrap();
+        assert_eq!(output.target, Target::Bc3);
+        let pixels = to_rgba(&output.data, Source::Bc3, 8, 4, &limits).unwrap();
+        assert_eq!([pixels[0][3], pixels[7][3]], [255, 77]);
+    }
+
+    #[test]
+    fn refuses_astc_with_a_high_dynamic_range() {
+        let mut data = astc([0; 4]);
+        data[1] |= 2;
+        let limits = Limits::default();
+        for size in [4, 5] {
+            let layout = layout(size, size, 1, 1);
+            for convert in [to_bc, to_rgba8] {
+                let result = convert(&data, Source::Astc(Astc::X6), layout, &limits);
+                assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+            }
+        }
     }
 }

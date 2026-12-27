@@ -257,6 +257,12 @@ pub fn pixels(bundle: &Bundle, value: &Value) -> Result<Vec<u32>> {
     let (width, height) = (width as usize, height as usize);
     let mut out = vec![0; width * height];
     let decoded = match number(value, "m_TextureFormat")? {
+        1 => {
+            for (out, alpha) in out.iter_mut().zip(data) {
+                *out = u32::from_le_bytes([0, 0, 0, *alpha]);
+            }
+            Ok(())
+        }
         3 => {
             for (out, &[r, g, b]) in out.iter_mut().zip(data.as_chunks::<3>().0) {
                 *out = u32::from_le_bytes([b, g, r, 255]);
@@ -271,10 +277,13 @@ pub fn pixels(bundle: &Bundle, value: &Value) -> Result<Vec<u32>> {
         }
         10 => texture2ddecoder::decode_bc1a(data, width, height, &mut out),
         12 => texture2ddecoder::decode_bc3(data, width, height, &mut out),
+        24 => texture2ddecoder::decode_bc6_unsigned(data, width, height, &mut out),
         25 => texture2ddecoder::decode_bc7(data, width, height, &mut out),
         34 => texture2ddecoder::decode_etc1(data, width, height, &mut out),
         45 => texture2ddecoder::decode_etc2_rgb(data, width, height, &mut out),
         47 => texture2ddecoder::decode_etc2_rgba8(data, width, height, &mut out),
+        48 => texture2ddecoder::decode_astc_4_4(data, width, height, &mut out),
+        50 => texture2ddecoder::decode_astc_6_6(data, width, height, &mut out),
         other => bail!("texture format {other}"),
     };
     decoded.map_err(anyhow::Error::msg)?;

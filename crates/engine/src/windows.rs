@@ -36,6 +36,9 @@ pub fn convert_bundle(
         if file.target() != BuildTarget::Android {
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
+        if pipeline == Pipeline::BuiltIn {
+            urp::check_built_in(&file, limits)?;
+        }
         d3d11::convert_shaders(&mut file, stereo, limits, &mut report.entries)?;
         if pipeline == Pipeline::Universal {
             urp::convert_shaders(&mut file, D3D11, limits, &mut report.entries)?;

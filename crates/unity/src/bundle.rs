@@ -1,13 +1,12 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
-    io::Read,
     ops::Range,
 };
 
 use bundle_fairy_core::{Error, Limits, Result};
 
-use crate::reader::Reader;
+use crate::{lzma, reader::Reader};
 
 mod dense;
 
@@ -507,23 +506,9 @@ fn unpack(packed: &[u8], unpacked: u32, flags: u32, out: &mut Vec<u8>) -> Result
             packed.len()
         }
         1 => {
-            // Unity supplies the size in the block table. Only the properties
-            // and dictionary size precede the raw stream.
-            let [props, a, b, c, d, stream @ ..] = packed else {
-                return Err(Error::Malformed("missing LZMA properties".into()));
-            };
-            let dictionary = u32::from_le_bytes([*a, *b, *c, *d]);
-            let malformed = |error| Error::Malformed(format!("LZMA block: {error}"));
-            let mut decoder = lzma_rust2::LzmaReader::new_with_props(
-                stream,
-                u64::from(unpacked),
-                *props,
-                dictionary.min(unpacked),
-                None,
-            )
-            .map_err(malformed)?;
-            decoder.set_relaxed_end_condition(false);
-            decoder.read_to_end(out).map_err(malformed)?
+            out.resize(start + expected, 0);
+            lzma::unpack(packed, out.get_mut(start..).unwrap_or_default())?;
+            expected
         }
         2 | 3 => {
             out.resize(start + expected, 0);
