@@ -13,9 +13,9 @@ use crate::shader::object::{integer, set_integer};
 
 const TEXTURE_2D: i32 = 28;
 const CUBEMAP: i32 = 89;
-/// 3D textures, texture arrays and cube map arrays. Some map bundles have the
-/// first two.
-const OTHER_TEXTURES: [i32; 3] = [117, 187, 188];
+const TEXTURE_3D: i32 = 117;
+const TEXTURE_ARRAY: i32 = 187;
+const CUBEMAP_ARRAY: i32 = 188;
 const VIDEO: i32 = 329;
 const ASSET_BUNDLE: i32 = 142;
 
@@ -39,6 +39,7 @@ const EAC_RG: i64 = 43;
 const ETC2_RGB: i64 = 45;
 const ETC2_RGBA1: i64 = 46;
 const ETC2_RGBA8: i64 = 47;
+const R8: i64 = 63;
 const ASTC: [(i64, Astc); 6] = [
     (48, Astc::X4),
     (49, Astc::X5),
@@ -48,7 +49,26 @@ const ASTC: [(i64, Astc); 6] = [
     (53, Astc::X12),
 ];
 /// Formats that both platforms read.
-const PORTABLE: [i64; 3] = [ALPHA8, RGB24, RGBA32];
+const PORTABLE: [i64; 4] = [ALPHA8, RGB24, RGBA32, R8];
+/// 3D textures and texture arrays have one of Unity's `GraphicsFormat`s instead.
+/// Both platforms read these: RGB and RGBA in sRGB, one to four linear channels
+/// of 8 bits, and four floats.
+const PORTABLE_LAYERS: [i64; 7] = [3, 4, 5, 6, 7, 8, 52];
+/// The `GraphicsFormat`s of a texture format, in sRGB and linear. The last four
+/// are only linear.
+const GRAPHICS_FORMATS: [(i64, i64, i64); 11] = [
+    (RGBA32, 4, 8),
+    (DXT1, 96, 97),
+    (DXT3, 98, 99),
+    (DXT5, 100, 101),
+    (BC7, 108, 109),
+    (ETC2_RGB, 119, 120),
+    (ETC2_RGBA8, 123, 124),
+    (BC4, 102, 102),
+    (BC5, 104, 104),
+    (EAC_R, 125, 125),
+    (EAC_RG, 127, 127),
+];
 
 /// Alignment of each piece of data in a resource file.
 const RESOURCE_ALIGN: usize = 16;
@@ -60,14 +80,11 @@ pub fn check(
     target: Platform,
     limits: &Limits,
 ) -> Result<()> {
-    let compressed: &[i64] = match target {
-        Platform::Android => &[EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA8],
-        Platform::Windows => &[DXT1, DXT5, BC4, BC5, BC6H, BC7],
-    };
+    let compressed = compressed_for(target);
     for object in &file.objects {
         let class = file.object_type(object)?.class_id;
         let value = file.read_fields(object, limits, |field| {
-            stream_field(field) || field == "m_TextureFormat"
+            stream_field(field) || field == "m_TextureFormat" || field == "m_Format"
         })?;
         if let Some(stream) = Stream::of(&value)? {
             stream.read(bundle)?;
@@ -79,8 +96,49 @@ pub fn check(
                 return Err(Error::Malformed("converted texture did not verify".into()));
             }
         }
+        if [TEXTURE_3D, TEXTURE_ARRAY].contains(&class) {
+            check_layers(file, class, &value, target)?;
+        }
     }
     Ok(())
+}
+
+/// The compressed formats that a converted texture can have.
+fn compressed_for(target: Platform) -> &'static [i64] {
+    match target {
+        Platform::Android => &[EAC_R, EAC_RG, ETC2_RGB, ETC2_RGBA8],
+        Platform::Windows => &[DXT1, DXT5, BC4, BC5, BC6H, BC7],
+    }
+}
+
+/// Refuses a 3D texture or texture array that `target` cannot read.
+fn check_layers(file: &SerializedFile, class: i32, value: &Value, target: Platform) -> Result<()> {
+    // Before 2019 the field held another enumeration, with other numbers.
+    let year = file.unity_version.split('.').next();
+    let is_known = year
+        .and_then(|year| year.parse::<u32>().ok())
+        .is_some_and(|year| year >= 2019);
+    let format = integer(value, "m_Format")?;
+    let is_native = class == TEXTURE_ARRAY
+        && graphics_format(format)
+            .is_some_and(|(format, _)| compressed_for(target).contains(&format));
+    if is_known && (PORTABLE_LAYERS.contains(&format) || is_native) {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "texture of class {class} in format {format} of Unity {}",
+        file.unity_version
+    )))
+}
+
+/// The texture format behind a `GraphicsFormat`, and whether it is in sRGB.
+fn graphics_format(format: i64) -> Option<(i64, bool)> {
+    let mut known = GRAPHICS_FORMATS.iter();
+    known.find_map(|&(texture, srgb, linear)| {
+        [srgb, linear]
+            .contains(&format)
+            .then_some((texture, format != linear))
+    })
 }
 
 /// Resource files built again, as their contents move when sizes change.
@@ -195,12 +253,13 @@ pub fn convert<'a>(
             .get(index)
             .ok_or_else(|| Error::Malformed("missing object".into()))?;
         let class = file.object_type(object)?.class_id;
-        if OTHER_TEXTURES.contains(&class) {
+        if class == CUBEMAP_ARRAY {
             return Err(Error::Unsupported(format!("texture of class {class}")));
         }
         // Most objects need only their stream reference. Avoid building a
         // Value for every vertex in a mesh or every field of a shader.
         let edit = [TEXTURE_2D, CUBEMAP, VIDEO].contains(&class)
+            || [TEXTURE_3D, TEXTURE_ARRAY].contains(&class)
             || (class == ASSET_BUNDLE && name.is_some());
         let mut value = if edit {
             file.read_object(object, limits)?
@@ -223,12 +282,19 @@ pub fn convert<'a>(
             .map(|stream| stream.read(bundle))
             .transpose()?;
         let mut converted = None;
-        if [TEXTURE_2D, CUBEMAP].contains(&class) {
+        if [TEXTURE_2D, CUBEMAP, TEXTURE_3D, TEXTURE_ARRAY].contains(&class) {
             let data = match streamed {
                 Some(data) => data,
                 None => value.field("image data")?.as_bytes().unwrap_or_default(),
             };
-            converted = convert_texture(&value, data, target, limits)?;
+            converted = match class {
+                TEXTURE_3D => None,
+                TEXTURE_ARRAY => convert_array(&value, data, target, limits)?,
+                _ => {
+                    let format = integer(&value, "m_TextureFormat")?;
+                    convert_texture(&value, (format, "m_ImageCount"), data, target, limits)?
+                }
+            };
             entries.push(ReportEntry {
                 kind: "texture".into(),
                 name: value
@@ -259,12 +325,16 @@ pub fn convert<'a>(
             });
         }
         if let Some(converted) = &converted {
-            set_integer(value.field_mut("m_TextureFormat")?, converted.format)?;
-            set_integer(
-                value.field_mut("m_CompleteImageSize")?,
-                converted.image_size,
-            )?;
+            let (format, size) = match class {
+                TEXTURE_ARRAY => ("m_Format", "m_DataSize"),
+                _ => ("m_TextureFormat", "m_CompleteImageSize"),
+            };
+            set_integer(value.field_mut(format)?, converted.format)?;
+            set_integer(value.field_mut(size)?, converted.image_size)?;
             changed = true;
+        }
+        if [TEXTURE_3D, TEXTURE_ARRAY].contains(&class) {
+            check_layers(file, class, &value, target)?;
         }
         let data = converted.map(|item| item.data);
         if let (Some(stream), Some(old)) = (&stream, streamed) {
@@ -305,6 +375,10 @@ pub fn pixels(value: &Value, bundle: &Bundle, limits: &Limits) -> Result<(Vec<[u
     let count = u64::from(width) * u64::from(height);
     limits.check_unpacked(count.saturating_mul(4))?;
     let pixels = match integer(value, "m_TextureFormat")? {
+        R8 => {
+            let pixels = data.iter().take(count as usize);
+            pixels.map(|&r| [r, 0, 0, 255]).collect()
+        }
         RGB24 => {
             let pixels = data.as_chunks::<3>().0.iter().take(count as usize);
             pixels.map(|&[r, g, b]| [r, g, b, 255]).collect()
@@ -381,14 +455,43 @@ struct Texture {
     loses_range: bool,
 }
 
-/// Returns `None` for a format that `platform` has too.
-fn convert_texture(
+/// Converts all layers of a texture array. Unlike the images of other textures,
+/// they have one size for all of them together.
+fn convert_array(
     value: &Value,
     data: &[u8],
     platform: Platform,
     limits: &Limits,
 ) -> Result<Option<Texture>> {
-    let format = integer(value, "m_TextureFormat")?;
+    let Some((format, is_srgb)) = graphics_format(integer(value, "m_Format")?) else {
+        return Ok(None);
+    };
+    let Some(texture) = convert_texture(value, (format, "m_Depth"), data, platform, limits)? else {
+        return Ok(None);
+    };
+    let mut known = GRAPHICS_FORMATS.iter();
+    let found = known.find(|(format, ..)| *format == texture.format);
+    let format = found.map(|&(_, srgb, linear)| if is_srgb { srgb } else { linear });
+    let size = i64::try_from(texture.data.len()).ok();
+    let (Some(format), Some(image_size)) = (format, size) else {
+        return Err(Error::Unsupported("texture array".into()));
+    };
+    Ok(Some(Texture {
+        format,
+        image_size,
+        ..texture
+    }))
+}
+
+/// Converts a texture in `format`, with as many images as the field `count`
+/// says. Returns `None` for a format that `platform` has too.
+fn convert_texture(
+    value: &Value,
+    (format, count): (i64, &str),
+    data: &[u8],
+    platform: Platform,
+    limits: &Limits,
+) -> Result<Option<Texture>> {
     let is_native = match platform {
         Platform::Windows => [DXT1, DXT3, DXT5, BC4, BC5, BC6H, BC7, ARGB32].contains(&format),
         Platform::Android => {
@@ -399,7 +502,7 @@ fn convert_texture(
     if PORTABLE.contains(&format) || is_native || data.is_empty() {
         return Ok(None);
     }
-    let images = size(value, "m_ImageCount")?;
+    let images = size(value, count)?;
     let one_image = |data: Vec<u8>, format, note| -> Result<Option<Texture>> {
         let image_size = i64::try_from(data.len() / images as usize);
         Ok(Some(Texture {
@@ -484,7 +587,8 @@ mod tests {
 
     fn converted(format: i64, size: [i32; 2], data: &[u8], platform: Platform) -> Option<Texture> {
         let value = texture(format, size[0], size[1]);
-        convert_texture(&value, data, platform, &Limits::default()).unwrap()
+        let format = (format, "m_ImageCount");
+        convert_texture(&value, format, data, platform, &Limits::default()).unwrap()
     }
 
     #[test]
@@ -518,6 +622,92 @@ mod tests {
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
     }
 
+    /// A texture array with two layers of 4 by 4 pixels, without its data.
+    fn array(format: i32) -> Value {
+        fields(vec![
+            ("m_Format", Value::I32(format)),
+            ("m_Width", Value::I32(4)),
+            ("m_Height", Value::I32(4)),
+            ("m_Depth", Value::I32(2)),
+            ("m_MipCount", Value::I32(2)),
+        ])
+    }
+
+    #[test]
+    fn converts_every_layer_of_a_texture_array() {
+        let limits = Limits::default();
+        let white = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+        let black = [0; 8];
+        // Each layer has all its levels before the next one starts.
+        let data = [white, black, black, white].concat();
+        for (platform, from, to) in [
+            (Platform::Android, 96, 119),
+            (Platform::Android, 97, 120),
+            (Platform::Windows, 119, 96),
+            (Platform::Windows, 120, 97),
+        ] {
+            let texture = convert_array(&array(from), &data, platform, &limits);
+            let texture = texture.unwrap().unwrap();
+            assert_eq!((texture.format, texture.image_size), (to, 32), "{from}");
+            assert_eq!(texture.data.len(), 32);
+        }
+        let texture = convert_array(&array(96), &data, Platform::Android, &limits);
+        let texture = texture.unwrap().unwrap();
+        let blocks = texture.data.as_chunks::<8>().0.iter();
+        let colors: Vec<_> = blocks
+            .map(|block| to_rgba(block, Source::Etc2Rgb, 1, 1, &limits).unwrap()[0][0])
+            .collect();
+        assert_eq!(colors, [255, 0, 0, 255]);
+        // Data that ends early.
+        let cut = convert_array(&array(96), &data[..24], Platform::Android, &limits);
+        assert!(matches!(cut, Err(Error::Malformed(_))));
+        for format in PORTABLE_LAYERS {
+            let value = array(format as i32);
+            let texture = convert_array(&value, &data, Platform::Android, &limits);
+            assert!(texture.unwrap().is_none(), "{format}");
+        }
+    }
+
+    #[test]
+    fn refuses_layers_that_the_target_cannot_read() {
+        let file = |version: &str| {
+            let metadata = [
+                version.as_bytes(),
+                &[0],
+                &19i32.to_le_bytes(),
+                &[1],
+                &[0; 21],
+            ];
+            let metadata = metadata.concat();
+            let size = 20 + metadata.len() as u32;
+            let header = [metadata.len() as u32, size, 21, size];
+            let header = header.into_iter().flat_map(u32::to_be_bytes);
+            header.chain([0; 4]).chain(metadata).collect::<Vec<_>>()
+        };
+        let (new, old) = (file("2019.4.28f1"), file("2018.4.0f1"));
+        let limits = Limits::default();
+        let new = SerializedFile::parse(&new, &limits).unwrap();
+        let old = SerializedFile::parse(&old, &limits).unwrap();
+        let check = |file: &SerializedFile, class, format, target| {
+            check_layers(file, class, &array(format), target).is_ok()
+        };
+        let (pc, quest) = (Platform::Windows, Platform::Android);
+        for class in [TEXTURE_3D, TEXTURE_ARRAY] {
+            for target in [pc, quest] {
+                for format in PORTABLE_LAYERS {
+                    assert!(check(&new, class, format as i32, target), "{format}");
+                    assert!(!check(&old, class, format as i32, target), "{format}");
+                }
+                // Signed bytes, and 16 bits a pixel.
+                assert!(!check(&new, class, 12, target) && !check(&new, class, 69, target));
+            }
+        }
+        // DXT1 and ETC2 arrays. 3D textures are not converted.
+        assert!(check(&new, TEXTURE_ARRAY, 96, pc) && !check(&new, TEXTURE_ARRAY, 96, quest));
+        assert!(check(&new, TEXTURE_ARRAY, 119, quest) && !check(&new, TEXTURE_ARRAY, 119, pc));
+        assert!(!check(&new, TEXTURE_3D, 96, pc) && !check(&new, TEXTURE_3D, 96, quest));
+    }
+
     /// A bundle without files.
     fn empty_bundle() -> Bundle {
         let mut bytes = [Bundle::MAGIC, &[0, 0, 0, 6], b"5.x.x\0", b"2019.3.15f1\0"].concat();
@@ -549,6 +739,9 @@ mod tests {
         assert_eq!(rgba.unwrap().0, colors);
         let argb = read(ARGB32, &[4, 1, 2, 3, 8, 5, 6, 7, 9, 9, 9, 9, 9]);
         assert_eq!(argb.unwrap().0, colors);
+        let red = read(R8, &[7, 9, 1, 1, 1]);
+        assert_eq!(red.unwrap().0, [[7, 0, 0, 255], [9, 0, 0, 255]]);
+        assert!(read(R8, &[0]).is_err());
         for format in [RGB24, RGBA32, ARGB32] {
             assert!(read(format, &[0; 5]).is_err(), "the second pixel is cut");
         }
