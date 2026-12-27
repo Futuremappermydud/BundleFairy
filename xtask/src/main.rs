@@ -46,7 +46,7 @@ fn main() -> Result<()> {
         ["urp", "inspect", path] => urp::inspect_bundle(Path::new(path)),
         ["urp", "survey"] => urp::survey_corpus(),
         _ => bail!(
-            "usage: cargo xtask <corpus <fetch | check | bench TARGET | rewrite | convert | quest | pc | urp> [ID or KIND...] | ffi | dxbc DIR | glsl | render [only NAME | packed | pc [original | only NAME] | quest [only NAME] | emit [only NAME] | glsl [only NAME] | single-pass [only NAME]] | unity>"
+            "usage: cargo xtask <corpus <fetch | check | describe | bench TARGET | rewrite | convert | quest | pc | urp> [ID or KIND...] | ffi | dxbc DIR | glsl | render [only NAME | packed | pc [original | only NAME] | quest [only NAME] | emit [only NAME] | glsl [only NAME] | single-pass [only NAME]] | unity>"
         ),
     }
 }

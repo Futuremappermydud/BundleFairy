@@ -217,7 +217,7 @@ fn rename(file: &mut SerializedFile, name: &str, limits: &Limits) -> Result<()> 
 }
 
 /// Writes a texture as PNG.
-fn thumbnail(
+pub(crate) fn thumbnail(
     bundle: &Bundle,
     file: &SerializedFile,
     cover: TextureReference,

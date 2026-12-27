@@ -9,8 +9,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use bundle_fairy::{
-    Limits, TargetProfile, convert, export_shaderlab, export_shaderlab_with_programs, inspect,
-    pack_lzma,
+    Limits, TargetProfile, convert, describe_avatar, export_shaderlab,
+    export_shaderlab_with_programs, inspect, pack_lzma,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -32,6 +32,13 @@ struct Cli {
 enum Command {
     /// Describe an asset as JSON.
     Inspect { input: PathBuf },
+    /// Describe a PC .avatar's rig as JSON.
+    Describe {
+        input: PathBuf,
+        /// Write the cover picture here, as PNG.
+        #[arg(long)]
+        cover: Option<PathBuf>,
+    },
     /// Print a ShaderLab debug listing.
     #[command(name = "shaderlab")]
     ShaderLab {
@@ -113,6 +120,16 @@ fn run(command: Command) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Profiles => print_json(&TargetProfile::ALL),
+        Command::Describe { input, cover } => {
+            let avatar = describe_avatar(&read(&input)?, &limits)?;
+            if let Some(path) = cover {
+                let png = avatar.cover_png.context("the avatar has no cover")?;
+                fs::File::create_new(&path)
+                    .and_then(|mut file| file.write_all(&png))
+                    .with_context(|| format!("writing {path:?}"))?;
+            }
+            print_json(&avatar.description)
+        }
         Command::Convert {
             input,
             target,

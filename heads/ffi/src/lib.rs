@@ -63,15 +63,46 @@ pub unsafe extern "C" fn bf_convert(
     guard(|| {
         // SAFETY: guaranteed by the caller.
         let input = unsafe { bytes(input, input_len) }?;
-        if target.is_null() {
-            return Err((BF_INVALID_ARGUMENT, "target is null".into()));
-        }
-        // SAFETY: non-null, and NUL-terminated as guaranteed by the caller.
-        let target = unsafe { CStr::from_ptr(target) }.to_string_lossy();
-        let target = TargetProfile::by_id(&target).map_err(failure)?;
+        // SAFETY: guaranteed by the caller.
+        let target = unsafe { profile(target) }?;
         let output = engine::convert(input, target, &Limits::default()).map_err(failure)?;
         let report = json(&output.report)?;
         Ok((output.bytes, report))
+    })
+}
+
+/// Describes a PC Custom Avatars bundle. The data is its cover picture as PNG,
+/// empty if it has none.
+///
+/// # Safety
+/// As [`bf_inspect`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_describe_avatar(input: *const u8, input_len: usize) -> *mut BfResult {
+    guard(|| {
+        // SAFETY: guaranteed by the caller.
+        let input = unsafe { bytes(input, input_len) }?;
+        let avatar = engine::describe_avatar(input, &Limits::default()).map_err(failure)?;
+        let cover = avatar.cover_png.unwrap_or_default();
+        Ok((cover, json(&avatar.description)?))
+    })
+}
+
+/// The text is the key itself, not JSON.
+///
+/// # Safety
+/// As [`bf_convert`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_cache_key(
+    input: *const u8,
+    input_len: usize,
+    target: *const c_char,
+) -> *mut BfResult {
+    guard(|| {
+        // SAFETY: guaranteed by the caller.
+        let input = unsafe { bytes(input, input_len) }?;
+        // SAFETY: guaranteed by the caller.
+        let target = unsafe { profile(target) }?;
+        Ok((Vec::new(), engine::cache_key(input, target)))
     })
 }
 
@@ -129,6 +160,17 @@ unsafe fn bytes<'a>(input: *const u8, len: usize) -> Result<&'a [u8], (i32, Stri
     }
     // SAFETY: non-null, in range, and readable as guaranteed by the caller.
     Ok(unsafe { slice::from_raw_parts(input, len) })
+}
+
+/// # Safety
+/// `target` must be null or a NUL-terminated string.
+unsafe fn profile(target: *const c_char) -> Result<&'static TargetProfile, (i32, String)> {
+    if target.is_null() {
+        return Err((BF_INVALID_ARGUMENT, "target is null".into()));
+    }
+    // SAFETY: non-null, and NUL-terminated as guaranteed by the caller.
+    let target = unsafe { CStr::from_ptr(target) }.to_string_lossy();
+    TargetProfile::by_id(&target).map_err(failure)
 }
 
 unsafe fn view(bytes: Option<&[u8]>, len: *mut usize) -> *const u8 {

@@ -16,6 +16,14 @@ int main() {
   CHECK(!junk.text().empty() && junk.data().empty());
   CHECK(bundle_fairy::convert("junk", "nope").status() == BF_INVALID_ARGUMENT);
   CHECK(bundle_fairy::inspect("PK\x03\x04junk").status() == BF_MALFORMED);
+  auto avatar = bundle_fairy::describe_avatar("junk");
+  CHECK(avatar.status() == BF_UNSUPPORTED || avatar.status() == BF_MALFORMED);
+  CHECK(!avatar.text().empty() && avatar.data().empty());
+  auto key = bundle_fairy::cache_key("junk", "quest-birp-multiview");
+  CHECK(key.ok() && key.text().size() == 64);
+  CHECK(key.text() != bundle_fairy::cache_key("junk2", "quest-birp-multiview").text());
+  CHECK(bundle_fairy::cache_key("junk", "nope").status() == BF_INVALID_ARGUMENT);
+  CHECK(bf_cache_key(nullptr, 0, nullptr) != nullptr);
   CHECK(bf_result_status(nullptr) == BF_INVALID_ARGUMENT);
   bf_result_free(nullptr);
   std::puts("ffi ok");

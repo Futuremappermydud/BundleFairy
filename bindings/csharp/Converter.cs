@@ -33,6 +33,19 @@ namespace BundleFairy
         }
     }
 
+    public sealed class AvatarInfo
+    {
+        /// <summary>Empty if the avatar has no cover.</summary>
+        public byte[] CoverPng { get; }
+        public string DescriptionJson { get; }
+
+        internal AvatarInfo(byte[] coverPng, string descriptionJson)
+        {
+            CoverPng = coverPng;
+            DescriptionJson = descriptionJson;
+        }
+    }
+
     /// <summary>Calls block; run them off Unity's main thread.</summary>
     public static class Converter
     {
@@ -63,6 +76,25 @@ namespace BundleFairy
             if (target == null) throw new ArgumentNullException(nameof(target));
             CheckAbi();
             return Finish(Native.bf_convert(input, Length(input), Encoding.UTF8.GetBytes(target + "\0")));
+        }
+
+        /// <summary>Describes a PC Custom Avatars .avatar file.</summary>
+        public static AvatarInfo DescribeAvatar(byte[] input)
+        {
+            if (input == null) throw new ArgumentNullException(nameof(input));
+            CheckAbi();
+            var found = Finish(Native.bf_describe_avatar(input, Length(input)));
+            return new AvatarInfo(found.Data, found.ReportJson);
+        }
+
+        /// <summary>A name for converted output, which changes whenever the output may.</summary>
+        public static string CacheKey(byte[] input, string target)
+        {
+            if (input == null) throw new ArgumentNullException(nameof(input));
+            if (target == null) throw new ArgumentNullException(nameof(target));
+            CheckAbi();
+            var terminated = Encoding.UTF8.GetBytes(target + "\0");
+            return Finish(Native.bf_cache_key(input, Length(input), terminated)).ReportJson;
         }
 
         private static UIntPtr Length(byte[] input) => new UIntPtr((uint)input.Length);
@@ -113,6 +145,12 @@ namespace BundleFairy
 
         [DllImport(Library, CallingConvention = C)]
         internal static extern IntPtr bf_convert(byte[] input, UIntPtr length, byte[] target);
+
+        [DllImport(Library, CallingConvention = C)]
+        internal static extern IntPtr bf_describe_avatar(byte[] input, UIntPtr length);
+
+        [DllImport(Library, CallingConvention = C)]
+        internal static extern IntPtr bf_cache_key(byte[] input, UIntPtr length, byte[] target);
 
         [DllImport(Library, CallingConvention = C)]
         internal static extern int bf_result_status(IntPtr result);

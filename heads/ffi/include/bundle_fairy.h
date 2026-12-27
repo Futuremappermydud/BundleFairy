@@ -27,10 +27,16 @@ uint32_t bf_abi_version(void);
 /* Changes when conversion output may change. Include it in cache keys. */
 uint32_t bf_translator_revision(void);
 
-/* Both always return a result, which the caller frees. They block, so call
+/* These always return a result, which the caller frees. They block, so call
  * them off the main thread. `target` is a profile id such as "pc-birp-spi". */
 BfResult *bf_inspect(const uint8_t *input, size_t input_len);
 BfResult *bf_convert(const uint8_t *input, size_t input_len, const char *target);
+/* Describes a PC Custom Avatars .avatar file. The data is its cover picture as
+ * PNG, empty if it has none. The text is JSON with "schema": 1. */
+BfResult *bf_describe_avatar(const uint8_t *input, size_t input_len);
+/* The text is 64 hex digits, not JSON: a name for the converted output that
+ * changes with the input, the target and the translator revision. */
+BfResult *bf_cache_key(const uint8_t *input, size_t input_len, const char *target);
 
 int32_t bf_result_status(const BfResult *result);
 /* Converted bytes. Valid until the result is freed. */

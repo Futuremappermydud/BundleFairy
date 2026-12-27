@@ -23,6 +23,7 @@ cargo run -p bundle-fairy-cli -- shaderlab my.whacker --programs -o stages.shade
 cargo run -p bundle-fairy-cli -- shaderlab my.saber --unity --shader-index 0 -o Preview.shader
 cargo run -p bundle-fairy-cli -- profiles
 cargo run -p bundle-fairy-cli -- convert my.saber --target pc-birp-spi --output new.saber
+cargo run -p bundle-fairy-cli -- describe my.avatar
 ```
 
 For debugging, `shaderlab` lists each shader in a bundle or archive, including its
