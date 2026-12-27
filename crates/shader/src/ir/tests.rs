@@ -385,6 +385,69 @@ fn source(vertex: &Module, fragment: &Module) -> String {
     glsl::write(vertex, fragment, MULTIVIEW).unwrap().source
 }
 
+/// What a component of `value` is, if it is only made of whole numbers.
+fn evaluate(value: &Expr, lets: &[(u32, Expr)], lane: usize) -> u32 {
+    let evaluate = |value: &Expr| evaluate(value, lets, lane);
+    match &value.kind {
+        ExprKind::Bits(inner) => evaluate(inner),
+        ExprKind::Literal(bits) => bits[lane],
+        ExprKind::Read(Place::Scratch(id)) => {
+            evaluate(&lets.iter().find(|item| item.0 == *id).unwrap().1)
+        }
+        ExprKind::Unary(Unary::Not, inner) => !evaluate(inner),
+        ExprKind::Binary(operator, a, b) => {
+            let (a, b) = (evaluate(a), evaluate(b));
+            match operator {
+                Binary::ShiftLeft => a << b,
+                Binary::Subtract => a - b,
+                Binary::And => a & b,
+                Binary::Or => a | b,
+                _ => panic!("{operator:?}"),
+            }
+        }
+        _ => panic!("{value:?}"),
+    }
+}
+
+#[test]
+fn bitfield_insert_masks_each_component() {
+    let imm = |bits| Operand {
+        kind: OperandKind::Immediate4(bits),
+        ..all(RegisterFile::Temp, &[0])
+    };
+    // The width and the offset only have five bits, and what goes past the last
+    // bit is lost.
+    let bfi = operation(
+        Opcode::Bfi,
+        vec![
+            to(RegisterFile::Output, 1),
+            imm([4, 32, 40, 31]),
+            imm([8, 7, 60, 1]),
+            imm([0x125, 0, 0xfe, 0x4000_0000]),
+            imm([0xabcd, 0xdead_beef, 0x1234_5678, u32::MAX]),
+        ],
+    );
+    let module = lowered(&vertex(vec![bfi])).unwrap();
+    let mut lets = Vec::new();
+    let mut result = None;
+    for statement in &module.body {
+        match statement {
+            Statement::Let(id, value) => lets.push((*id, value.clone())),
+            Statement::Assign {
+                place: Place::Output(0),
+                value,
+                ..
+            } => result = Some(value),
+            _ => {}
+        }
+    }
+    let values = [0, 1, 2, 3].map(|lane| evaluate(result.unwrap(), &lets, lane));
+    assert_eq!(values, [0xa5cd, 0xdead_beef, 0xe234_5678, 0x8000_0001]);
+    // GLSL ES 3.00 has no function for this.
+    let source = source(&for_quest(module), &fragment());
+    assert!(!source.contains("bitfieldInsert"), "{source}");
+}
+
 #[test]
 fn values_between_stages_avoid_reserved_names() {
     let named = |name: &str, index| Varying {
@@ -985,7 +1048,7 @@ fn multiview_texture_size_on_promoted_screen_texture_swizzles_xy() {
 }
 
 #[test]
-fn hlsl_reconstructs_bitfield_insert_without_enabling_it_for_quest() {
+fn hlsl_reconstructs_bitfield_insert() {
     let imm = |n| Operand {
         kind: OperandKind::Immediate(n),
         components: Components::Scalar,
@@ -1006,9 +1069,7 @@ fn hlsl_reconstructs_bitfield_insert_without_enabling_it_for_quest() {
         ),
         export(Component::X),
     ]);
-    let input = described(&container);
-    assert!(matches!(lower(&input), Err(Error::Unsupported(_))));
-    let vs = lower_for_hlsl(&input).unwrap();
+    let vs = lowered(&container).unwrap();
     let source = crate::hlsl::write(&vs, &fragment(), 65536).unwrap();
     assert!(source.contains("<< uint4(31u"), "{source}");
     assert!(source.contains(" & (~s"));
