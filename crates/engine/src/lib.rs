@@ -3,6 +3,7 @@
 //! This crate does no file, network or thread work. Heads own all of that.
 
 mod android;
+mod avatar;
 mod convert;
 mod d3d11;
 mod data;
@@ -15,6 +16,9 @@ mod urp;
 mod whacker;
 mod windows;
 
+pub use avatar::{
+    AVATAR_SCHEMA, Avatar, AvatarDescription, AvatarRig, NodePath, TrackedPoints, describe_avatar,
+};
 pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,
     StereoMode, TRANSLATOR_REVISION, TargetProfile,

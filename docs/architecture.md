@@ -17,7 +17,7 @@ Game versions are not modelled. A host maps its version to a target profile.
  CLI   server (BeatMods)   C ABI --- C# (PC mods)
    \         |            /     \-- C++ (Quest mods)
     \        |           /
-     engine: inspect, convert, cache_key
+     engine: inspect, convert, describe_avatar, cache_key
         |            |
    unity  shader  texture
         \   |   /
@@ -102,6 +102,17 @@ of each and Vivify refuses any other. Convert them one by one.
 Scripts are out of scope. Descriptors and trails are data, so they are converted;
 other components are reported as `dropped`.
 
+## Avatars
+
+A converted `.avatar` is a bare Android bundle with the same prefab. What moves it lives in
+scripts that a Quest does not have, so `describe_avatar` reads them from the original file and a
+mod does their work: the name, author and cover; the children that follow the headset,
+controllers and trackers; the skeleton, IK targets and VRIK numbers; what to hide from the
+player; and the scripts that are left behind, such as DynamicBone. Objects are named by the
+child indices that lead to them from the prefab root, because names repeat. The JSON carries
+`"schema": 1`. The description does not change the bundle and reads no mesh or texture but the
+cover.
+
 ## Fidelity report
 
 Each object gets one of `exact`, `translated`, `replaced`, `fallback` or
@@ -113,7 +124,7 @@ results, and we use it to choose what to improve.
 **CLI.** Local testing. It never overwrites its input.
 
 **Mods (C ABI).** Mods convert just before load, off the main thread, and cache
-results under `cache_key` (input hash, profile and translator revision). Callers
+results under `bf_cache_key` (input hash, profile and translator revision). Callers
 own the cache. Originals are never modified. Quest memory limits are not set yet;
 the current defaults are too generous for a headset.
 

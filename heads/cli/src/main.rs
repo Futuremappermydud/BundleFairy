@@ -1,7 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{fs, io::Write, path::PathBuf};
 
 use anyhow::{Context, bail};
-use bundle_fairy::{Limits, TargetProfile, convert, inspect};
+use bundle_fairy::{Limits, TargetProfile, convert, describe_avatar, inspect};
 use clap::{Parser, Subcommand};
 
 /// Convert Beat Saber assets between platforms and rendering setups.
@@ -16,6 +16,13 @@ struct Cli {
 enum Command {
     /// Describe an asset as JSON.
     Inspect { input: PathBuf },
+    /// Describe a PC .avatar's rig as JSON.
+    Describe {
+        input: PathBuf,
+        /// Write the cover picture here, as PNG.
+        #[arg(long)]
+        cover: Option<PathBuf>,
+    },
     /// Convert an asset and print the report as JSON.
     Convert {
         input: PathBuf,
@@ -38,6 +45,16 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Inspect { input } => print_json(&inspect(&read(&input)?, &limits)?),
         Command::Profiles => print_json(&TargetProfile::ALL),
+        Command::Describe { input, cover } => {
+            let avatar = describe_avatar(&read(&input)?, &limits)?;
+            if let Some(path) = cover {
+                let png = avatar.cover_png.context("the avatar has no cover")?;
+                fs::File::create_new(&path)
+                    .and_then(|mut file| file.write_all(&png))
+                    .with_context(|| format!("writing {path:?}"))?;
+            }
+            print_json(&avatar.description)
+        }
         Command::Convert {
             input,
             target,

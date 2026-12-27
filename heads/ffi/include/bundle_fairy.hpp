@@ -44,4 +44,14 @@ inline Result convert(std::string_view input, const std::string &target) {
                            target.c_str()));
 }
 
+inline Result describe_avatar(std::string_view input) {
+  return Result(
+      bf_describe_avatar(reinterpret_cast<const uint8_t *>(input.data()), input.size()));
+}
+
+inline Result cache_key(std::string_view input, const std::string &target) {
+  return Result(bf_cache_key(reinterpret_cast<const uint8_t *>(input.data()), input.size(),
+                             target.c_str()));
+}
+
 }  // namespace bundle_fairy

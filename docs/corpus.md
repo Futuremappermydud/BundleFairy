@@ -17,6 +17,11 @@ game or on a headset.
 
 ## Where the assets come from
 
+`cargo xtask corpus describe` reads the rig of every avatar. All 18 are described: 15 have a
+skeleton and IK scripts, and 3 (5056, 5452, 5748) are loose meshes that follow the headset and
+controllers. Only 3 (3977, 5834, 6297) store their bones in the IK script; the rest leave them to the
+humanoid Animator. Measured 2026-12-27.
+
 **BeatMods** has everything but the map bundles.
 
 - 14 sabers are linked to a `.whacker` of the same saber. All 28 files are CC0.

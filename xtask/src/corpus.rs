@@ -146,6 +146,14 @@ pub fn run(command: &str, only: &[&str]) -> Result<()> {
     let work: fn(&Asset, &[u8]) -> Result<()> = match command {
         "bench" => return bench(only),
         "fetch" => return for_each(only, DOWNLOADS, fetch),
+        "describe" => {
+            let only = if only.is_empty() {
+                &["avatar_avatar"]
+            } else {
+                only
+            };
+            return for_each(only, WORKERS, describe);
+        }
         "check" => check,
         "rewrite" => rewrite::save,
         "convert" => convert::save,
@@ -168,6 +176,23 @@ pub fn run(command: &str, only: &[&str]) -> Result<()> {
         serialized::print_summary();
     }
     result
+}
+
+/// Describes a PC avatar, and says how a mod would drive it.
+fn describe(asset: &Asset) -> Result<()> {
+    let avatar = bundle_fairy::describe_avatar(&asset.read()?, &Limits::default())?;
+    let found = avatar.description;
+    let rig = found.rig.map_or("floating".to_string(), |rig| {
+        let targets = rig.targets.len();
+        format!("rigged, {} bones, {targets} targets", rig.bones.len())
+    });
+    let cover = if avatar.cover_png.is_some() {
+        "cover"
+    } else {
+        "no cover"
+    };
+    println!("{} {}: {rig}, {cover}", asset.id, found.name);
+    Ok(())
 }
 
 /// Measure the engine alone, one conversion at a time so other workers

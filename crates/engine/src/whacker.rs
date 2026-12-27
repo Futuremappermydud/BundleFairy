@@ -241,7 +241,7 @@ fn read_descriptor(value: &Value) -> Result<(WhackerDescriptor, Option<TextureRe
     ))
 }
 
-fn cover_texture(
+pub(crate) fn cover_texture(
     file: &SerializedFile<'_>,
     limits: &Limits,
     mut cover: TextureReference,
@@ -269,16 +269,18 @@ fn cover_texture(
         .map(|_| cover))
 }
 
-struct Node {
-    class: i32,
-    value: Value,
+pub(crate) struct Node {
+    pub(crate) class: i32,
+    pub(crate) value: Value,
 }
 
-struct Scene {
-    nodes: BTreeMap<i64, Node>,
-    transforms: BTreeMap<i64, i64>,
+pub(crate) struct Scene {
+    pub(crate) nodes: BTreeMap<i64, Node>,
+    pub(crate) transforms: BTreeMap<i64, i64>,
+    /// The class of every object in the file, also of those that are not read.
+    pub(crate) classes: BTreeMap<i64, i32>,
     game_object_types: BTreeMap<i64, usize>,
-    unreadable_scripts: BTreeSet<i64>,
+    pub(crate) unreadable_scripts: BTreeSet<i64>,
     changed: BTreeSet<i64>,
     added: BTreeMap<i64, usize>,
     reserved: BTreeSet<i64>,
@@ -287,9 +289,19 @@ struct Scene {
 
 impl Scene {
     fn read(file: &SerializedFile<'_>, limits: &Limits) -> Result<Self> {
+        Self::read_classes(file, limits, &[1, 4, 114, 115, 142, 224])
+    }
+
+    /// Reads the objects of the classes in `wanted`.
+    pub(crate) fn read_classes(
+        file: &SerializedFile<'_>,
+        limits: &Limits,
+        wanted: &[i32],
+    ) -> Result<Self> {
         let mut scene = Self {
             nodes: BTreeMap::new(),
             transforms: BTreeMap::new(),
+            classes: BTreeMap::new(),
             game_object_types: BTreeMap::new(),
             unreadable_scripts: BTreeSet::new(),
             changed: BTreeSet::new(),
@@ -299,7 +311,8 @@ impl Scene {
         };
         for object in &file.objects {
             let class = file.object_type(object)?.class_id;
-            if !matches!(class, 1 | 4 | 114 | 115 | 142 | 224) {
+            scene.classes.insert(object.path_id, class);
+            if !wanted.contains(&class) {
                 continue;
             }
             let value = match file.read_object(object, limits) {
@@ -324,6 +337,21 @@ impl Scene {
             scene.nodes.insert(object.path_id, Node { class, value });
         }
         Ok(scene)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            transforms: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            game_object_types: BTreeMap::new(),
+            unreadable_scripts: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            added: BTreeMap::new(),
+            reserved: BTreeSet::new(),
+            next_id: 1,
+        }
     }
 
     fn node(&self, id: i64) -> Result<&Node> {
@@ -1000,7 +1028,7 @@ fn bad(message: impl Into<String>) -> Error {
     Error::Malformed(message.into())
 }
 
-fn reference(value: &Value) -> Result<TextureReference> {
+pub(crate) fn reference(value: &Value) -> Result<TextureReference> {
     Ok(TextureReference {
         file_id: i32::try_from(integer(value, "m_FileID")?)
             .map_err(|_| bad("file ID out of range"))?,
@@ -1008,7 +1036,7 @@ fn reference(value: &Value) -> Result<TextureReference> {
     })
 }
 
-fn local(value: &Value) -> Result<Option<i64>> {
+pub(crate) fn local(value: &Value) -> Result<Option<i64>> {
     let ptr = reference(value)?;
     Ok((ptr.file_id == 0 && ptr.path_id != 0).then_some(ptr.path_id))
 }
@@ -1036,7 +1064,7 @@ fn note(report: &mut Vec<ReportEntry>, kind: &str, name: &str, fidelity: Fidelit
     });
 }
 
-fn fields<const N: usize>(fields: [(&str, Value); N]) -> Value {
+pub(crate) fn fields<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Struct(
         fields
             .into_iter()
@@ -1045,14 +1073,14 @@ fn fields<const N: usize>(fields: [(&str, Value); N]) -> Value {
     )
 }
 
-fn ptr(file_id: i32, path_id: i64) -> Value {
+pub(crate) fn ptr(file_id: i32, path_id: i64) -> Value {
     fields([
         ("m_FileID", Value::I32(file_id)),
         ("m_PathID", Value::I64(path_id)),
     ])
 }
 
-fn string(s: &str) -> Value {
+pub(crate) fn string(s: &str) -> Value {
     Value::String(s.as_bytes().to_vec())
 }
 
@@ -1781,6 +1809,7 @@ mod tests {
         Scene {
             nodes,
             transforms: BTreeMap::new(),
+            classes: BTreeMap::new(),
             game_object_types: BTreeMap::new(),
             unreadable_scripts: BTreeSet::new(),
             changed: BTreeSet::new(),

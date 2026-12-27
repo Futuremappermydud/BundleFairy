@@ -20,6 +20,7 @@ the [roadmap](docs/roadmap.md) for what comes next.
 cargo run -p bundle-fairy-cli -- inspect my.saber
 cargo run -p bundle-fairy-cli -- profiles
 cargo run -p bundle-fairy-cli -- convert my.saber --target pc-birp-spi --output new.saber
+cargo run -p bundle-fairy-cli -- describe my.avatar
 ```
 
 | Path | Contents |
