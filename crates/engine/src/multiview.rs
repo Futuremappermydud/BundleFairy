@@ -109,8 +109,7 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let white = samplers::eligible(shader.field("m_ParsedForm")?, unbound.get(&object.path_id))
-            .unwrap_or_default();
+        let defaults_for_shader = unbound.get(&object.path_id).cloned().unwrap_or_default();
         let blit = fullscreen
             .get(&object.path_id)
             .and_then(|&dep| fullscreen::eligible(&shader, dep));
@@ -119,7 +118,7 @@ pub fn convert_shaders(
             limits,
             defaults.is_some(),
             blit,
-            &white,
+            &defaults_for_shader,
             &BTreeMap::new(),
         )
         .map_err(|error| in_shader(&name, error))?;
@@ -129,7 +128,14 @@ pub fn convert_shaders(
             && converted.2.need.save > 0
             && let Some((packed, groups, mut candidate)) =
                 arrays::pack(bundle, file, object.path_id, &converted.2.need, limits)
-            && let Ok(retry) = convert_shader(&mut candidate, limits, true, None, &white, &groups)
+            && let Ok(retry) = convert_shader(
+                &mut candidate,
+                limits,
+                true,
+                None,
+                &defaults_for_shader,
+                &groups,
+            )
             && retry.2.need.save == 0
         {
             *file = packed;
@@ -207,7 +213,7 @@ fn convert_shader(
     limits: &Limits,
     birp: bool,
     blit: Option<fullscreen::Mode>,
-    white: &BTreeSet<String>,
+    defaults: &samplers::Defaults,
     groups: &BTreeMap<String, Vec<String>>,
 ) -> Result<(Fidelity, String, Draws)> {
     let form = shader.field("m_ParsedForm")?;
@@ -238,7 +244,7 @@ fn convert_shader(
     };
     let mut output = Output {
         blit: if birp { blit } else { None },
-        white: birp.then_some(white),
+        defaults: birp.then_some(defaults),
         groups,
         need: arrays::Need::default(),
         source: &source,
@@ -409,7 +415,7 @@ fn keyed_vertex(vertex: &Variant, fragment: &Variant) -> Result<Variant> {
 
 struct Output<'a> {
     blit: Option<fullscreen::Mode>,
-    white: Option<&'a BTreeSet<String>>,
+    defaults: Option<&'a samplers::Defaults>,
     groups: &'a BTreeMap<String, Vec<String>>,
     need: arrays::Need,
     source: &'a PlayerBlob,
@@ -508,7 +514,7 @@ impl Output<'_> {
             let screen = vertex.keywords.iter().any(|word| word == SCREEN_SHADOWS);
             // Only commit a receiver when both its mono and stereo programs
             // translate. Preserve the existing fallback for every other case.
-            let mobile = if screen && self.white.is_some() && !from_instanced && !tessellated {
+            let mobile = if screen && self.defaults.is_some() && !from_instanced && !tessellated {
                 shadows::pair(self, vertex, &fragments, &stereo)
             } else {
                 None
@@ -764,9 +770,9 @@ impl Output<'_> {
                 ir::multiview(module, &CAMERA, is_screen)?;
             }
         }
-        if let (None, Some(white)) = (patch, self.white) {
+        if let (None, Some(defaults)) = (patch, self.defaults) {
             let [vertex, fragment] = &mut modules;
-            samplers::lower(vertex, fragment, white, &mut notes);
+            samplers::lower(vertex, fragment, defaults, &mut notes);
             if notes.contains(samplers::EXCESS) {
                 if layers::lower(vertex, fragment, self.groups) {
                     notes.remove(samplers::EXCESS);
