@@ -24,9 +24,11 @@ Each milestone ends with something people can use. Sabers come first.
 - [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity
       6000.4.7f1 (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi`
       and `quest-urp-multiview` convert 194 corpus assets each, and both convert the demo
-      bundles. All of them load in Unity 6000.4.7f1. Shaders for URP are refused for the
-      built-in pipeline. Left: draw them, and check against a real Beat Saber URP build and
-      on a headset.
+      bundles. URP shaders also convert back to BiRP (`pc-birp-sp`, `pc-birp-spi`, and
+      `quest-birp-multiview`), including SPI URP (`UnityStereoViewBuffer`) to SP BiRP.
+      Converted demo bundles load in Unity 6000.4.7f1, and `cargo xtask render urp` matches
+      both eyes in D3D11 on the mono and SPI URP demo shaders. Left: check against real
+      Beat Saber URP assets, in the game, and on a headset.
 - [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the
       corpus has all of these but walls, and 192 of its 212 assets convert to every target.
       Left: Quest packages for notes (`.cyoob`) and walls (`.box`), which need examples in the

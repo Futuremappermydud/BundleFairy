@@ -179,11 +179,14 @@ fn update_bundle(
         if file.target() != platform {
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
+        let mut changed = false;
         if target.pipeline == Pipeline::BuiltIn {
-            urp::check_built_in(&file, limits)?;
+            changed |= urp::convert_to_built_in(&mut file, api, limits, &mut report.entries)?;
         }
-        let mut changed = platform == BuildTarget::Windows
-            && stereo::convert_shaders(&mut file, limits, &mut report.entries, target.stereo)?;
+        if platform == BuildTarget::Windows {
+            changed |=
+                stereo::convert_shaders(&mut file, limits, &mut report.entries, target.stereo)?;
+        }
         if target.pipeline == Pipeline::Universal {
             changed |= urp::convert_shaders(&mut file, api, limits, &mut report.entries)?;
         }
@@ -199,6 +202,9 @@ fn update_bundle(
     for entry in &verify.files {
         if entry.flags & IS_SERIALIZED != 0 {
             let mut file = SerializedFile::parse(verify.contents(entry), limits)?;
+            if target.pipeline == Pipeline::BuiltIn {
+                urp::check_built_in(&file, limits)?;
+            }
             if platform == BuildTarget::Windows
                 && stereo::convert_shaders(&mut file, limits, &mut Vec::new(), target.stereo)?
             {
@@ -463,26 +469,43 @@ mod tests {
         )
     }
 
-    /// The built-in pipeline skips every SubShader made for another one, so
-    /// such a shader would draw nothing or turn pink.
+    /// Shaders whose SubShaders only target an unsupported render pipeline
+    /// (such as HDRP) are still refused for the built-in pipeline, while URP
+    /// shaders are converted to built-in.
     #[test]
-    fn refuses_urp_shaders_for_the_built_in_pipeline() {
+    fn converts_urp_and_refuses_other_pipelines_for_built_in() {
         for platform in [WINDOWS, BuildTarget::ANDROID] {
-            let bundle = shader_bundle(platform, &["UniversalPipeline"]);
+            let hdrp = shader_bundle(platform, &["HDRenderPipeline"]);
             let path = if platform == WINDOWS {
                 "a_pc"
             } else {
                 "a_android"
             };
-            for input in [&bundle, &whacker(path, &bundle)] {
+            for input in [&hdrp, &whacker(path, &hdrp)] {
                 for target in BUILT_IN {
                     let result = run(input, target).map(|output| output.report);
                     assert!(
                         matches!(&result, Err(Error::Unsupported(why))
-                            if why.contains("Test/Glow") && why.contains("UniversalPipeline")),
+                            if why.contains("Test/Glow") && why.contains("HDRenderPipeline")),
                         "from {platform} to {target}: {result:?}"
                     );
                 }
+            }
+        }
+        for (platform, targets) in [
+            (WINDOWS, &BUILT_IN[..2]),
+            (BuildTarget::ANDROID, &BUILT_IN[2..]),
+        ] {
+            let urp_bundle = shader_bundle(platform, &["UniversalPipeline"]);
+            for target in targets {
+                let converted = run(&urp_bundle, target).unwrap();
+                assert_ne!(converted.bytes, urp_bundle);
+                let listing =
+                    crate::export_shaderlab(&converted.bytes, &Limits::default()).unwrap();
+                assert!(!listing.contains("UniversalPipeline"), "{listing}");
+                // Converting a second time is a no-op.
+                let again = run(&converted.bytes, target).unwrap();
+                assert_eq!(again.bytes, converted.bytes);
             }
         }
     }

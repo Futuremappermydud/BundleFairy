@@ -607,3 +607,40 @@ fn refuses_other_helpers_with_that_name() {
         assert!(parse(&source(vertex, &fragment, 310), &Limits::default()).is_err());
     }
 }
+
+#[test]
+fn parses_urp_per_draw_and_per_material_uniform_blocks() {
+    let shader = parse_pair(
+        "layout(binding = 1, std140) uniform UnityPerDraw {
+            vec4 hlslcc_mtx4x4unity_ObjectToWorld[4];
+            vec4 Xhlslcc_UnusedXunity_LODFade;
+        };
+        layout(binding = 0, std140) uniform UnityPerMaterial {
+            vec4 _Color;
+        };
+        in vec4 in_POSITION0;
+        void main() {
+            gl_Position = hlslcc_mtx4x4unity_ObjectToWorld[0] * in_POSITION0.x + _Color;
+        }",
+        "precision highp float;
+        layout(location = 0) out vec4 SV_Target0;
+        layout(binding = 0, std140) uniform UnityPerMaterial {
+            vec4 _Color;
+        };
+        void main() { SV_Target0 = _Color; }",
+    );
+    let vs_uniforms: Vec<_> = shader
+        .vertex
+        .uniforms
+        .iter()
+        .map(|u| u.name.as_str())
+        .collect();
+    assert_eq!(vs_uniforms, ["unity_ObjectToWorld", "_Color"]);
+    let fs_uniforms: Vec<_> = shader
+        .fragment
+        .uniforms
+        .iter()
+        .map(|u| u.name.as_str())
+        .collect();
+    assert_eq!(fs_uniforms, ["_Color"]);
+}

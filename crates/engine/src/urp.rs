@@ -14,9 +14,12 @@ use bundle_fairy_unity::{
 };
 
 use crate::shader_object::{
-    Blob, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, in_shader,
-    integer, keep_programs, set_integer, set_platform,
+    Blob, D3D11, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut,
+    in_shader, integer, keep_programs, set_integer, set_platform,
 };
+
+mod built_in;
+pub use built_in::convert_to_built_in;
 
 const GLES3: u64 = 9;
 const USE_PASS: i64 = 1;
@@ -29,6 +32,9 @@ const SHADOW_CASTER: &str = "ShadowCaster";
 const OPAQUE_TEXTURE: &str = "_CameraOpaqueTexture";
 const GRAB_TEXTURE: &str = "_GrabTexture";
 const HLSLCC_ZCMP: &str = "hlslcc_zcmp";
+const STEREO_VIEW_BUFFER: &str = "UnityStereoViewBuffer";
+const STEREO_GLOBALS: &str = "UnityStereoGlobals";
+const STEREO_GLOBALS_SIZE: i32 = 68 * 16;
 
 /// Rewrites every BiRP `Shader` object in `file` for URP.
 /// Returns `true` if at least one shader changed.

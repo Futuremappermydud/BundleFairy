@@ -8,7 +8,9 @@ use bundle_fairy_unity::{BuildTarget, Bundle, SerializedFile};
 use crate::{
     convert::{IS_SERIALIZED, compression},
     data::{self, Resources},
-    multiview, urp,
+    multiview,
+    shader_object::D3D11,
+    urp,
 };
 
 const GLES3: u64 = 9;
@@ -34,7 +36,7 @@ pub fn convert_bundle(
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
         if pipeline == Pipeline::BuiltIn {
-            urp::check_built_in(&file, limits)?;
+            urp::convert_to_built_in(&mut file, D3D11, limits, &mut report.entries)?;
         }
         multiview::convert_shaders(&mut file, limits, &mut report.entries)?;
         if pipeline == Pipeline::Universal {
@@ -70,6 +72,9 @@ fn check(bundle: &Bundle, pipeline: Pipeline, limits: &Limits) -> Result<()> {
             return Err(Error::Malformed("converted bundle did not verify".into()));
         }
         multiview::check_shaders(&file, limits)?;
+        if pipeline == Pipeline::BuiltIn {
+            urp::check_built_in(&file, limits)?;
+        }
         if pipeline == Pipeline::Universal {
             urp::check_shaders(&file, GLES3, limits)?;
         }

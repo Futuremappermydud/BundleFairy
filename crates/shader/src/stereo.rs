@@ -1063,7 +1063,7 @@ fn instance_input(signatures: &mut Signatures) -> Result<InstanceInput> {
     })
 }
 
-fn decode_program(chunks: &[Chunk]) -> Result<Program> {
+pub(crate) fn decode_program(chunks: &[Chunk]) -> Result<Program> {
     let chunk = chunks
         .iter()
         .find(|chunk| matches!(&chunk.tag, b"SHDR" | b"SHEX"))
@@ -1167,7 +1167,7 @@ fn use_temp(operand: &mut Operand, from: Component, temp: u32, component: Compon
 }
 
 /// Turns an operand into a constant, applying its swizzle and modifiers.
-fn constant(operand: &mut Operand, row: [f32; 4]) -> Result<()> {
+pub(crate) fn constant(operand: &mut Operand, row: [f32; 4]) -> Result<()> {
     let [x, y, z, w] = row;
     let value = |component| {
         let mut value = match component {

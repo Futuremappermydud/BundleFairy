@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use bundle_fairy::{Conversion, Error, Limits, ReportEntry, TargetProfile};
+use bundle_fairy::{Conversion, Limits, ReportEntry, TargetProfile};
 use bundle_fairy_shader::{dxbc, sm5};
 use bundle_fairy_unity::{
     BuildTarget, Bundle, SerializedFile, ShaderBindingKind, ShaderEntry, ShaderPrograms, Value,
@@ -17,11 +17,11 @@ use zip::ZipArchive;
 
 use crate::corpus::Asset;
 
-/// Targets, the folder in `target/urp` for each, and the same for the built-in
-/// pipeline.
-const TARGETS: [(&str, &str, &str); 2] = [
-    ("pc-urp-spi", "pc", "pc-birp-spi"),
-    ("quest-urp-multiview", "quest", "quest-birp-multiview"),
+/// Targets, the folder in `target/urp` for each, and the built-in targets to
+/// test converting back to.
+const TARGETS: [(&str, &str, &[&str]); 2] = [
+    ("pc-urp-spi", "pc", &["pc-birp-sp", "pc-birp-spi"]),
+    ("quest-urp-multiview", "quest", &["quest-birp-multiview"]),
 ];
 const SHADER_CLASS: i32 = 48;
 const IS_SERIALIZED: u32 = 4;
@@ -45,12 +45,17 @@ pub fn prepare() -> Result<()> {
 /// Converts an asset for both URP targets and saves the results.
 pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let mut problems = Vec::new();
-    for (target, folder, built_in) in TARGETS {
+    for (target, folder, built_ins) in TARGETS {
         match asset.convert(bytes, TargetProfile::by_id(target)?) {
             Ok(Some(output)) => {
                 fs::write(dir().join(folder).join(asset.id.to_string()), &output.bytes)?;
-                if let Err(error) = check_way_back(&output, TargetProfile::by_id(built_in)?) {
-                    problems.push(format!("{error:#}"));
+                for &built_in in built_ins {
+                    if built_in == "pc-birp-sp" && !asset.has_pc_bundle() {
+                        continue;
+                    }
+                    if let Err(error) = check_way_back(&output, TargetProfile::by_id(built_in)?) {
+                        problems.push(format!("{error:#}"));
+                    }
                 }
             }
             Ok(None) => {}
@@ -61,7 +66,7 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Nothing turns URP shaders into built-in ones yet, so that has to be refused.
+/// Converts URP output back to the built-in pipeline and checks idempotence.
 fn check_way_back(output: &Conversion, target: &TargetProfile) -> Result<()> {
     let is_urp = |entry: &ReportEntry| {
         let note = entry.note.as_deref();
@@ -70,11 +75,25 @@ fn check_way_back(output: &Conversion, target: &TargetProfile) -> Result<()> {
     if !output.report.entries.iter().any(is_urp) {
         return Ok(());
     }
-    match bundle_fairy::convert(&output.bytes, target, &Limits::default()) {
-        Err(Error::Unsupported(why)) if why.contains("to the built-in pipeline") => Ok(()),
-        Err(error) => bail!("URP to {}: {error}", target.id),
-        Ok(_) => bail!("URP to {} was not refused", target.id),
+    let back = bundle_fairy::convert(&output.bytes, target, &Limits::default())
+        .with_context(|| format!("URP to {}", target.id))?;
+    let converted_back = |entry: &ReportEntry| {
+        entry
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("converted from URP to built-in pipeline"))
+    };
+    if !back.report.entries.iter().any(converted_back) {
+        bail!("URP to {} did not report URP->BiRP conversion", target.id);
     }
+    crate::serialized::check_components(&back.bytes)
+        .with_context(|| format!("URP to {} components", target.id))?;
+    let again = bundle_fairy::convert(&back.bytes, target, &Limits::default())
+        .with_context(|| format!("URP to {} idempotence", target.id))?;
+    if again.bytes != back.bytes {
+        bail!("URP to {} was not idempotent", target.id);
+    }
+    Ok(())
 }
 
 pub fn survey_corpus() -> Result<()> {
@@ -264,7 +283,7 @@ pub fn inspect_demo() -> Result<()> {
     Ok(())
 }
 
-fn inspect_bundle(path: &Path) -> Result<()> {
+pub fn inspect_bundle(path: &Path) -> Result<()> {
     let limits = Limits::default();
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let bundle = Bundle::parse(&bytes, &limits)?;

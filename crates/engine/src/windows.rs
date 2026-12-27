@@ -13,6 +13,7 @@ use crate::{
     urp,
 };
 
+const GLES3: u64 = 9;
 /// Unity's number for 64-bit Windows, which every PC bundle in the corpus has.
 const WINDOWS_64: i32 = 19;
 
@@ -37,7 +38,7 @@ pub fn convert_bundle(
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
         if pipeline == Pipeline::BuiltIn {
-            urp::check_built_in(&file, limits)?;
+            urp::convert_to_built_in(&mut file, GLES3, limits, &mut report.entries)?;
         }
         d3d11::convert_shaders(&mut file, stereo, limits, &mut report.entries)?;
         if pipeline == Pipeline::Universal {
@@ -73,6 +74,9 @@ fn check(bundle: &Bundle, pipeline: Pipeline, limits: &Limits) -> Result<()> {
             return Err(Error::Malformed("converted bundle did not verify".into()));
         }
         d3d11::check_shaders(&file, limits)?;
+        if pipeline == Pipeline::BuiltIn {
+            urp::check_built_in(&file, limits)?;
+        }
         if pipeline == Pipeline::Universal {
             urp::check_shaders(&file, D3D11, limits)?;
         }

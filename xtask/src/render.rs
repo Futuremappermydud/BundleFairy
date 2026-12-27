@@ -8,6 +8,7 @@ mod emit;
 mod pc;
 mod quest;
 mod single_pass;
+mod urp;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -46,6 +47,7 @@ pub use pc::{run as run_pc, run_original as run_pc_original};
 pub use quest::run as run_quest;
 pub use quest::run_glsl;
 pub use single_pass::run as run_single_pass;
+pub use urp::run as run_urp;
 
 const WORKERS: usize = 4;
 /// A shader can discard everything for some inputs, so blank images are tried

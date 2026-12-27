@@ -11,6 +11,7 @@ hardest part of the project and most of its value.
 | D3D11 | GLES3 multiview | Rewrite stereo, write GLSL ES |
 | GLES3 | D3D11 | Parse GLSL ES, write DXBC |
 | BiRP | URP | Change passes, tags and constant buffers |
+| URP | BiRP | Reverse tags/passes, remap `UnityStereoViewBuffer`, fold URP-only constants |
 
 GLES3 to D3D11 comes last. Every `.whacker` measured so far also has a PC bundle,
 which is a better source.
@@ -420,8 +421,39 @@ for both D3D11 and GLES3:
 These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
 than two forward passes in one SubShader, and unknown `LightMode` tags.
 
-There is no way back. A shader whose SubShaders are all for URP is `Unsupported` for every built-in
-profile, as the built-in pipeline skips them and would draw it pink.
+### URP to BiRP
+
+`crates/engine/src/urp/built_in.rs` and `crates/shader/src/urp.rs` reverse the rewrite when a
+shader has no built-in SubShader of its own (every SubShader targets `UniversalPipeline`), running
+*before* stereo/multiview conversion:
+
+- Removes `RenderPipeline = UniversalPipeline` from SubShaders and kept Passes, maps
+  `UniversalForward` / `UniversalForwardOnly` → `FORWARDBASE`, drops `LIGHTMODE` from
+  `SRPDefaultUnlit` (so BiRP draws it as an untagged pass), keeps `ShadowCaster`, and drops
+  URP-only passes (`DepthOnly`, `DepthNormals`, `DepthNormalsOnly`, `UniversalGBuffer`,
+  `Universal2D`, `MotionVectors`, `XRMotionVectors`, `Meta`, `SceneSelectionPass`, `Picking`,
+  `ScenePickingPass`).
+- Inserts a `GrabPass` (for `_GrabTexture`, or `_CameraOpaqueTexture` if `_GrabTexture` is already
+  in use) when a SubShader samples `_CameraOpaqueTexture`, and renames `_CameraOpaqueTexture`
+  (with `_TexelSize` / `_ST`) to `_GrabTexture` so stereo passes recognise it as a screen texture.
+- Renames `_MainLightPosition` → `_WorldSpaceLightPos0`, `_MainLightColor` → `_LightColor0`,
+  `UnityUrpLighting` → `UnityLighting`, and `_ScaledScreenParams` → `_ScreenParams`, merging
+  colliding pass name indices when `_ScreenParams` is already present.
+- Remaps URP's `UnityStereoViewBuffer` (66 rows, measured in Unity 6000.4.7f1 / URP 17.4.0) into
+  BiRP's `UnityStereoGlobals` (68 rows) in both metadata and D3D11 bytecode, shifting
+  `unity_StereoMatrixV` / `unity_StereoMatrixInvV` / `unity_StereoMatrixVP` (-8 rows) and
+  `unity_StereoCameraProjection` / `unity_StereoCameraInvProjection` (-16 rows).
+- Folds URP-only uniforms that BiRP leaves zeroed (`_GlobalMipBias`, `_RTHandleScale`,
+  `_ScaleBiasRt`, `_ScaleBias`) to their BiRP fallback constants in D3D11 bytecode (and as GLSL
+  `const` declarations on GLES3).
+- Allows single-eye camera values (`unity_MatrixVP`, `unity_MatrixV`, `_WorldSpaceCameraPos`, etc.)
+  stored in `$Globals` when generating stereo variants from mono URP shaders.
+
+These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline` (such as
+`HDRenderPipeline`), unknown `LightMode` tags, URP shaders with no built-in-compatible passes,
+`UnityStereoViewBuffer` on GLES3, and reads of `unity_StereoMatrixInvP` or
+`unity_StereoMatrixInvVP` (which BiRP's `UnityStereoGlobals` does not provide). Shaders that
+already have an untagged built-in SubShader are left unchanged.
 
 ## Order of preference
 

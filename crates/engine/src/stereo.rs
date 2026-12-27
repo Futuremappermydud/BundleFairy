@@ -419,8 +419,16 @@ fn convert_program(
                 else {
                     continue;
                 };
-                // An author can declare these names with another meaning.
-                if !buffer.name.starts_with("UnityPer") || parameter.offset % 16 != 0 {
+                // Built-in shaders put camera values in `UnityPerFrame` or
+                // `UnityPerCamera`, while URP shaders place them in `$Globals`.
+                let expected_shape = match source {
+                    StereoSource::Matrix(_) => parameter.is_matrix != 0 && parameter.rows == 4,
+                    StereoSource::Vector(_) => parameter.is_matrix == 0 && parameter.columns >= 3,
+                    StereoSource::EyeIndex => parameter.is_matrix == 0,
+                };
+                let valid_buffer = buffer.name.starts_with("UnityPer")
+                    || (buffer.name == "$Globals" && expected_shape);
+                if !valid_buffer || parameter.offset % 16 != 0 {
                     return Err(Error::Unsupported(format!(
                         "{} in buffer {}",
                         parameter.name, buffer.name

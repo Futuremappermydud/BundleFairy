@@ -40,8 +40,10 @@ fn main() -> Result<()> {
         ["render", "packed"] => render::run(true, ""),
         ["render", "single-pass"] => render::run_single_pass(""),
         ["render", "single-pass", "only", name] => render::run_single_pass(name),
+        ["render", "urp"] => render::run_urp(),
         ["unity", rest @ ..] => unity::run(rest),
         ["urp", "inspect"] => urp::inspect_demo(),
+        ["urp", "inspect", path] => urp::inspect_bundle(Path::new(path)),
         ["urp", "survey"] => urp::survey_corpus(),
         _ => bail!(
             "usage: cargo xtask <corpus <fetch | check | bench TARGET | rewrite | convert | quest | pc | urp> [ID or KIND...] | ffi | dxbc DIR | glsl | render [only NAME | packed | pc [original | only NAME] | quest [only NAME] | emit [only NAME] | glsl [only NAME] | single-pass [only NAME]] | unity>"

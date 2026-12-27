@@ -395,6 +395,10 @@ impl<'a> Parser<'a, '_> {
                 };
             return self.bind(name, Binding::Texture(index, shadow));
         }
+        self.declare_uniform(name, data, count)
+    }
+
+    fn declare_uniform(&mut self, name: &'a str, data: DataType, count: Option<u32>) -> Result<()> {
         let (uniform_name, data, matrix, array_size) =
             if let Some(base) = name.strip_prefix("hlslcc_mtx4x4") {
                 let count = count
@@ -477,6 +481,15 @@ impl<'a> Parser<'a, '_> {
                         return Err(self.unknown(format_args!("stereo member {}", member.name)));
                     };
                     self.bind(member.name, binding)?;
+                }
+                return self.require(";");
+            }
+            if name == "UnityPerDraw" || name == "UnityPerMaterial" {
+                for member in self.members()? {
+                    if member.name.starts_with("Xhlslcc_UnusedX") {
+                        continue;
+                    }
+                    self.declare_uniform(member.name, member.data, member.size)?;
                 }
                 return self.require(";");
             }
