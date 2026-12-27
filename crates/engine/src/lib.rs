@@ -19,7 +19,7 @@ pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,
     StereoMode, TRANSLATOR_REVISION, TargetProfile,
 };
-pub use convert::convert;
+pub use convert::{convert, pack_lzma};
 pub use inspect::{BundleInfo, Container, Inspection, inspect};
 #[doc(hidden)]
 pub use shader_object::{Blob as ShaderBlob, PlayerBlob, stage_variants};

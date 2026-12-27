@@ -637,6 +637,40 @@ fn refuses_an_instance_id_that_a_stage_makes_up() {
 }
 
 #[test]
+fn single_pass_passes_on_a_copy_of_the_instance_id() {
+    let copied = edited(&passes_instance(), |code| {
+        let pass_on = write(RegisterFile::Output, 1, Component::X);
+        let at = code
+            .iter()
+            .position(|item| {
+                matches!(item, Instruction::Operation(operation)
+                    if operation.opcode == Opcode::Mov && operation.operands[0] == pass_on)
+            })
+            .unwrap();
+        code.splice(
+            at..=at,
+            [
+                operation(
+                    Opcode::Mov,
+                    vec![
+                        temp(Component::Y),
+                        read(RegisterFile::Input, 1, Component::X),
+                    ],
+                ),
+                operation(
+                    Opcode::Mov,
+                    vec![pass_on, read(RegisterFile::Temp, 0, Component::Y)],
+                ),
+            ],
+        );
+    });
+    let output = single_pass(&copied, &SinglePassInput::default()).unwrap();
+    let text = text(&output.container);
+    let after = text.split("mov o1.x, r0.y").nth(1).unwrap();
+    assert!(after.contains("mov o1.x, v1.x"), "{text}");
+}
+
+#[test]
 fn a_shader_may_leave_the_instance_id_at_zero() {
     // `UNITY_INITIALIZE_OUTPUT` does that if the author does not pass it on.
     let both = register(

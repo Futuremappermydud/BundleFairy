@@ -1,15 +1,28 @@
-use std::{fs, path::PathBuf};
+mod urp;
+
+use std::{
+    fs,
+    io::{IsTerminal, stdin},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use anyhow::{Context, bail};
-use bundle_fairy::{Limits, TargetProfile, convert, inspect};
-use clap::{Parser, Subcommand};
+use bundle_fairy::{Limits, TargetProfile, convert, inspect, pack_lzma};
+use clap::{CommandFactory, Parser, Subcommand};
 
 /// Convert Beat Saber assets between platforms and rendering setups.
+///
+/// Drop assets onto the program to convert them for URP, or start it without
+/// any and drag them into its window. URP output is experimental: it loads in
+/// Unity, but has not been checked in the game.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "bundle-fairy", version, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+    /// Assets to convert for URP, each into a new file next to it.
+    files: Vec<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -27,15 +40,33 @@ enum Command {
         /// Replace the output file if it exists.
         #[arg(long)]
         force: bool,
+        /// Pack the output with LZMA: much smaller, but slower to write and load.
+        #[arg(long)]
+        lzma: bool,
     },
     /// List target profiles as JSON.
     Profiles,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<ExitCode> {
+    let cli = Cli::parse();
+    if let Some(command) = cli.command {
+        run(command)?;
+    } else if !cli.files.is_empty() {
+        return Ok(urp::convert_dropped(&cli.files));
+    } else if stdin().is_terminal() {
+        urp::ask_for_files()?;
+    } else {
+        Cli::command().print_help()?;
+        return Ok(ExitCode::from(2));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(command: Command) -> anyhow::Result<()> {
     let limits = Limits::default();
     let read = |path: &PathBuf| fs::read(path).with_context(|| format!("reading {path:?}"));
-    match Cli::parse().command {
+    match command {
         Command::Inspect { input } => print_json(&inspect(&read(&input)?, &limits)?),
         Command::Profiles => print_json(&TargetProfile::ALL),
         Command::Convert {
@@ -43,6 +74,7 @@ fn main() -> anyhow::Result<()> {
             target,
             output,
             force,
+            lzma,
         } => {
             let target = TargetProfile::by_id(&target)?;
             if output.exists() {
@@ -53,7 +85,10 @@ fn main() -> anyhow::Result<()> {
                     bail!("{output:?} exists; pass --force to replace it");
                 }
             }
-            let converted = convert(&read(&input)?, target, &limits)?;
+            let mut converted = convert(&read(&input)?, target, &limits)?;
+            if lzma {
+                converted.bytes = pack_lzma(&converted.bytes, &limits)?;
+            }
             fs::write(&output, converted.bytes).with_context(|| format!("writing {output:?}"))?;
             print_json(&converted.report)
         }

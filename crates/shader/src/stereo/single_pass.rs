@@ -1,5 +1,7 @@
 //! Replaces Unity's instanced eye selection with the eye of the current draw.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 /// Unity's vertex shaders pass the eye to geometry shaders by this name. It stays
@@ -110,8 +112,11 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
     let mut coord_temp = None;
     let mut inst_temp = None;
     let mut code = Vec::new();
+    // Temporary components that hold the instance id as it came in.
+    let mut copies = BTreeSet::new();
     let mut instructions = program.instructions.drain(..).peekable();
     while let Some(mut instruction) = instructions.next() {
+        let mut pass_on = None;
         match &mut instruction {
             Instruction::Declaration(Declaration::Temps(count)) => {
                 if coord_temp.is_some() || inst_temp.is_some() {
@@ -194,7 +199,17 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
                         })?;
                     Ok(reg)
                 };
-                if let Some(lane) = instance
+                if let (Some(lane), Some(out)) = (instance, instance_output)
+                    && program.stage == Stage::Vertex
+                {
+                    pass_on = copied_instance(&mut copies, operation, lane, out, input_file);
+                }
+                if pass_on.is_some() {
+                    used_instance = true;
+                    for operand in &mut operation.operands {
+                        rewrite.eye_operand(operand)?;
+                    }
+                } else if let Some(lane) = instance
                     && rewrite.shifted_eye(operation, lane, instructions.peek())?
                 {
                     instructions.next();
@@ -227,6 +242,7 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
             _ => {}
         }
         code.push(instruction);
+        code.extend(pass_on.map(Instruction::Operation));
     }
     drop(instructions);
     // The other stages have to keep matching the one before them.
@@ -349,6 +365,77 @@ pub fn single_pass(container: &[u8], input: &SinglePassInput) -> Result<SinglePa
         added_eye: rewrite.eye,
         added_globals,
     })
+}
+
+/// Follows copies of the instance id into temporaries. Compilers pass it on from
+/// one, along with other values, so this returns a move that gives the output its
+/// plain value again.
+fn copied_instance(
+    copies: &mut BTreeSet<(u32, Component)>,
+    operation: &Operation,
+    instance: Lane,
+    output: Lane,
+    file: RegisterFile,
+) -> Option<Operation> {
+    let destinations = operation.opcode.destinations();
+    // Without a destination it may be control flow, where a copy need not hold.
+    if destinations == 0 {
+        copies.clear();
+        return None;
+    }
+    let [dest, source] = operation.operands.as_slice() else {
+        forget(copies, operation);
+        return None;
+    };
+    // The component of `source` that the move puts into `component`.
+    let selected = |component: Component| match source.components {
+        Components::Select(component) => Some(component),
+        Components::Swizzle(swizzle) => Component::ALL
+            .iter()
+            .zip(swizzle)
+            .find(|(from, _)| **from == component)
+            .map(|(_, to)| to),
+        _ => None,
+    };
+    let plain = operation.opcode == Opcode::Mov && !source.negate && !source.absolute;
+    if plain
+        && output.overlaps(dest, RegisterFile::Output)
+        && let Some((RegisterFile::Temp, Some(temp))) = source.register()
+        && selected(output.1).is_some_and(|component| copies.contains(&(temp, component)))
+    {
+        return Some(Operation::new(
+            Opcode::Mov,
+            vec![
+                write(RegisterFile::Output, output.0, output.1),
+                read(file, instance.0, instance.1),
+            ],
+        ));
+    }
+    forget(copies, operation);
+    if plain
+        && instance.is(source, file)
+        && let Some((RegisterFile::Temp, Some(temp))) = dest.register()
+        && let Components::Mask(mask) = dest.components
+    {
+        copies.extend(mask.components().map(|component| (temp, component)));
+    }
+    None
+}
+
+/// Drops the copies that `operation` overwrites.
+fn forget(copies: &mut BTreeSet<(u32, Component)>, operation: &Operation) {
+    for dest in operation
+        .operands
+        .iter()
+        .take(operation.opcode.destinations())
+    {
+        if let Some((RegisterFile::Temp, Some(temp))) = dest.register() {
+            copies.retain(|&(register, component)| {
+                register != temp
+                    || matches!(dest.components, Components::Mask(mask) if !mask.contains(component))
+            });
+        }
+    }
 }
 
 fn remove_lane(lane: Option<Lane>, operand: &Operand, file: RegisterFile) -> Result<bool> {

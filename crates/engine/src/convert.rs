@@ -22,6 +22,15 @@ const GLES3: u64 = 9;
 /// Set on a bundle entry that is a serialized file.
 pub const IS_SERIALIZED: u32 = 4;
 
+/// Packs a bundle with LZMA, to make it smaller to share. Its content stays
+/// the same. `.whacker` archives are not bundles and are refused.
+pub fn pack_lzma(input: &[u8], limits: &Limits) -> Result<Vec<u8>> {
+    if !input.starts_with(Bundle::MAGIC) {
+        return Err(Error::Unsupported("LZMA for anything but a bundle".into()));
+    }
+    Bundle::parse(input, limits)?.write(Compression::Lzma)
+}
+
 /// Converts an asset for `target`.
 ///
 /// An asset with bundles for both platforms keeps the other one. PC bundles are

@@ -22,6 +22,15 @@ cargo run -p bundle-fairy-cli -- profiles
 cargo run -p bundle-fairy-cli -- convert my.saber --target pc-birp-spi --output new.saber
 ```
 
+The program is a single file. Drop assets on it, or start it and drag them into its window, to convert
+them for URP on the platforms they are already for. Results go next to them, as `my-urp.saber`. To
+build it for Windows on another system, use
+[`cargo zigbuild`](https://github.com/rust-cross/cargo-zigbuild):
+
+```sh
+cargo zigbuild --release -p bundle-fairy-cli --target x86_64-pc-windows-gnu
+```
+
 | Path | Contents |
 | --- | --- |
 | `crates/core` | Target profiles, reports, limits, errors |
