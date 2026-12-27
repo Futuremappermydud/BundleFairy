@@ -2,13 +2,16 @@ mod urp;
 
 use std::{
     fs,
-    io::{IsTerminal, stdin},
+    io::{IsTerminal, Write, stdin, stdout},
     path::PathBuf,
     process::ExitCode,
 };
 
 use anyhow::{Context, bail};
-use bundle_fairy::{Limits, TargetProfile, convert, inspect, pack_lzma};
+use bundle_fairy::{
+    Limits, TargetProfile, convert, export_shaderlab, export_shaderlab_with_programs, inspect,
+    pack_lzma,
+};
 use clap::{CommandFactory, Parser, Subcommand};
 
 /// Convert Beat Saber assets between platforms and rendering setups.
@@ -29,6 +32,23 @@ struct Cli {
 enum Command {
     /// Describe an asset as JSON.
     Inspect { input: PathBuf },
+    /// Print a ShaderLab debug listing.
+    #[command(name = "shaderlab")]
+    ShaderLab {
+        input: PathBuf,
+        /// Include vertex and fragment GLSL or D3D disassembly where available.
+        #[arg(long)]
+        programs: bool,
+        /// Write a Unity shader with recovered HLSL and material variants.
+        #[arg(long, conflicts_with = "programs")]
+        unity: bool,
+        /// Zero-based shader in listing order (default 0).
+        #[arg(long, requires = "unity")]
+        shader_index: Option<usize>,
+        /// Write to a new file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Convert an asset and print the report as JSON.
     Convert {
         input: PathBuf,
@@ -68,6 +88,30 @@ fn run(command: Command) -> anyhow::Result<()> {
     let read = |path: &PathBuf| fs::read(path).with_context(|| format!("reading {path:?}"));
     match command {
         Command::Inspect { input } => print_json(&inspect(&read(&input)?, &limits)?),
+        Command::ShaderLab {
+            input,
+            output,
+            programs,
+            unity,
+            shader_index,
+        } => {
+            let bytes = read(&input)?;
+            let listing = if unity {
+                bundle_fairy::export_unity_shader(&bytes, shader_index.unwrap_or(0), &limits)?
+            } else if programs {
+                export_shaderlab_with_programs(&bytes, &limits)?
+            } else {
+                export_shaderlab(&bytes, &limits)?
+            };
+            if let Some(path) = output {
+                fs::File::create_new(&path)
+                    .and_then(|mut file| file.write_all(listing.as_bytes()))
+                    .with_context(|| format!("writing {path:?}"))?;
+            } else {
+                stdout().lock().write_all(listing.as_bytes())?;
+            }
+            Ok(())
+        }
         Command::Profiles => print_json(&TargetProfile::ALL),
         Command::Convert {
             input,

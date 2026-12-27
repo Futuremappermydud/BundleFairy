@@ -103,6 +103,57 @@ vec4 bf_toDirect3d(vec4 row)
 const TO_OPENGL: &str = "    gl_Position = vec4(bf_position.x, -bf_position.y, \
     bf_position.w - 2.0 * bf_position.z, bf_position.w);\n";
 
+/// Inspect one lowered stage without inventing a matching variant for the
+/// other stage. Locations are local to this listing, not a linked interface.
+pub fn debug_stage(module: &Module, max_bytes: u64) -> Result<String> {
+    if !matches!(module.stage, Stage::Vertex | Stage::Pixel) {
+        return Err(Error::Unsupported("expected vertex or pixel stage".into()));
+    }
+    let options = Options {
+        es31: true,
+        multiview: false,
+    };
+    let mut writer = Writer::new(module, options, &[]);
+    let check = |size: usize| {
+        if size as u64 > max_bytes {
+            return Err(Error::LimitExceeded("GLSL debug stage".into()));
+        }
+        Ok(())
+    };
+    for statement in &module.body {
+        let line = writer.statement(statement);
+        check(writer.body.len().saturating_add(line.len()))?;
+        writer.body.push_str(&line);
+    }
+    let bindings = resources(&[module], writer.stereo)?;
+    let shared = Shared {
+        options,
+        textures: &bindings.textures,
+        blocks: &bindings.blocks,
+        passes_eye: false,
+        eye_location: 0,
+    };
+    let mut out = String::new();
+    shared.header(&mut out, module);
+    if module.stage == Stage::Vertex {
+        for item in &module.inputs {
+            let (ty, name) = (type_name(item.ty), attribute(item));
+            line(&mut out, format_args!("in highp {ty} {name};"));
+        }
+        for (location, item) in module.outputs.iter().enumerate() {
+            shared.varying(&mut out, "out", location, item, &passed(VS, item));
+        }
+    } else {
+        for (location, item) in module.inputs.iter().enumerate() {
+            shared.varying(&mut out, "in", location, item, &passed(VS, item));
+        }
+        declare_targets(&mut out, module);
+    }
+    writer.finish(&mut out, &shared);
+    check(out.len())?;
+    Ok(out)
+}
+
 /// Links two stages. Interfaces are matched by semantic, as Direct3D does.
 pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Linked> {
     if vertex.stage != Stage::Vertex || fragment.stage != Stage::Pixel {

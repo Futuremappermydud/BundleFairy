@@ -7,6 +7,7 @@
 pub mod dxbc;
 pub mod emit;
 pub mod glsl;
+pub mod hlsl;
 pub mod ir;
 pub mod sm5;
 pub mod stereo;

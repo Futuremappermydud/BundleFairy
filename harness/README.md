@@ -205,3 +205,25 @@ not checked for correctness.
 
 The image tests above grew out of this. Running them through a Unity player instead has not
 been tried.
+
+## Shader reconstruction
+
+Run from the repository root with a licensed editor. The first command builds
+the fixtures and can be skipped if the demo bundles are already in
+`target/urp-demo`. Set `UNITY_EDITOR` to the editor executable.
+
+```sh
+"$UNITY_EDITOR" -batchmode -quit -projectPath "$PWD/harness/urp" \
+    -executeMethod BuildDemoBundles.Run -urpOut "$PWD/target/urp-demo"
+sh harness/reconstruction/check.sh
+```
+
+The check creates an isolated built-in pipeline project under `target/`.
+It renders the original Distortion, LitFresnel and UnlitGlow sources and
+their reconstructions from both D3D11 and GLES3. The second view moves and
+rotates a non-uniformly scaled sphere and changes material values. The
+editor writes PNGs and logs the maximum absolute channel difference in
+8-bit RGBA. A comparison fails if fewer than 1,000 pixels change from the
+empty scene or more than 100 pixels differ from the reference by over
+two levels. The comparison covers these fixtures on the editor's graphics
+API. It does not test stereo, URP or the game.

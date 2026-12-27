@@ -437,6 +437,21 @@ mod tests {
         output.finish().unwrap().into_inner()
     }
 
+    #[test]
+    fn shaderlab_lists_the_same_shader_in_an_archive() {
+        let bundle = shader_bundle(WINDOWS, &["UniversalPipeline", ""]);
+        let limits = Limits::default();
+        let listing = crate::export_shaderlab(&bundle, &limits).unwrap();
+        assert!(listing.contains(r#"Shader "Test/Glow" {"#));
+        assert!(listing.contains(r#"Tags { "RenderPipeline"="UniversalPipeline" }"#));
+        assert_eq!(listing.matches("SubShader {").count(), 2);
+        let archive = whacker("windows.bundle", &bundle);
+        assert_eq!(
+            crate::export_shaderlab(&archive, &limits).unwrap(),
+            format!("// Archive member \"windows.bundle\"\n{listing}")
+        );
+    }
+
     const WINDOWS: i32 = 19;
     const BUILT_IN: [&str; 3] = ["pc-birp-sp", "pc-birp-spi", "quest-birp-multiview"];
 

@@ -594,13 +594,28 @@ pub fn stage_variants<'a>(pass: &'a Value, stage: &str) -> Result<Vec<StageVaria
 
 /// Resolves parsed keyword indices in either generation of the shader format.
 pub fn variant_keywords(form: &Value, pass: &Value, record: &Value) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    visit_keywords(form, pass, record, |word| {
+        found.push(word.to_owned());
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+// A listing may reference the same long keyword many times. Let the writer
+// charge each occurrence against its budget before making a copy.
+pub fn visit_keywords(
+    form: &Value,
+    pass: &Value,
+    record: &Value,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     let global = form.get("m_KeywordNames").map(array).transpose()?;
     let names = if global.is_none() {
         Some(Names::new(pass)?)
     } else {
         None
     };
-    let mut found = Vec::new();
     for field in keyword_fields(record) {
         for index in array(record.field(field)?)? {
             let index = index
@@ -616,10 +631,10 @@ pub fn variant_keywords(form: &Value, pass: &Value, record: &Value) -> Result<Ve
                     .ok_or_else(|| Error::Malformed(format!("no shader keyword {index}")))?,
                 _ => return Err(Error::Malformed("no shader keyword table".into())),
             };
-            found.push(word.to_owned());
+            visit(word)?;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// The number of a keyword in the shader's table, which Unity has from 2021 on.

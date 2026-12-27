@@ -451,7 +451,9 @@ fn asks_only_for_the_texture_size_that_is_read() {
             projections: &["unity_MatrixVP"],
         })
     };
-    sized(Component::X).unwrap();
+    let vs = sized(Component::X).unwrap();
+    let source = crate::hlsl::write(&vs, &fragment(), 65536).unwrap();
+    assert!(source.contains("_AudioTexture.GetDimensions(mip, size.x, size.y, levels)"));
     sized(Component::Y).unwrap();
     let error = sized(Component::W).unwrap_err().to_string();
     assert!(error.contains("counting mip levels"), "{error}");
@@ -930,4 +932,38 @@ fn multiview_texture_size_on_promoted_screen_texture_swizzles_xy() {
         glsl.contains("textureSize(_CameraDepthTexture, 0).xy"),
         "{glsl}"
     );
+}
+
+#[test]
+fn hlsl_reconstructs_bitfield_insert_without_enabling_it_for_quest() {
+    let imm = |n| Operand {
+        kind: OperandKind::Immediate(n),
+        components: Components::Scalar,
+        negate: false,
+        absolute: false,
+        precision: MinPrecision::Default,
+    };
+    let container = vertex(vec![
+        operation(
+            Opcode::Bfi,
+            vec![
+                to(RegisterFile::Temp, 0),
+                imm(31),
+                imm(1),
+                all(RegisterFile::Temp, &[0]),
+                imm(1),
+            ],
+        ),
+        export(Component::X),
+    ]);
+    let input = described(&container);
+    assert!(matches!(lower(&input), Err(Error::Unsupported(_))));
+    let vs = lower_for_hlsl(&input).unwrap();
+    let source = crate::hlsl::write(&vs, &fragment(), 65536).unwrap();
+    assert!(source.contains("<< uint4(31u"), "{source}");
+    assert!(source.contains(" & (~s"));
+    assert!(matches!(
+        crate::hlsl::write(&vs, &fragment(), 16),
+        Err(Error::LimitExceeded(_))
+    ));
 }

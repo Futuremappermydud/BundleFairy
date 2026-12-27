@@ -283,6 +283,7 @@ fn shader(is_player: bool, stages: &[(Stage, &[&str])]) -> Value {
     pass.push(("m_NameIndices", Value::Map(names.collect())));
     pass.push(("m_ProgramMask", Value::U32(mask as u32)));
     pass.push(("m_Type", Value::I32(0)));
+    pass.push(("m_State", fields(vec![])));
     let passes = fields(vec![("m_Passes", list(vec![fields(pass)]))]);
     let mut form = vec![("m_SubShaders", list(vec![passes]))];
     if is_player {
@@ -543,4 +544,65 @@ fn nothing_shared_is_left_in_emptied_stages() {
         let shared = common.unwrap().field("m_BufferParams").unwrap();
         assert_eq!(*shared, list(vec![]), "{stage}");
     }
+}
+
+#[test]
+fn debug_listing_recovers_both_dxbc_stages() {
+    for player in [false, true] {
+        let input = shader(player, &[(Stage::Vertex, &["A"]), (Stage::Pixel, &["B"])]);
+        let listing = crate::shaderlab::debug_pass(&input);
+        assert_eq!(
+            listing.matches("Reconstructed GLSL").count(),
+            2,
+            "{listing}"
+        );
+        assert!(listing.contains("gl_Position = "));
+        assert!(listing.contains("SV_Target0 = "));
+    }
+}
+
+#[test]
+fn debug_listing_falls_back_to_assembly_without_player_bindings() {
+    let mut input = shader(true, &[(Stage::Vertex, &["A"])]);
+    let form = input.field_mut("m_ParsedForm").unwrap();
+    let sub = &mut array_mut(form.field_mut("m_SubShaders").unwrap()).unwrap()[0];
+    let pass = &mut array_mut(sub.field_mut("m_Passes").unwrap()).unwrap()[0];
+    *pass.field_mut("m_NameIndices").unwrap() = Value::Map(vec![]);
+    let listing = crate::shaderlab::debug_pass(&input);
+    assert!(listing.contains("GLSL reconstruction unavailable"));
+    assert!(listing.contains("DXBC disassembly"));
+    assert!(listing.contains("vs_5_0"));
+}
+
+#[test]
+fn unity_export_matches_keywords_and_prefers_the_smallest_set() {
+    for player in [false, true] {
+        let input = shader(
+            player,
+            &[(Stage::Vertex, &["AB", "C"]), (Stage::Pixel, &["C", "BA"])],
+        );
+        let source = crate::shaderlab::unity_pass(&input).unwrap();
+        assert!(source.contains(r#"Selected keywords { "C" }"#));
+        assert!(source.contains("bf_pos = attr_POSITION0;"));
+        assert!(source.contains("SV_Target0"));
+        assert_eq!(source.matches("#pragma vertex").count(), 1);
+        let mismatch = shader(player, &[(Stage::Vertex, &["A"]), (Stage::Pixel, &["B"])]);
+        assert!(matches!(
+            crate::shaderlab::unity_pass(&mismatch),
+            Err(Error::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn unity_export_restores_material_switch_with_shared_vertex_code() {
+    let mut input = shader(true, &[(Stage::Vertex, &[""]), (Stage::Pixel, &["", "A"])]);
+    let form = input.field_mut("m_ParsedForm").unwrap();
+    array_mut(form.field_mut("m_KeywordNames").unwrap()).unwrap()[0] =
+        Value::String("_TINT_ON".into());
+    let shader = crate::shaderlab::unity_pass(&input).unwrap();
+    assert!(shader.contains("#pragma shader_feature_local _ _TINT_ON"));
+    assert!(shader.contains("#if defined(_TINT_ON)"));
+    assert_eq!(shader.matches("void bf_frag").count(), 2);
+    assert_eq!(shader.matches("#pragma fragment").count(), 1);
 }

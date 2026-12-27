@@ -99,6 +99,7 @@ struct Lower<'a> {
     passes_position: bool,
     /// The number of this instance of a hull phase.
     phase_instance: Option<u32>,
+    hlsl: bool,
 }
 
 type SignatureElements = Vec<SignatureElement>;
@@ -132,11 +133,22 @@ fn decode(input: &StageInput) -> Result<(Program, SignatureElements, SignatureEl
 
 /// Translates a vertex or pixel program.
 pub fn lower(input: &StageInput) -> Result<Module> {
+    lower_stage(input, false)
+}
+
+/// Permit export-only operations without changing which programs the
+/// platform converter accepts.
+pub fn lower_for_hlsl(input: &StageInput) -> Result<Module> {
+    lower_stage(input, true)
+}
+
+fn lower_stage(input: &StageInput, hlsl: bool) -> Result<Module> {
     let (program, inputs, outputs) = decode(input)?;
     if !matches!(program.stage, Stage::Vertex | Stage::Pixel) {
         return Err(unsupported(format!("{} program", program.stage)));
     }
     let mut lower = Lower::new(&program, input, Module::new(program.stage), false)?;
+    lower.hlsl = hlsl;
     lower.signature_inputs(&inputs)?;
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
@@ -166,6 +178,7 @@ impl<'a> Lower<'a> {
             temp_base: 0,
             passes_position,
             phase_instance: None,
+            hlsl: false,
         })
     }
 
@@ -1366,6 +1379,32 @@ impl Lower<'_> {
                     _ => Binary::ShiftRight,
                 };
                 Ok(Expr::binary(operator, value, amount))
+            }
+            O::Bfi if self.hlsl => {
+                // Width and offset use the low five bits of each lane. Insert
+                // into the base without changing any bits outside the mask.
+                let width = self.shift(operation, 0, lanes)?;
+                let offset = self.shift(operation, 1, lanes)?;
+                let insert = self.argument(operation, 2, lanes, Scalar::Uint)?;
+                let base = self.argument(operation, 3, lanes, Scalar::Uint)?;
+                let one = literal(vec![1; lanes.len()]).bits(Scalar::Uint);
+                let low = Expr::binary(
+                    Binary::Subtract,
+                    Expr::binary(Binary::ShiftLeft, one.clone(), width),
+                    one,
+                );
+                let mask = self.hold(Expr::binary(Binary::ShiftLeft, low, offset.clone()));
+                let inverse = Expr {
+                    ty: mask.ty,
+                    kind: ExprKind::Unary(Unary::Not, Box::new(mask.clone())),
+                };
+                let keep = Expr::binary(Binary::And, base, inverse);
+                let bits = Expr::binary(Binary::ShiftLeft, insert, offset);
+                Ok(Expr::binary(
+                    Binary::Or,
+                    keep,
+                    Expr::binary(Binary::And, bits, mask),
+                ))
             }
             O::Ubfe => {
                 let width = self.shift(operation, 0, lanes)?;

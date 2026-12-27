@@ -14,7 +14,8 @@ mod tests;
 
 pub use eye::{eye_outputs, reads_eye};
 pub use lower::{
-    BufferLayout, MemberLayout, Pipeline, StageInput, lower, lower_pipeline, lower_tessellation,
+    BufferLayout, MemberLayout, Pipeline, StageInput, lower, lower_for_hlsl, lower_pipeline,
+    lower_tessellation,
 };
 pub use multiview::{CameraNames, direct3d_clip_space, from_single_pass, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};

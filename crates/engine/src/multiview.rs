@@ -76,7 +76,7 @@ const CAMERA: CameraNames = CameraNames {
 };
 /// Matrices whose depth Unity adapts to the graphics API. The
 /// `unity_CameraProjection` pair always follows OpenGL.
-const PROJECTIONS: [&str; 4] = [
+pub(crate) const PROJECTIONS: [&str; 4] = [
     "glstate_matrix_projection",
     "unity_MatrixVP",
     "unity_StereoMatrixP",
@@ -1108,7 +1108,7 @@ fn matching<'a, T>(
 }
 
 /// Reads a program with the names from its metadata.
-fn stage_input(program: &ShaderProgram) -> Result<StageInput<'_>> {
+pub(crate) fn stage_input(program: &ShaderProgram) -> Result<StageInput<'_>> {
     let (_, container) = split(program)?;
     let (mut buffers, mut resources) = (Vec::new(), Vec::new());
     for binding in &program.bindings {
