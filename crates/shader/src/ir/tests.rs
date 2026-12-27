@@ -386,6 +386,56 @@ fn source(vertex: &Module, fragment: &Module) -> String {
 }
 
 #[test]
+fn values_between_stages_avoid_reserved_names() {
+    let named = |name: &str, index| Varying {
+        index,
+        ..varying(name)
+    };
+    let items = [
+        named("_COLOR", 0),
+        named("__COLOR", 0),
+        named("COLOR", 0),
+        named("A__B", 0),
+        named("A_B", 0),
+        named("_A1", 2),
+        named("_A", 12),
+    ];
+    let mut vertex = lowered(&vertex(vec![export(Component::X)])).unwrap();
+    let mut fragment = fragment();
+    for item in items {
+        vertex.outputs.push(item.clone());
+        fragment.inputs.push(item);
+    }
+    let source = source(&for_quest(vertex), &fragment);
+    let names = |direction: &str| {
+        let lines = source.lines().filter(|line| line.contains(direction));
+        lines
+            .filter_map(|line| line.split_whitespace().last())
+            .filter(|name| name.starts_with("vs_"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let outputs = names("out highp");
+    assert_eq!(outputs.len(), 8, "{source}");
+    assert!(outputs.iter().all(|name| !name.contains("__")), "{source}");
+    assert!(outputs.contains("vs_A_B0;") && outputs.contains("vs_COLOR0;"));
+    assert!(outputs.is_superset(&names("in highp")), "{source}");
+    // Quest shaders can become PC ones again.
+    let parsed = glsl::parse::parse(&source, &bundle_fairy_core::Limits::default()).unwrap();
+    assert_eq!(parsed.vertex.outputs.len(), 8);
+}
+
+#[test]
+fn the_largest_floats_are_written_as_bits() {
+    let mut fragment = fragment();
+    let bits = [f32::MAX, f32::MIN, 1.0, -1.5].map(f32::to_bits).to_vec();
+    fragment.body = vec![assign(Expr::new(Scalar::Float, 4, ExprKind::Literal(bits)))];
+    let vertex = for_quest(lowered(&vertex(vec![export(Component::X)])).unwrap());
+    let source = source(&vertex, &fragment);
+    let value = "vec4(uintBitsToFloat(2139095039u), uintBitsToFloat(4286578687u), 1.0, (-1.5))";
+    assert!(source.contains(value), "{source}");
+}
+
+#[test]
 fn reads_the_matrix_of_the_eye_being_drawn() {
     let module = lowered(&vertex(vec![export(Component::X)])).unwrap();
     assert!(!module.uses_clip_space);

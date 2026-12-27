@@ -931,6 +931,16 @@ fn attribute(item: &Varying) -> String {
 }
 
 fn passed(prefix: &str, item: &Varying) -> String {
+    // GLSL reserves names with two underscores in a row, and drivers may refuse
+    // them. Attributes keep such names, as Unity looks for them.
+    if item.name.starts_with('_') || item.name.contains("__") {
+        let mut name = format!("{prefix}_bf_");
+        for byte in item.name.bytes() {
+            let _ = write!(name, "{byte:02x}");
+        }
+        let _ = write!(name, "_{}", item.index);
+        return name;
+    }
     format!("{prefix}_{}{}", item.name, item.index)
 }
 
@@ -1003,10 +1013,12 @@ fn literal_text(scalar: Scalar, bits: &[u32]) -> String {
     }
 }
 
-/// The shortest text that reads back as the same float.
+/// The shortest text that reads back as the same float. For the largest ones it
+/// is a little above them, which ANGLE can refuse as an overflow.
 fn float_text(bits: u32) -> String {
     let value = f32::from_bits(bits);
-    if value == 0.0 && value.is_sign_positive() || value.is_normal() {
+    let is_largest = value.abs() == f32::MAX;
+    if value == 0.0 && value.is_sign_positive() || value.is_normal() && !is_largest {
         if value < 0.0 {
             return format!("({value:?})");
         }
