@@ -17,7 +17,7 @@ use bundle_fairy_shader::{
 };
 use bundle_fairy_unity::{
     ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
-    ShaderParameter, ShaderProgram, ShaderPrograms, Value,
+    ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, Value,
 };
 
 use crate::{multiview::*, shader_object::*};
@@ -27,6 +27,8 @@ const VERTEX_PROGRAM: i32 = 15;
 const PIXEL_PROGRAM: i32 = 17;
 /// What Unity stores on Windows, which has no hardware tiers of its own.
 const TIER: i64 = 3;
+/// The bits of the vertex and pixel stages in a pass's `m_ProgramMask`.
+const BOTH_STAGES: i64 = 2 | 4;
 const PREFIX_VERSION: u8 = 1;
 
 /// Matrices whose depth and height Unity adapts to the graphics API.
@@ -62,18 +64,13 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let notes =
+        let (fidelity, note) =
             convert_shader(&mut shader, target, limits).map_err(|error| in_shader(&name, error))?;
         file.replace_object(object.path_id, &shader)?;
-        let mut note = String::from("from its GLES3 variants, which may have less detail");
-        for extra in notes {
-            note.push_str("; ");
-            note.push_str(extra);
-        }
         entries.push(ReportEntry {
             kind: "shader".into(),
             name,
-            fidelity: Fidelity::Translated,
+            fidelity,
             note: Some(note),
         });
     }
@@ -91,18 +88,13 @@ pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-/// Returns notes for the report.
+/// Returns the rating and note for the report.
 fn convert_shader(
     shader: &mut Value,
     (stereo, keyword): (Stereo, &'static str),
     limits: &Limits,
-) -> Result<BTreeSet<&'static str>> {
+) -> Result<(Fidelity, String)> {
     let form = shader.field("m_ParsedForm")?;
-    if form.get("m_KeywordNames").is_some() {
-        return Err(Error::Unsupported(
-            "translating a Quest shader from Unity 2021 or later".into(),
-        ));
-    }
     let mut grabbed = BTreeSet::from(["_GrabTexture".to_owned()]);
     for pass in passes(form)? {
         if integer(pass, "m_Type")? == GRAB_PASS
@@ -112,9 +104,24 @@ fn convert_shader(
             grabbed.insert(name.to_owned());
         }
     }
-    let source = Blob::read_player(shader, GLES3.into(), limits)?;
+    // Unity often adds Vulkan programs, which are left out.
+    let source = Blob::read_among(shader, GLES3.into(), limits)?;
+    let form = shader.field_mut("m_ParsedForm")?;
+    let player = match form.get("m_KeywordNames") {
+        Some(_) => {
+            let keyword = register_keyword(form, keyword)?;
+            let names = form.field("m_KeywordNames")?.clone();
+            Some(Player {
+                form: fields(vec![("m_KeywordNames", names)]),
+                keyword,
+                multiview: keyword_index(form, MULTIVIEW)?,
+            })
+        }
+        None => None,
+    };
     let mut output = Output {
         source: &source,
+        player: player.as_ref(),
         grabbed: &grabbed,
         stereo,
         keyword,
@@ -124,12 +131,14 @@ fn convert_shader(
         limits,
         size: 0,
     };
-    let form = shader.field_mut("m_ParsedForm")?;
+    let mut has_programs = false;
     for sub_shader in array_mut(form.field_mut("m_SubShaders")?)? {
         for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
-            if !subprograms(pass)?.is_empty() {
+            if has_variants(pass)? {
+                has_programs = true;
                 output.pass(pass)?;
             }
+            set_platform(pass, D3D11 as u8);
         }
     }
     let Output {
@@ -142,11 +151,34 @@ fn convert_shader(
         segmented,
     };
     blob.write_only(shader, D3D11 as u32)?;
-    Ok(notes)
+    if let Some(counts) = shader.get_mut("stageCounts") {
+        *counts = Value::Array(vec![Value::U32(2)]);
+    }
+    if !has_programs {
+        // As when it does not compile for Quest.
+        return Ok((Fidelity::Exact, "has no programs".into()));
+    }
+    let mut note = String::from("from its GLES3 variants, which may have less detail");
+    for extra in notes {
+        note.push_str("; ");
+        note.push_str(extra);
+    }
+    Ok((Fidelity::Translated, note))
+}
+
+/// What Unity keeps for the whole shader from 2021 on.
+struct Player {
+    /// Only has the table of keywords.
+    form: Value,
+    /// The number of the keyword that replaces `STEREO_MULTIVIEW_ON`.
+    keyword: u16,
+    multiview: Option<u16>,
 }
 
 struct Output<'a> {
     source: &'a PlayerBlob,
+    /// For shaders from Unity 2021 or later.
+    player: Option<&'a Player>,
     grabbed: &'a BTreeSet<String>,
     stereo: Stereo,
     /// What `STEREO_MULTIVIEW_ON` becomes.
@@ -167,22 +199,31 @@ struct Pair {
 
 impl Output<'_> {
     fn pass(&mut self, pass: &mut Value) -> Result<()> {
+        // Unity 2021 has no entries for these stages, so only the mask tells.
+        let mask = pass.get("m_ProgramMask").and_then(Value::as_i64);
+        let mut others = self.player.is_some() && mask.unwrap_or_default() & !BOTH_STAGES != 0;
         for stage in ["progHull", "progDomain", "progGeometry"] {
-            if !stage_programs(pass, stage)?.is_empty() {
-                return Err(Error::Unsupported(
-                    "tessellation and geometry shaders from Quest".into(),
-                ));
-            }
+            others |= !stage_variants(pass, stage)?.is_empty();
+        }
+        if others {
+            return Err(Error::Unsupported(
+                "tessellation and geometry shaders from Quest".into(),
+            ));
         }
         let old_names = names_by_index(pass)?;
         let vertices = self.variants(pass, "progVertex")?;
         let mut fragments = self.variants(pass, "progFragment")?;
+        if self.player.is_some() && stage_variants(pass, "progFragment")?.is_empty() {
+            // Unity has no entries for this stage either, so it varies as the
+            // other one does.
+            fragments.clone_from(&vertices);
+        }
         if vertices.is_empty() {
             check_has_no_programs(pass)?;
             // Nothing can draw with it. For such a pass Unity's Windows
             // version has neither stage.
             for stage in ["progVertex", "progFragment"] {
-                *pass.field_mut(stage)?.field_mut("m_SubPrograms")? = Value::Array(Vec::new());
+                clear_stage(pass.field_mut(stage)?)?;
             }
             self.notes.insert("a pass without vertex programs is empty");
             return Names::empty().write(pass);
@@ -209,19 +250,14 @@ impl Output<'_> {
         }
 
         let mut names = Names::empty();
-        let mut vertex_records = Vec::new();
+        let mut vertex_records = Records::default();
         for (variant, pair) in vertices.iter().zip(&pairs) {
             let requirements = requirements(variant, &vertices);
             let program = pair.vertex.clone();
-            vertex_records.push(self.record(
-                variant,
-                program,
-                requirements,
-                &mut names,
-                &old_names,
-            )?);
+            let naming = (&mut names, &old_names);
+            self.record(&mut vertex_records, variant, program, requirements, naming)?;
         }
-        let mut fragment_records = Vec::new();
+        let mut fragment_records = Records::default();
         for fragment in &fragments {
             let pixel = pixel_for(fragment, &vertices, &pairs)?;
             // Direct3D also runs it with every other vertex variant that has
@@ -234,19 +270,25 @@ impl Output<'_> {
             }
             let requirements = requirements(fragment, &fragments);
             let program = pixel.clone();
-            fragment_records.push(self.record(
+            let naming = (&mut names, &old_names);
+            self.record(
+                &mut fragment_records,
                 fragment,
                 program,
                 requirements,
-                &mut names,
-                &old_names,
-            )?);
+                naming,
+            )?;
         }
         for (stage, records) in [
             ("progVertex", vertex_records),
             ("progFragment", fragment_records),
         ] {
-            *pass.field_mut(stage)?.field_mut("m_SubPrograms")? = Value::Array(records);
+            let stage = pass.field_mut(stage)?;
+            clear_stage(stage)?;
+            records.write(stage, false)?;
+        }
+        if let Some(player) = self.player {
+            allow_keyword(pass, player.keyword)?;
         }
         if old_names.values().any(|name| name == MULTIVIEW) {
             names.index(MULTIVIEW)?;
@@ -259,12 +301,17 @@ impl Output<'_> {
     fn variants(&self, pass: &Value, stage: &str) -> Result<Vec<Variant>> {
         let mut found: BTreeMap<Vec<String>, (i64, Variant)> = BTreeMap::new();
         let mut order = Vec::new();
-        let form = Value::Array(Vec::new());
+        let empty = Value::Array(Vec::new());
+        let form = self.player.map_or(&empty, |player| &player.form);
         for variant in stage_variants(pass, stage)? {
-            let Some(keywords) = quest_keywords(&form, pass, variant.record)? else {
+            let Some(keywords) = quest_keywords(form, pass, variant.record)? else {
                 continue;
             };
-            let tier = integer(variant.record, "m_ShaderHardwareTier")?;
+            let tier = match self.player {
+                // There is a group for each tier.
+                Some(_) => variant.group as i64,
+                None => integer(variant.record, "m_ShaderHardwareTier")?,
+            };
             match found.get(&keywords) {
                 Some((known, _)) if *known >= tier => continue,
                 Some(_) => {}
@@ -337,12 +384,12 @@ impl Output<'_> {
     /// Stores a program and describes it in the parsed form.
     fn record(
         &mut self,
+        records: &mut Records,
         variant: &Variant,
         mut program: ShaderProgram,
         requirements: i64,
-        names: &mut Names,
-        old_names: &BTreeMap<i64, String>,
-    ) -> Result<Value> {
+        (names, old_names): (&mut Names, &BTreeMap<i64, String>),
+    ) -> Result<()> {
         program.keywords.clone_from(&variant.program.keywords);
         program
             .local_keywords
@@ -354,6 +401,28 @@ impl Output<'_> {
             }
         }
         program.keywords.sort_unstable();
+        if let Some(player) = self.player {
+            let mut record = variant.parsed.clone();
+            set_integer(record.field_mut("m_GpuProgramType")?, program.kind.into())?;
+            set_integer(record.field_mut("m_ShaderRequirements")?, requirements)?;
+            if let Some(multiview) = player.multiview {
+                let indices = array_mut(record.field_mut("m_KeywordIndices")?)?;
+                let count = indices.len();
+                indices.retain(|index| *index != Value::U16(multiview));
+                if indices.len() != count {
+                    insert_keyword(indices, player.keyword);
+                }
+            }
+            let parameters = ShaderParameters {
+                buffers: std::mem::take(&mut program.buffers),
+                bindings: std::mem::take(&mut program.bindings),
+            };
+            let parameters = self.store(ShaderEntry::Parameters(parameters))?;
+            let index = self.store(ShaderEntry::Program(program))?;
+            let group = TIER as usize;
+            records.player.push((group, record, index, parameters));
+            return Ok(());
+        }
         let mut record = record(&variant.parsed, &program, names, old_names)?;
         let channels = program.channels.iter().map(|[source, target]| {
             Ok(fields(vec![
@@ -367,19 +436,23 @@ impl Output<'_> {
             set_integer(slot, requirements)?;
         }
         set_integer(record.field_mut("m_ShaderHardwareTier")?, TIER)?;
-        let index = self.store(program)?;
+        let index = self.store(ShaderEntry::Program(program))?;
         set_integer(record.field_mut("m_BlobIndex")?, index as i64)?;
-        Ok(record)
+        records.legacy.push(record);
+        Ok(())
     }
 
-    fn store(&mut self, program: ShaderProgram) -> Result<usize> {
-        let bytes = program.write()?;
+    fn store(&mut self, entry: ShaderEntry) -> Result<usize> {
+        let bytes = match &entry {
+            ShaderEntry::Program(program) => program.write()?,
+            ShaderEntry::Parameters(parameters) => parameters.write()?,
+        };
         if let Some(index) = self.known.get(&bytes) {
             return Ok(*index);
         }
         self.size = self.size.saturating_add(bytes.len() as u64);
         self.limits.check_unpacked(self.size)?;
-        self.programs.push(ShaderEntry::Program(program));
+        self.programs.push(entry);
         self.known.insert(bytes, self.programs.len() - 1);
         Ok(self.programs.len() - 1)
     }
@@ -793,9 +866,11 @@ fn drop_ignored<T>(fragments: &mut Vec<T>, vertices: &[T], words: fn(&T) -> &[St
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use bundle_fairy_shader::ir::Type;
+
+    pub mod player;
 
     #[test]
     fn shared_buffers_do_not_overlap() {

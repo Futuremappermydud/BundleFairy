@@ -16,21 +16,23 @@ Each milestone ends with something people can use. Sabers come first.
       matches its Quest half. *So far:* 197 of the 205 PC assets in the corpus convert to Quest.
       In all 14 pairs, the render state is equal, and so is every object but shaders and
       textures. No shader variant that Unity gets right in image tests differs in ours, though
-      main light shadows are left out. All 14 Quest halves convert to PC. Left: check it on a
-      headset, convert Quest shaders from Unity 2021 or later to PC (seven map bundles hold
-      some), and settle the two ways in which our Quest shaders for those versions are stored
-      differently from Unity's. See [corpus findings](corpus.md).
+      main light shadows are left out. All 14 Quest halves convert to PC, and so do three of the
+      seven Quest map bundles, which are from Unity 2021. Left: check it on a headset, and settle
+      the three ways in which our Quest shaders for Unity 2021 or later are stored differently from
+      Unity's. See [corpus findings](corpus.md).
 - [ ] **4. BeatMods.** Generated translations stored, refreshed and toggleable.
-- [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity 6000.4.7f1
-      (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi` converts 192
-      corpus assets and `quest-urp-multiview` 190, and both convert the demo bundles. All of them
-      load in Unity 6000.4.7f1. Left: draw them, and check against a real Beat Saber URP build
-      and on a headset.
+- [ ] **5. URP.** `harness/urp/` builds paired BiRP/URP reference bundles in Unity
+      6000.4.7f1 (URP 17.4.0) for Windows D3D11 and Android GLES3. *So far:* `pc-urp-spi`
+      and `quest-urp-multiview` convert 194 corpus assets each, and both convert the demo
+      bundles. All of them load in Unity 6000.4.7f1. Shaders for URP are refused for the
+      built-in pipeline. Left: draw them, and check against a real Beat Saber URP build and
+      on a headset.
 - [ ] **6. More assets.** Notes, walls, platforms, avatars, then map bundles. *So far:* the
-      corpus has all of these but walls, and 190 of its 212 assets convert to every target.
+      corpus has all of these but walls, and 192 of its 212 assets convert to every target.
       Left: Quest packages for notes (`.cyoob`) and walls (`.box`), which need examples in the
       corpus first; what some maps need on Quest: `bfi`, texture arrays, 3D textures, and shaders
-      with more than 16 textures; and geometry shaders from Quest to PC.
+      with more than 16 textures; and what others need from Quest to PC: geometry shaders, 3D
+      textures and texture arrays.
       Out of scope: the CRCs in a Vivify map's `Info.dat`.
 
 **Test harness, alongside 1 to 3.** Start with a small Unity scene that renders a

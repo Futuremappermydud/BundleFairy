@@ -35,6 +35,9 @@ pub(super) const RENDERERS_DISAGREE: Listed = &[
         1300,
     ),
     ("2512046672 You/SaberGuide pass 0 [INSTANCING_ON", 70),
+    // The Quest bundle of the same map. Ours differs from Unity's PC version in
+    // one pixel, by 0.03, if one renderer draws both.
+    ("1563550775 You/SaberGuide pass 0 [INSTANCING_ON", 70),
 ];
 
 pub(super) struct QuestCase {
@@ -411,9 +414,16 @@ pub(super) fn programs_for<T: Clone>(
     Ok(found)
 }
 
+/// Unity's number for a Vulkan program.
+const SPIRV_PROGRAM: i64 = 25;
+
 pub(super) fn by_keywords(pass: &Value, stage: &str, programs: &PlayerBlob) -> Result<Variants> {
     let mut found = BTreeMap::new();
     for item in stage_variants(pass, stage)? {
+        // Vulkan programs are in a blob of their own.
+        if item.record.field("m_GpuProgramType")?.as_i64() == Some(SPIRV_PROGRAM) {
+            continue;
+        }
         let program = programs.resolve(pass, stage, &item)?;
         let local = program.local_keywords.iter().flatten();
         let keywords = program.keywords.iter().chain(local).cloned().collect();

@@ -10,7 +10,7 @@ use bundle_fairy::{Container, Limits, Platform, TargetProfile, convert, inspect}
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 
 use crate::{
-    corpus::{Asset, count, expect, note},
+    corpus::{Asset, count, expect, note, unitys_pc_version},
     quest::{TEXTURES, check_archive, half, number, pixels, psnr, text, without},
     render::{passes, shaders},
     serialized::check_components,
@@ -19,9 +19,7 @@ use crate::{
 const SHADER: i32 = 48;
 const ASSET_BUNDLE: i32 = 142;
 const TARGETS: [&str; 2] = ["pc-birp-spi", "pc-birp-sp"];
-/// Why Quest shaders from Unity 2021 or later cannot be converted yet.
-const NEW_QUEST_SHADER: &str = "a Quest shader from Unity 2021 or later";
-/// Why none with a geometry stage can.
+/// Why Quest shaders with a geometry stage cannot be converted yet.
 const QUEST_GEOMETRY: &str = "tessellation and geometry shaders from Quest";
 /// The bit of a geometry stage in `m_ProgramMask`.
 const GEOMETRY_BIT: u64 = 1 << 3;
@@ -40,13 +38,13 @@ pub fn prepare() -> Result<()> {
 }
 
 /// Assets without a Quest half are converted to Quest first. All of those have to
-/// make it back, except the ones from Unity 2021 or later, or with a geometry shader.
+/// make it back, except the ones with a geometry shader.
 pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let id = asset.id;
     let save =
         |kind: &str, bundle: &[u8]| fs::write(dir().join(format!("{id}-{kind}.bundle")), bundle);
-    let unity = half(bytes, Platform::Windows)?;
+    let mut unity = half(bytes, Platform::Windows)?;
     let has_quest = half(bytes, Platform::Android)?.is_some();
     let input = if has_quest {
         without(bytes, Platform::Windows)?
@@ -62,6 +60,10 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     // The version to draw next to ours, see `render pc`.
     if let Some(original) = &unity {
         save(if has_quest { "unity" } else { "original" }, original)?;
+    } else if let Some(other) = unitys_pc_version(asset)? {
+        let other = other.read()?;
+        save("unity", &other)?;
+        unity = Some(other);
     }
     // Without a Quest half by Unity there is nothing to compare metadata with.
     let unity = unity.filter(|_| has_quest);
@@ -70,16 +72,7 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     } else {
         "our own Quest"
     };
-    let bundles = inspect(bytes, &limits)?.bundles;
-    let is_new = bundles.iter().any(|bundle| {
-        let major = bundle.unity_version.split('.').next();
-        major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 2021))
-    });
-    let refusal = if has_geometry(&quest)? {
-        Some(QUEST_GEOMETRY)
-    } else {
-        is_new.then_some(NEW_QUEST_SHADER)
-    };
+    let refusal = has_geometry(&quest)?.then_some(QUEST_GEOMETRY);
     for target in TARGETS {
         let profile = TargetProfile::by_id(target)?;
         let output = if has_quest {
@@ -126,6 +119,8 @@ fn has_geometry(bundle: &[u8]) -> Result<bool> {
     Ok(false)
 }
 
+/// Compares our PC bundle with Unity's. If another version of Unity made that
+/// one, its objects have other fields, and only the textures are compared.
 fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {
     let limits = Limits::default();
     let bundles = [
@@ -143,9 +138,16 @@ fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {
         bail!("expected three files");
     };
     ensure!(ours.raw_target == unity.raw_target, "target differs");
-    ensure!(ours.types == unity.types, "types differ");
+    let is_same_version = ours.unity_version == unity.unity_version;
+    ensure!(
+        !is_same_version || ours.types == unity.types,
+        "types differ"
+    );
     for object in &unity.objects {
         let class = unity.object_type(object)?.class_id;
+        if !is_same_version && !TEXTURES.contains(&class) {
+            continue;
+        }
         let mut values = Vec::new();
         for file in &files {
             let object = file.object(object.path_id).context("missing object")?;
@@ -183,6 +185,9 @@ fn compare(id: u32, quest: &[u8], ours: &[u8], unity: &[u8]) -> Result<()> {
                 note(format!(
                     "{id} texture {name}: {after:.1} dB, Quest {before:.1} dB"
                 ));
+            }
+            if !is_same_version {
+                continue;
             }
             for value in &mut values {
                 for field in ["m_TextureFormat", "m_CompleteImageSize", "image data"] {

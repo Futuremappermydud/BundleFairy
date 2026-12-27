@@ -107,7 +107,7 @@ which kind it is. `ShaderPrograms::parse_with_parameters` separates the two kind
 stages in one text. `STEREO_MULTIVIEW_ON` marks the multiview variants. In 2019.3 `platforms` is
 9 and the fragment entry is there, but empty.
 
-For 2021.3 the corpus has five Quest bundles made by Unity, from Vivify maps. This compares one of
+For 2021.3 the corpus has seven Quest bundles made by Unity, from Vivify maps. This compares one of
 them (2158164444) with what we write for shaders of that age:
 
 | | Unity | BundleFairy |
@@ -117,8 +117,9 @@ them (2158164444) with what we write for shaders of that age:
 | `STEREO_MULTIVIEW_ON` in `m_KeywordNames` | yes, with flag 0 | the same |
 | Fragment entries | none | two for each of the PC version, without code |
 | Groups of `m_PlayerSubPrograms` used | 0 to 2, and 3 is empty | 3, as in PC bundles |
+| `stageCounts` | 1 for each API | 2, or 3 with a geometry shader, as in PC bundles |
 
-Whether a Quest player minds the last two has not been checked.
+Whether a Quest player minds the last three has not been checked.
 
 Unity puts GLES3 and Vulkan programs in separate blobs, and `m_BlobIndex` and
 `m_ParameterBlobIndices` count within the blob of the variant's own API. `m_GpuProgramType` tells
@@ -220,6 +221,10 @@ Variants are translated from the single-eye ones on PC. DXBC registers have no t
 def-use analysis (`ir/flow.rs`) decides which hold integers. Everything is `highp`, because
 bytecode does not say what the author wrote as `half`. That is slower than Unity's own
 output; how much has not been measured.
+
+**Constants** are written with their final type, never as `floatBitsToInt(vec4(1.0, 2.0, 3.0, 4.0))`.
+ANGLE, which some devices use as their OpenGL ES driver, makes that 1 in all four components. Google's
+version 2.1.1 (git hash fbf66f49c7cc) did so on 2026-12-26, with its Vulkan and Metal back ends.
 
 **Keywords.** Direct3D picks a variant for each stage by itself, so Unity leaves out of a stage the
 keywords it does not use. A linked GLES program needs those of both stages. As Unity does, we link a
@@ -356,9 +361,24 @@ the report says so for each shader. The result has the shape of the PC half of e
   else is `Unsupported`, as it would become invisible.
 - Fragment variants with a keyword that no vertex variant has are left out, with a note. Quest links
   both stages under the vertex variant's keywords, so there they are never used either.
-- Unity's own constant buffers have the layouts measured in PC bundles from 2017.3 to 2019.3.
+- Unity's own constant buffers have the layouts measured in PC bundles from 2017.3 to 2021.3.
 - A pixel program is made with one vertex program but may run with several. If they do not
   pass values in the same registers, the shader is `Unsupported`.
+
+**From Unity 2021 on** the storage differs, as measured in the seven Quest map bundles and the PC
+bundles of the same maps:
+
+- Unity builds Quest shaders for Vulkan too, in a blob of its own. Only the GLES3 programs are read,
+  which the program type tells apart, and the rest is left out.
+- Only the vertex stage has entries, once for each hardware tier. `m_ProgramMask` alone says which
+  stages a pass has. The fragment stage gets the same variants as the vertex stage.
+- On PC, the entries are in the last of four groups, buffers and bindings are in entries of their
+  own, and `stageCounts` is 2 instead of 1.
+- The stereo keyword is added to the shader's table if it is not there.
+
+GLSL from Unity has two forms that only some shaders need. Arrays in a function, such as `ImmCB_0`
+and `TempArray0`, become indexable registers. `int_bitfieldInsert` is the one function that is read
+besides `main` and our own, and only with exactly the text that Unity writes.
 
 **Clip space** (`ir/opengl.rs`) is the reverse of the above. A program that uses clip space for
 more than its position, or a pixel program that reads a projection, gets matrices in OpenGL's
@@ -371,8 +391,7 @@ In the Quest original, rounding can make some pixels of the right eye use the le
 
 **Main light shadows are left out**, for the same reason as in the other direction.
 
-These are `Unsupported`: shaders from Unity 2021 or later, and stages other than vertex and
-pixel. The first can now be written and checked, because the corpus has five such bundles.
+Stages other than vertex and pixel are `Unsupported`.
 
 ### BiRP to URP
 
@@ -388,7 +407,7 @@ for both D3D11 and GLES3:
   BiRP-only passes (`FORWARDADD`, `DEFERRED`, `META`, `PREPASSBASE`, `PREPASSFINAL`, `VERTEX*`).
   It also drops passes that BiRP never draws in a game: `SceneSelectionPass` and `Picking`, which
   are for the editor, and `DepthOnly`, which URP would start to draw.
-- Leaves out GLES2 programs that a Quest bundle has besides its GLES3 ones.
+- Leaves out GLES2 and Vulkan programs that a Quest bundle has besides its GLES3 ones.
 - Compacts Unity 2021+ player blobs when passes are dropped so no orphaned `Parameters`
   entries remain.
 - Drops `GrabPass` (`m_Type == 2`) and renames the grabbed texture (default `_GrabTexture` or
@@ -400,6 +419,9 @@ for both D3D11 and GLES3:
 
 These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
 than two forward passes in one SubShader, and unknown `LightMode` tags.
+
+There is no way back. A shader whose SubShaders are all for URP is `Unsupported` for every built-in
+profile, as the built-in pipeline skips them and would draw it pink.
 
 ## Order of preference
 

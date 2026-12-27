@@ -4,8 +4,6 @@ use bundle_fairy_unity::{ShaderEntry, ShaderParameters};
 
 use super::*;
 
-const KEYWORD_MASK: &str = "m_SerializedKeywordStateMask";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Target,
@@ -156,7 +154,7 @@ pub(super) fn convert_shader(
                 let code_index = store_entry(&mut blob, ShaderEntry::Program(program))?;
                 let parameters_index = store_entry(&mut blob, ShaderEntry::Parameters(delta))?;
                 set_integer(record.field_mut("m_BlobIndex")?, i64::from(code_index))?;
-                let opposite_index = keyword_index(&form_for_keywords, opposite)?;
+                let opposite_index = keyword_index(&form_for_keywords, opposite)?.map(i32::from);
                 set_stereo_keyword(&mut record, opposite_index, target_index.into())?;
                 let program_stage = pass.field_mut(stage)?;
                 for (field, value) in [
@@ -170,9 +168,7 @@ pub(super) fn convert_shader(
                     array_mut(group)?.push(value);
                 }
             }
-            if let Some(mask) = pass.get_mut(KEYWORD_MASK) {
-                insert_keyword(array_mut(mask)?, target_index);
-            }
+            allow_keyword(pass, target_index)?;
         }
     }
     blob.write(shader)?;
@@ -196,43 +192,6 @@ fn stereo_keyword(word: &str) -> bool {
         word,
         SINGLE_PASS | INSTANCED | "STEREO_MULTIVIEW_ON" | "STEREO_CUBEMAP_RENDER_ON"
     )
-}
-
-fn keyword_index(form: &Value, keyword: &str) -> Result<Option<i32>> {
-    form.field("m_KeywordNames")?
-        .as_array()
-        .ok_or_else(|| Error::Malformed("shader keyword table".into()))?
-        .iter()
-        .position(|word| word.as_str() == Some(keyword))
-        .map(|index| {
-            i32::try_from(index).map_err(|_| Error::Unsupported("too many shader keywords".into()))
-        })
-        .transpose()
-}
-
-fn register_keyword(form: &mut Value, keyword: &str) -> Result<u16> {
-    let index = |index| {
-        u16::try_from(index).map_err(|_| Error::Unsupported("too many shader keywords".into()))
-    };
-    if let Some(found) = keyword_index(form, keyword)? {
-        return index(found as usize);
-    }
-    let names = array_mut(form.field_mut("m_KeywordNames")?)?;
-    let inserted = index(names.len())?;
-    names.push(Value::String(keyword.as_bytes().to_vec()));
-    match form.field_mut("m_KeywordFlags")? {
-        Value::Bytes(flags) if flags.len() == usize::from(inserted) => flags.push(0),
-        _ => return Err(Error::Unsupported("shader keyword flags".into())),
-    }
-    Ok(inserted)
-}
-
-fn insert_keyword(mask: &mut Vec<Value>, keyword: u16) {
-    let word = Value::U16(keyword);
-    if !mask.contains(&word) {
-        mask.push(word);
-        mask.sort_by_key(Value::as_i64);
-    }
 }
 
 fn store_entry(blob: &mut PlayerBlob, entry: ShaderEntry) -> Result<u32> {

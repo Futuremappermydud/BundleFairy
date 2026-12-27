@@ -183,7 +183,7 @@ fn program(stage: Stage) -> Vec<u8> {
 }
 
 /// An entry of the compiled programs, as Unity 2019 or 2021 lays it out.
-fn entry(is_player: bool, kind: i32, stage: Stage) -> ShaderEntry {
+fn entry(is_player: bool, kind: i32, stage: Stage, words: &str) -> ShaderEntry {
     let version = if is_player { 202_012_090 } else { 201_806_140 };
     // Unity's own prefix, of which only the first byte matters here.
     let mut code = vec![1, 0, 0, 0, 0, 0];
@@ -201,7 +201,12 @@ fn entry(is_player: bool, kind: i32, stage: Stage) -> ShaderEntry {
     let rest = [1, 1, 0, 0, 0, 0];
     let rest = &rest[..if is_player { 4 } else { 6 }];
     data.extend(rest.iter().flat_map(|value: &i32| value.to_le_bytes()));
-    ShaderEntry::Program(ShaderProgram::parse(&data).unwrap())
+    let mut program = ShaderProgram::parse(&data).unwrap();
+    program.keywords = words.chars().map(String::from).collect();
+    if let Some(local) = &mut program.local_keywords {
+        local.clone_from(&program.keywords);
+    }
+    ShaderEntry::Program(program)
 }
 
 fn list(items: Vec<Value>) -> Value {
@@ -227,10 +232,10 @@ fn shader(is_player: bool, stages: &[(Stage, &[&str])]) -> Value {
         let (mut records, mut parameters) = (Vec::new(), Vec::new());
         for words in variants {
             mask |= bit;
+            let index = programs.len() as u32;
+            programs.push(entry(is_player, kind, stage, words));
             let words = words.bytes().map(|word| Value::U16((word - b'A').into()));
             let words = list(words.collect());
-            let index = programs.len() as u32;
-            programs.push(entry(is_player, kind, stage));
             let mut record = vec![
                 ("m_BlobIndex", Value::U32(index)),
                 ("m_GpuProgramType", Value::I8(kind as i8)),
@@ -450,6 +455,28 @@ fn other_stages_are_empty_in_unity_2019_and_gone_in_unity_2021() {
     }
     let (_, found) = converted(shader(false, &TESSELLATED), "progFragment");
     assert!(found.iter().all(|one| one.program.kind == 2));
+}
+
+/// They are translated once.
+#[test]
+fn variants_with_equal_programs_keep_their_own_keywords() {
+    let stages: [(Stage, &[&str]); 2] = [(Stage::Vertex, &["", "A"]), (Stage::Pixel, &["", "B"])];
+    for is_player in [false, true] {
+        let (_, found) = converted(shader(is_player, &stages), "progVertex");
+        let codes: BTreeSet<_> = found.iter().map(text).collect();
+        assert_eq!(codes.len(), 2, "one with multiview and one without");
+        let all: BTreeSet<_> = found.iter().map(|one| one.keywords.join(" ")).collect();
+        assert_eq!(all.len(), 8);
+        for mut one in found {
+            assert_eq!(one.program.keywords, one.keywords);
+            one.keywords.retain(|word| word != MULTIVIEW);
+            assert!(
+                one.program
+                    .local_keywords
+                    .is_none_or(|local| local == one.keywords)
+            );
+        }
+    }
 }
 
 #[test]

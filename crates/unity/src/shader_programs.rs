@@ -49,7 +49,7 @@ pub struct ShaderParameters {
     pub bindings: Vec<ShaderBinding>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstantBufferInfo {
     pub name: String,
     /// Bytes.
@@ -58,7 +58,7 @@ pub struct ConstantBufferInfo {
     pub structs: Vec<StructParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShaderParameter {
     pub name: String,
     /// 0 for floats, 1 for integers.
@@ -72,7 +72,7 @@ pub struct ShaderParameter {
     pub offset: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructParameter {
     pub name: String,
     pub offset: i32,
@@ -81,7 +81,7 @@ pub struct StructParameter {
     pub members: Vec<ShaderParameter>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShaderBinding {
     pub name: String,
     /// The `t#`, `cb#` or `u#` register.
@@ -89,7 +89,7 @@ pub struct ShaderBinding {
     pub kind: ShaderBindingKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShaderBindingKind {
     Texture {
         /// Unity's `TextureDimension`: 2 is 2D and 5 is a 2D array.

@@ -583,6 +583,13 @@ impl<'a> Writer<'a> {
                 format!("{}({parts})", type_name(expr.ty))
             }
             ExprKind::Bits(inner) => {
+                // ANGLE's compiler gives every component of a constant vector
+                // the bits of the first one.
+                if inner.width() > 1
+                    && let Some(bits) = parse::expression::fold(inner)
+                {
+                    return literal_text(expr.ty.scalar, &bits);
+                }
                 let text = self.expr(inner);
                 let function = match (inner.ty.scalar, expr.ty.scalar) {
                     (Scalar::Float, Scalar::Int) => "floatBitsToInt",

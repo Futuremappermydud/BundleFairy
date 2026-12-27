@@ -1,6 +1,18 @@
 use super::super::declarations::data_type;
 use super::*;
 
+/// Replaces some bits of one unsigned number by the lowest bits of another.
+fn insert_bits(base: Expr, insert: Expr, offset: Expr, bits: Expr) -> Expr {
+    let not = |expr| Expr::new(Scalar::Uint, 1, ExprKind::Unary(Unary::Not, Box::new(expr)));
+    let all = Expr::int(-1).bits(Scalar::Uint);
+    let low = not(binary(Binary::ShiftLeft, all, bits));
+    let mask = binary(Binary::ShiftLeft, low, offset.clone());
+    let kept = binary(Binary::And, base, not(mask.clone()));
+    let moved = binary(Binary::ShiftLeft, insert, offset);
+    let added = binary(Binary::And, moved, mask);
+    binary(Binary::Or, kept, added).bits(Scalar::Int)
+}
+
 impl Parser<'_, '_> {
     pub(super) fn call(&self, name: &str, args: Vec<Value>) -> Result<Value> {
         let value = if let Some(data) = data_type(name) {
@@ -211,7 +223,21 @@ impl Parser<'_, '_> {
                     };
                     Value::numeric(expr, false)
                 }
-                "bf_toDirect3d" if self.helper => {
+                "int_bitfieldInsert" if self.helpers.contains(name) => {
+                    let line = self.line();
+                    let mut numbers = Vec::new();
+                    for value in self.args::<4>(args)? {
+                        if value.ty() != DataType::Vector(INT) {
+                            return Err(self.bad("int_bitfieldInsert requires integers"));
+                        }
+                        numbers.push(value.expr(line)?.bits(Scalar::Uint));
+                    }
+                    let [base, insert, offset, bits] = numbers
+                        .try_into()
+                        .map_err(|_| self.bad("expected 4 arguments"))?;
+                    Value::numeric(insert_bits(base, insert, offset, bits), false)
+                }
+                "bf_toDirect3d" if self.helpers.contains(name) => {
                     let [row] = self.args(args)?;
                     let row = row.expr(self.line())?;
                     if row.ty != VEC4 {

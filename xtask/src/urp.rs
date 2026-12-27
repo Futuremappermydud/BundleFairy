@@ -6,8 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use bundle_fairy::{Limits, TargetProfile};
+use anyhow::{Context, Result, bail, ensure};
+use bundle_fairy::{Conversion, Error, Limits, ReportEntry, TargetProfile};
 use bundle_fairy_shader::{dxbc, sm5};
 use bundle_fairy_unity::{
     BuildTarget, Bundle, SerializedFile, ShaderBindingKind, ShaderEntry, ShaderPrograms, Value,
@@ -17,8 +17,12 @@ use zip::ZipArchive;
 
 use crate::corpus::Asset;
 
-/// Targets, and the folder in `target/urp` for each.
-const TARGETS: [(&str, &str); 2] = [("pc-urp-spi", "pc"), ("quest-urp-multiview", "quest")];
+/// Targets, the folder in `target/urp` for each, and the same for the built-in
+/// pipeline.
+const TARGETS: [(&str, &str, &str); 2] = [
+    ("pc-urp-spi", "pc", "pc-birp-spi"),
+    ("quest-urp-multiview", "quest", "quest-birp-multiview"),
+];
 const SHADER_CLASS: i32 = 48;
 const IS_SERIALIZED: u32 = 4;
 
@@ -28,7 +32,7 @@ fn dir() -> PathBuf {
 
 /// Empties the folders that [`check`] fills.
 pub fn prepare() -> Result<()> {
-    for (_, folder) in TARGETS {
+    for (_, folder, _) in TARGETS {
         let dir = dir().join(folder);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -41,10 +45,13 @@ pub fn prepare() -> Result<()> {
 /// Converts an asset for both URP targets and saves the results.
 pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     let mut problems = Vec::new();
-    for (target, folder) in TARGETS {
+    for (target, folder, built_in) in TARGETS {
         match asset.convert(bytes, TargetProfile::by_id(target)?) {
             Ok(Some(output)) => {
                 fs::write(dir().join(folder).join(asset.id.to_string()), &output.bytes)?;
+                if let Err(error) = check_way_back(&output, TargetProfile::by_id(built_in)?) {
+                    problems.push(format!("{error:#}"));
+                }
             }
             Ok(None) => {}
             Err(error) => problems.push(format!("{error:#}")),
@@ -52,6 +59,22 @@ pub fn check(asset: &Asset, bytes: &[u8]) -> Result<()> {
     }
     ensure!(problems.is_empty(), "{}", problems.join("; "));
     Ok(())
+}
+
+/// Nothing turns URP shaders into built-in ones yet, so that has to be refused.
+fn check_way_back(output: &Conversion, target: &TargetProfile) -> Result<()> {
+    let is_urp = |entry: &ReportEntry| {
+        let note = entry.note.as_deref();
+        note.is_some_and(|note| note.starts_with("converted to URP"))
+    };
+    if !output.report.entries.iter().any(is_urp) {
+        return Ok(());
+    }
+    match bundle_fairy::convert(&output.bytes, target, &Limits::default()) {
+        Err(Error::Unsupported(why)) if why.contains("to the built-in pipeline") => Ok(()),
+        Err(error) => bail!("URP to {}: {error}", target.id),
+        Ok(_) => bail!("URP to {} was not refused", target.id),
+    }
 }
 
 pub fn survey_corpus() -> Result<()> {

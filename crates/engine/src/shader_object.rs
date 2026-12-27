@@ -49,27 +49,49 @@ impl Blob {
         })
     }
 
+    /// The same for either generation of the format. From Unity 2021 on, the API
+    /// has to be the only one.
     pub fn read_player(shader: &Value, api: u64, limits: &Limits) -> Result<PlayerBlob> {
+        let is_player = shader
+            .field("m_ParsedForm")?
+            .get("m_KeywordNames")
+            .is_some();
+        Self::read_programs(shader, api, !is_player, limits)
+    }
+
+    /// Reads the programs for one of several graphics APIs. Only variants whose
+    /// program type belongs to it refer to them.
+    pub fn read_among(shader: &Value, api: u64, limits: &Limits) -> Result<PlayerBlob> {
+        Self::read_programs(shader, api, true, limits)
+    }
+
+    fn read_programs(
+        shader: &Value,
+        api: u64,
+        allow_multiple: bool,
+        limits: &Limits,
+    ) -> Result<PlayerBlob> {
         let form = shader.field("m_ParsedForm")?;
+        let types = if api == D3D11 {
+            D3D11_PROGRAMS
+        } else {
+            GLES3_PROGRAMS
+        };
         let mut indices = BTreeSet::new();
         for pass in passes(form)? {
             for stage in STAGES.into_iter().chain(["progRayTracing"]) {
                 for variant in stage_variants(pass, stage)? {
-                    if let Some(index) = variant.parameter_index {
+                    if let Some(index) = variant.parameter_index
+                        && types.contains(&integer(variant.record, "m_GpuProgramType")?)
+                    {
                         indices.insert(index);
                     }
                 }
             }
         }
-        read_blob(
-            shader,
-            api,
-            form.get("m_KeywordNames").is_none(),
-            limits,
-            |data, segmented| {
-                ShaderPrograms::parse_with_parameters(data, segmented, &indices, limits)
-            },
-        )
+        read_blob(shader, api, allow_multiple, limits, |data, segmented| {
+            ShaderPrograms::parse_with_parameters(data, segmented, &indices, limits)
+        })
     }
 
     pub fn write(&self, shader: &mut Value) -> Result<()> {
@@ -111,6 +133,13 @@ impl PlayerBlob {
                 .cloned()
                 .ok_or_else(|| Error::Malformed(format!("no shader {field}")))?;
             *slots = vec![chosen];
+        }
+        // Not every version of Unity has this one.
+        if let Some(counts) = shader.get_mut("stageCounts") {
+            let counts = array_mut(counts)?;
+            if let Some(chosen) = counts.get(self.platform).cloned() {
+                *counts = vec![chosen];
+            }
         }
         self.platform = 0;
         let platform = array_mut(shader.field_mut("platforms")?)?
@@ -275,19 +304,42 @@ pub const GLES3_PROGRAMS: RangeInclusive<i64> = 2..=4;
 /// those of all, each with places in its own segment. The program type tells
 /// them apart.
 pub fn keep_programs(pass: &mut Value, types: RangeInclusive<i64>) -> Result<()> {
+    let is_kept = |record: &Value| {
+        let kind = record.get("m_GpuProgramType").and_then(Value::as_i64);
+        kind.is_some_and(|kind| types.contains(&kind))
+    };
     for stage in STAGES {
         let Some(stage) = pass.get_mut(stage) else {
             continue;
         };
         let records = array_mut(stage.field_mut("m_SubPrograms")?)?;
-        if records.is_empty() {
-            continue;
+        let mut before = records.len();
+        records.retain(is_kept);
+        let mut after = records.len();
+
+        // Unity 2021 has groups of them, next to equal ones of parameters.
+        let mut kept = Vec::new();
+        if let Some(groups) = stage.get_mut("m_PlayerSubPrograms") {
+            for group in array_mut(groups)? {
+                let records = array_mut(group)?;
+                let keep: Vec<_> = records.iter().map(is_kept).collect();
+                before += records.len();
+                records.retain(is_kept);
+                after += records.len();
+                kept.push(keep);
+            }
         }
-        records.retain(|record| {
-            let kind = record.get("m_GpuProgramType").and_then(Value::as_i64);
-            kind.is_some_and(|kind| types.contains(&kind))
-        });
-        if records.is_empty() {
+        if let Some(groups) = stage.get_mut("m_ParameterBlobIndices") {
+            for (group, keep) in array_mut(groups)?.iter_mut().zip(kept) {
+                let indices = array_mut(group)?;
+                if indices.len() != keep.len() {
+                    return Err(Error::Malformed("shader parameter indices".into()));
+                }
+                let mut keep = keep.into_iter();
+                indices.retain(|_| keep.next().unwrap_or(true));
+            }
+        }
+        if before > 0 && after == 0 {
             return Err(Error::Unsupported(
                 "a stage without variants for this graphics API".into(),
             ));
@@ -473,6 +525,26 @@ pub fn stage_programs<'a>(pass: &'a Value, stage: &str) -> Result<&'a [Value]> {
     }
 }
 
+/// Makes a pass say that it is for one graphics API, if it says anything. Unity
+/// leaves the list empty for passes that never have programs, such as `GrabPass`.
+pub fn set_platform(pass: &mut Value, api: u8) {
+    if let Some(Value::Bytes(platforms)) = pass.get_mut("m_Platforms")
+        && !platforms.is_empty()
+    {
+        *platforms = vec![api];
+    }
+}
+
+/// Whether any stage of a pass has variants.
+pub fn has_variants(pass: &Value) -> Result<bool> {
+    for stage in STAGES {
+        if !stage_variants(pass, stage)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub struct StageVariant<'a> {
     pub record: &'a Value,
     pub parameter_index: Option<usize>,
@@ -548,6 +620,50 @@ pub fn variant_keywords(form: &Value, pass: &Value, record: &Value) -> Result<Ve
         }
     }
     Ok(found)
+}
+
+/// The number of a keyword in the shader's table, which Unity has from 2021 on.
+pub fn keyword_index(form: &Value, keyword: &str) -> Result<Option<u16>> {
+    array(form.field("m_KeywordNames")?)?
+        .iter()
+        .position(|word| word.as_str() == Some(keyword))
+        .map(|index| {
+            u16::try_from(index).map_err(|_| Error::Unsupported("too many shader keywords".into()))
+        })
+        .transpose()
+}
+
+/// The same, after adding the keyword if the shader does not have it.
+pub fn register_keyword(form: &mut Value, keyword: &str) -> Result<u16> {
+    if let Some(index) = keyword_index(form, keyword)? {
+        return Ok(index);
+    }
+    let names = array_mut(form.field_mut("m_KeywordNames")?)?;
+    let index = u16::try_from(names.len())
+        .map_err(|_| Error::Unsupported("too many shader keywords".into()))?;
+    names.push(Value::String(keyword.as_bytes().to_vec()));
+    match form.field_mut("m_KeywordFlags")? {
+        Value::Bytes(flags) if flags.len() == usize::from(index) => flags.push(0),
+        _ => return Err(Error::Unsupported("shader keyword flags".into())),
+    }
+    Ok(index)
+}
+
+/// Adds a keyword to those that a pass knows.
+pub fn allow_keyword(pass: &mut Value, keyword: u16) -> Result<()> {
+    if let Some(mask) = pass.get_mut("m_SerializedKeywordStateMask") {
+        insert_keyword(array_mut(mask)?, keyword);
+    }
+    Ok(())
+}
+
+/// Adds a keyword to a sorted list, unless it is there.
+pub fn insert_keyword(list: &mut Vec<Value>, keyword: u16) {
+    let word = Value::U16(keyword);
+    if !list.contains(&word) {
+        list.push(word);
+        list.sort_by_key(Value::as_i64);
+    }
 }
 
 pub fn subprograms(pass: &Value) -> Result<Vec<&Value>> {

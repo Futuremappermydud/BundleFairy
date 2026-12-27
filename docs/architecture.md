@@ -65,6 +65,19 @@ each object, skipping fixed-size arrays in one checked read when the type tree p
 and alignment. Texture conversion checks all faces and mips for alpha before encoding a block at a
 time. A cache of at most 32,768 block positions per texture lets it copy the encodings of repeated
 blocks. For DXT3 and DXT5 to ETC2, colour and alpha are cached apart, with 16,384 positions each.
+The ETC2 encoder uses the portable vectors of the `wide` crate. They only do integer arithmetic, so
+every processor gives the same blocks.
+
+ASTC has its own decoder too, `crates/texture/src/astc.rs`, because the one in `texture2ddecoder`
+panics on damaged blocks. Its blocks do not line up with those of DXT, so a texture is decoded and
+encoded a strip at a time, of at most 20 rows. Blocks with a high dynamic range are refused.
+
+LZMA has its own decoder, `crates/unity/src/lzma.rs`. It knows the size of the result, so it can
+use the output as its dictionary instead of keeping a copy. Its tests compare it with `lzma-rust2`,
+also on damaged data.
+
+For Quest, a pass often has many variants with equal programs and different keywords. Each distinct
+set of programs in a pass is translated once.
 
 The writer tries a second LZ4 encoding for moderately compressible chunks of bare bundles
 and keeps the smaller block. Bundles inside a ZIP use the fast encoder alone because
@@ -79,6 +92,9 @@ For example, these two profiles handle PC sources as follows.
   stay. A `.saber` becomes a `.whacker` with bundles for both platforms, a `.whacker` without a
   Quest bundle gains one, and any other bundle becomes an Android bundle. Both halves keep the
   Unity version they came with.
+
+From Quest to PC, ETC and ASTC become DXT1, or DXT5 where a pixel needs alpha, and EAC becomes BC4 and
+BC5. Sizes that Direct3D does not take in blocks become RGBA32.
 
 The bundles inside a Vivify map's archive are not changed, because the map's `Info.dat` lists a CRC
 of each and Vivify refuses any other. Convert them one by one.

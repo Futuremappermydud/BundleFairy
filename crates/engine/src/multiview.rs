@@ -4,7 +4,7 @@
 //! vertex entry holds the text of a whole program, and fragment entries are
 //! empty. See `docs/shaders.md`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
 use bundle_fairy_shader::{
@@ -158,7 +158,7 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
     let keyword_form = match form.get("m_KeywordNames") {
         Some(_) => {
             let form = shader.field_mut("m_ParsedForm")?;
-            let index = multiview_keyword(form)?;
+            let index = register_keyword(form, MULTIVIEW)?;
             Some((
                 fields(vec![(
                     "m_KeywordNames",
@@ -205,6 +205,7 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
 }
 
 /// One variant of a stage in the parsed form.
+#[derive(Clone)]
 pub struct Variant {
     /// Sorted, with local ones included.
     pub keywords: Vec<String>,
@@ -337,6 +338,8 @@ impl Output<'_> {
         } else {
             vec![None; links.len()]
         };
+        // Many variants differ in nothing but their keywords.
+        let mut translated = HashMap::new();
         for (link, geometry) in links.into_iter().zip(linked_geometries) {
             let extra = link.extra(Variant::words);
             let Link {
@@ -374,8 +377,15 @@ impl Output<'_> {
                 fragment,
             };
             for multiview in [false, true] {
-                let (mut program, notes) = self.translate(stages, origin, multiview)?;
+                let (program, notes) = match translated.entry((stages.contents(), multiview)) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => new.insert(self.translate(stages, origin, multiview)?),
+                };
+                let mut program = program.clone();
                 program.keywords.clone_from(&vertex.program.keywords);
+                program
+                    .local_keywords
+                    .clone_from(&source.program.local_keywords);
                 if !extra.is_empty() {
                     add_words(&mut program.keywords, &donor.program.keywords, &extra);
                     if let (Some(local), Some(donor)) =
@@ -385,7 +395,7 @@ impl Output<'_> {
                     }
                 }
                 set_multiview(&mut program, multiview);
-                self.notes.extend(notes);
+                self.notes.extend(notes.iter());
                 self.push_variant(
                     &mut vertex_records,
                     (&parsed, vertex.group),
@@ -447,13 +457,7 @@ impl Output<'_> {
             }
         }
         if let Some(index) = keyword {
-            if let Some(mask) = pass.get_mut("m_SerializedKeywordStateMask") {
-                let mask = array_mut(mask)?;
-                if !mask.contains(&Value::U16(index)) {
-                    mask.push(Value::U16(index));
-                    mask.sort_by_key(Value::as_u64);
-                }
-            }
+            allow_keyword(pass, index)?;
             self.notes.insert("the Unity 2021+ GLES layout is inferred from older Quest and newer Direct3D bundles");
         }
         names.write(pass)
@@ -650,20 +654,55 @@ struct Stages<'a> {
     fragment: &'a Variant,
 }
 
+/// Everything in a program that its translation depends on, so not its
+/// keywords.
+type Contents<'a> = (
+    [i32; 2],
+    &'a [u8],
+    &'a [[i32; 2]],
+    &'a [ConstantBufferInfo],
+    &'a [ShaderBinding],
+);
+
+impl<'a> Stages<'a> {
+    fn contents(self) -> [Option<Contents<'a>>; 5] {
+        let (hull, domain) = self.patch.unzip();
+        [
+            Some(self.vertex),
+            hull,
+            domain,
+            self.geometry,
+            Some(self.fragment),
+        ]
+        .map(|variant| {
+            let program = &variant?.program;
+            Some((
+                [program.version, program.kind],
+                program.code.as_slice(),
+                program.channels.as_slice(),
+                program.buffers.as_slice(),
+                program.bindings.as_slice(),
+            ))
+        })
+    }
+}
+
 /// What runs before the fragment stage.
 enum Translated {
     Vertex(Box<ir::Module>),
     Pipeline(Box<ir::Pipeline>),
 }
 
+/// The variants of a stage, for either generation of the format.
 #[derive(Default)]
-struct Records {
-    legacy: Vec<Value>,
-    player: Vec<(usize, Value, usize, usize)>,
+pub struct Records {
+    pub legacy: Vec<Value>,
+    /// The group, the record, and the entries of its program and parameters.
+    pub player: Vec<(usize, Value, usize, usize)>,
 }
 
 impl Records {
-    fn write(self, stage: &mut Value, tessellated: bool) -> Result<()> {
+    pub fn write(self, stage: &mut Value, tessellated: bool) -> Result<()> {
         let mut legacy = self.legacy;
         if tessellated {
             for record in &mut legacy {
@@ -674,7 +713,13 @@ impl Records {
         if self.player.is_empty() {
             return Ok(());
         }
-        let count = array_mut(stage.field_mut("m_PlayerSubPrograms")?)?.len();
+        // Unity leaves out the groups of a stage that has no variants.
+        let known = array_mut(stage.field_mut("m_PlayerSubPrograms")?)?.len();
+        let used = self
+            .player
+            .iter()
+            .map(|(group, ..)| group.saturating_add(1));
+        let count = used.fold(known, usize::max);
         let (mut records, mut indices) = (vec![Vec::new(); count], vec![Vec::new(); count]);
         for (group, mut record, index, params) in self.player {
             if tessellated {
@@ -702,7 +747,7 @@ impl Records {
 }
 
 /// Empties a stage whose code is in the vertex programs.
-fn clear_stage(stage: &mut Value) -> Result<()> {
+pub fn clear_stage(stage: &mut Value) -> Result<()> {
     for field in [
         "m_SubPrograms",
         "m_PlayerSubPrograms",
@@ -746,26 +791,6 @@ fn drop_patch_requirements(record: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn multiview_keyword(form: &mut Value) -> Result<u16> {
-    let words = array_mut(form.field_mut("m_KeywordNames")?)?;
-    let (index, add) = words
-        .iter()
-        .position(|word| word.as_str() == Some(MULTIVIEW))
-        .map_or((words.len(), true), |index| (index, false));
-    if add {
-        words.push(Value::String(MULTIVIEW.into()));
-        let flags = form.field_mut("m_KeywordFlags")?;
-        let Value::Bytes(flags) = flags else {
-            return Err(Error::Malformed("shader keyword flags".into()));
-        };
-        if flags.len() != index {
-            return Err(Error::Malformed("unpaired shader keyword flags".into()));
-        }
-        flags.push(0);
-    }
-    u16::try_from(index).map_err(|_| Error::Unsupported("too many shader keywords".into()))
-}
-
 fn gles_kind(program: &ShaderProgram) -> i32 {
     if SM5_PROGRAMS.contains(&program.kind) {
         GLES31_PROGRAM
@@ -778,11 +803,7 @@ fn player_record(original: &Value, program: &ShaderProgram, keyword: u16) -> Res
     let mut record = original.clone();
     set_integer(record.field_mut("m_GpuProgramType")?, program.kind.into())?;
     if program.has_keyword(MULTIVIEW) {
-        let indices = array_mut(record.field_mut("m_KeywordIndices")?)?;
-        if !indices.contains(&Value::U16(keyword)) {
-            indices.push(Value::U16(keyword));
-            indices.sort_by_key(Value::as_u64);
-        }
+        insert_keyword(array_mut(record.field_mut("m_KeywordIndices")?)?, keyword);
         let requirements = record.field_mut("m_ShaderRequirements")?;
         set_integer(
             requirements,

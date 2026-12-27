@@ -61,7 +61,8 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
         let bundle = Bundle::parse(input, limits)?;
         let source = bundle_info(None, &bundle)?.platform;
         match (target.platform, source) {
-            (Platform::Windows, Some(Platform::Windows)) => {
+            (Platform::Windows, Some(Platform::Windows))
+            | (Platform::Android, Some(Platform::Android)) => {
                 update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?.0
             }
             (Platform::Windows, Some(Platform::Android)) => Some(windows::convert_bundle(
@@ -77,12 +78,6 @@ pub fn convert(input: &[u8], target: &TargetProfile, limits: &Limits) -> Result<
                     "asset has no Windows or Android bundle".into(),
                 ));
             }
-            (Platform::Android, Some(Platform::Android)) => match target.pipeline {
-                Pipeline::BuiltIn => None,
-                Pipeline::Universal => {
-                    update_bundle(bundle, target, Compression::Lz4Dense, limits, &mut report)?.0
-                }
-            },
             (Platform::Android, _) => Some(package::to_quest(
                 bundle,
                 target.pipeline,
@@ -107,10 +102,9 @@ fn convert_archive(
 ) -> Result<Option<Vec<u8>>> {
     let mut archive = open_archive(input, limits)?;
     let mut changes = ArchiveChanges::new();
-    let passthrough = target.platform == Platform::Android && target.pipeline == Pipeline::BuiltIn;
     let matches = |info: &crate::BundleInfo| info.platform == Some(target.platform);
     let found = inspect_archive(&mut archive, limits, |archive, index, info, bundle| {
-        if passthrough || !matches(info) {
+        if !matches(info) {
             return Ok(bundle);
         }
         let (changed, checked) = update_bundle(bundle, target, Compression::Lz4, limits, report)?;
@@ -175,6 +169,9 @@ fn update_bundle(
         let mut file = SerializedFile::parse(bundle.contents(entry), limits)?;
         if file.target() != platform {
             return Err(Error::Unsupported("bundle mixes platforms".into()));
+        }
+        if target.pipeline == Pipeline::BuiltIn {
+            urp::check_built_in(&file, limits)?;
         }
         let mut changed = platform == BuildTarget::Windows
             && stereo::convert_shaders(&mut file, limits, &mut report.entries, target.stereo)?;
@@ -259,9 +256,11 @@ impl ArchiveChanges {
 
 #[cfg(test)]
 mod tests {
+    use bundle_fairy_unity::{SerializedType, Value};
     use zip::write::SimpleFileOptions;
 
     use super::*;
+    use crate::shader_object::SHADER_CLASS;
 
     /// An archive with one file. The bundle inside need not be a real one here.
     fn archive(path: &str) -> Vec<u8> {
@@ -301,6 +300,181 @@ mod tests {
             let mut text = String::new();
             member.read_to_string(&mut text).unwrap();
             assert_eq!(text, *expected);
+        }
+    }
+
+    /// A bundle for one platform with one shader, which has a SubShader for each
+    /// of `pipelines`. An empty name leaves out the `RenderPipeline` tag.
+    fn shader_bundle(target: i32, pipelines: &[&str]) -> Vec<u8> {
+        const ALIGN: u32 = 0x4000;
+        const ARRAY: u8 = 1;
+        // An empty file of format 21, and then the shader.
+        let metadata = [
+            &b"2019.3.15f1\0"[..],
+            &target.to_le_bytes(),
+            &[1],
+            &[0; 5 * 4],
+            &[0],
+        ]
+        .concat();
+        let size = 20 + metadata.len() as u32;
+        let mut bytes = [metadata.len() as u32, size, 21, size]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>();
+        bytes.extend([0; 4]);
+        bytes.extend(metadata);
+        let mut file = SerializedFile::parse(&bytes, &Limits::default()).unwrap();
+
+        let mut rows = vec![
+            (0, "Shader", "Base", -1, 0, 0, 1),
+            (1, "SerializedShader", "m_ParsedForm", -1, 0, 0, 1),
+        ];
+        let text = |level: u8, name: &'static str| {
+            [
+                (level, "string", name, -1, ALIGN, 0, 1),
+                (level + 1, "Array", "Array", -1, ALIGN, ARRAY, 1),
+                (level + 2, "int", "size", 4, 0, 0, 1),
+                (level + 2, "char", "data", 1, 0, 0, 1),
+            ]
+        };
+        rows.extend(text(2, "m_Name"));
+        rows.extend([
+            (2, "vector", "m_SubShaders", -1, 0, 0, 1),
+            (3, "Array", "Array", -1, 0, ARRAY, 1),
+            (4, "int", "size", 4, 0, 0, 1),
+            (4, "SerializedSubShader", "data", -1, 0, 0, 1),
+            (5, "vector", "m_Passes", -1, 0, 0, 1),
+            (6, "Array", "Array", -1, 0, ARRAY, 1),
+            (7, "int", "size", 4, 0, 0, 1),
+            (7, "int", "data", 4, 0, 0, 1),
+            (5, "SerializedTagMap", "m_Tags", -1, 0, 0, 1),
+            (6, "map", "tags", -1, 0, 0, 1),
+            (7, "Array", "Array", -1, 0, ARRAY, 1),
+            (8, "int", "size", 4, 0, 0, 1),
+            (8, "pair", "data", -1, 0, 0, 1),
+        ]);
+        rows.extend(text(9, "first"));
+        rows.extend(text(9, "second"));
+        let kind = file
+            .add_type(SerializedType {
+                class_id: SHADER_CLASS,
+                is_stripped: false,
+                script_type_index: -1,
+                script_id: None,
+                type_hash: [0; 16],
+                tree: Some(SerializedFile::build_type_tree(&rows).unwrap()),
+                dependencies: Vec::new(),
+                ref_name: None,
+            })
+            .unwrap();
+        let fields = |fields: Vec<(&str, Value)>| {
+            Value::Struct(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        };
+        let sub_shader = |pipeline: &&str| {
+            let tag = (!pipeline.is_empty()).then(|| {
+                (
+                    Value::String("RenderPipeline".into()),
+                    Value::String((*pipeline).into()),
+                )
+            });
+            fields(vec![
+                ("m_Passes", Value::Array(Vec::new())),
+                (
+                    "m_Tags",
+                    fields(vec![("tags", Value::Map(tag.into_iter().collect()))]),
+                ),
+            ])
+        };
+        let form = fields(vec![
+            ("m_Name", Value::String("Test/Glow".into())),
+            (
+                "m_SubShaders",
+                Value::Array(pipelines.iter().map(sub_shader).collect()),
+            ),
+        ]);
+        file.add_value(1, kind, &fields(vec![("m_ParsedForm", form)]))
+            .unwrap();
+        let contents = file.write().unwrap();
+
+        // One uncompressed block with one file.
+        let length = contents.len() as u32;
+        let mut lists = vec![0; 16];
+        lists.extend([1, length, length].into_iter().flat_map(u32::to_be_bytes));
+        lists.extend([0, 0, 0, 0, 0, 1]);
+        lists.extend([0; 8]);
+        lists.extend(u64::from(length).to_be_bytes());
+        lists.extend(IS_SERIALIZED.to_be_bytes());
+        lists.extend(b"CAB-test\0");
+        let mut bundle = [Bundle::MAGIC, &[0, 0, 0, 6], b"5.x.x\0", b"2019.3.15f1\0"].concat();
+        let size = bundle.len() + 20 + lists.len() + contents.len();
+        bundle.extend((size as u64).to_be_bytes());
+        let lengths = [lists.len() as u32, lists.len() as u32, 0x40];
+        bundle.extend(lengths.into_iter().flat_map(u32::to_be_bytes));
+        bundle.extend(lists);
+        bundle.extend(contents);
+        bundle
+    }
+
+    /// A `.whacker` with one bundle.
+    fn whacker(path: &str, bundle: &[u8]) -> Vec<u8> {
+        let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [(path, bundle), ("package.json", b"{}")] {
+            output
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            output.write_all(bytes).unwrap();
+        }
+        output.finish().unwrap().into_inner()
+    }
+
+    const WINDOWS: i32 = 19;
+    const BUILT_IN: [&str; 3] = ["pc-birp-sp", "pc-birp-spi", "quest-birp-multiview"];
+
+    fn run(input: &[u8], target: &str) -> Result<Conversion> {
+        convert(
+            input,
+            TargetProfile::by_id(target).unwrap(),
+            &Limits::default(),
+        )
+    }
+
+    /// The built-in pipeline skips every SubShader made for another one, so
+    /// such a shader would draw nothing or turn pink.
+    #[test]
+    fn refuses_urp_shaders_for_the_built_in_pipeline() {
+        for platform in [WINDOWS, BuildTarget::ANDROID] {
+            let bundle = shader_bundle(platform, &["UniversalPipeline"]);
+            let path = if platform == WINDOWS {
+                "a_pc"
+            } else {
+                "a_android"
+            };
+            for input in [&bundle, &whacker(path, &bundle)] {
+                for target in BUILT_IN {
+                    let result = run(input, target).map(|output| output.report);
+                    assert!(
+                        matches!(&result, Err(Error::Unsupported(why))
+                            if why.contains("Test/Glow") && why.contains("UniversalPipeline")),
+                        "from {platform} to {target}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_shaders_that_the_built_in_pipeline_can_draw() {
+        for pipelines in [&[""][..], &["UniversalPipeline", ""], &[]] {
+            for (platform, targets) in [
+                (WINDOWS, &BUILT_IN[..2]),
+                (BuildTarget::ANDROID, &BUILT_IN[2..]),
+            ] {
+                let bundle = shader_bundle(platform, pipelines);
+                for target in targets {
+                    assert_eq!(run(&bundle, target).unwrap().bytes, bundle, "{pipelines:?}");
+                }
+            }
         }
     }
 

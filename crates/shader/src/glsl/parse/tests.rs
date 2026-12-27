@@ -479,3 +479,131 @@ fn programs_with_more_stages_are_unsupported() {
         );
     }
 }
+
+#[test]
+fn arrays_keep_the_type_of_their_rows() {
+    // As Unity writes HLSL's constant and indexable arrays.
+    let shader = parse_pair(
+        "void main() { gl_Position = vec4(1.); }",
+        r#"
+            precision highp float;
+            flat in highp int vs_TEXCOORD0;
+            layout(location=0) out vec4 SV_Target0;
+            vec4 ImmCB_0[4];
+            vec4 TempArray0[16];
+            uvec4 numbers[2];
+            void main() {
+                ImmCB_0[0] = vec4(1.0, 0.0, 0.0, 0.0);
+                TempArray0[15].xy = vec2(0.5, 0.25);
+                numbers[1].y = 7u;
+                SV_Target0 = ImmCB_0[vs_TEXCOORD0];
+                SV_Target0.xy = TempArray0[vs_TEXCOORD0].xy;
+                SV_Target0.z = float(numbers[vs_TEXCOORD0].y);
+            }
+        "#,
+    );
+    let module = &shader.fragment;
+    let sizes: Vec<_> = module.indexable.iter().map(|(_, size)| *size).collect();
+    assert_eq!(sizes, [4, 16, 2]);
+    // They are stored as integers, so the bits have to be read back as floats.
+    let value = |components: &[u8]| {
+        let found = module.body.iter().find_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Output(0),
+                components: found,
+                value,
+            } if found == components => Some(value.clone()),
+            _ => None,
+        });
+        found.unwrap()
+    };
+    let row = value(&[0, 1, 2, 3]);
+    assert_eq!(row.ty, VEC4);
+    assert!(matches!(&row.kind, ExprKind::Bits(inner)
+        if matches!(inner.kind, ExprKind::Read(Place::Indexable { .. }))));
+    // An unsigned number is converted, not copied.
+    assert!(matches!(&value(&[2]).kind, ExprKind::Convert(inner)
+        if inner.ty == Type::new(Scalar::Uint, 1)));
+    for statement in &module.body {
+        if let Statement::Assign {
+            place: Place::Indexable { .. },
+            value,
+            ..
+        } = statement
+        {
+            assert_eq!(value.ty.scalar, Scalar::Int);
+        }
+    }
+}
+
+#[test]
+fn constant_vectors_are_written_with_their_final_type() {
+    // ANGLE's compiler gives all components of `floatBitsToInt(vec4(1.0, 2.0,
+    // 3.0, 4.0))` the bits of the first one.
+    let shader = parse_pair(
+        "void main() { gl_Position = vec4(1.); }",
+        r#"
+            precision highp float;
+            flat in highp int vs_TEXCOORD0;
+            layout(location=0) out vec4 SV_Target0;
+            vec4 ImmCB_0[4];
+            void main() {
+                ImmCB_0[0] = vec4(1.0, 2.0, 3.0, 4.0);
+                SV_Target0 = ImmCB_0[vs_TEXCOORD0];
+            }
+        "#,
+    );
+    let options = Options {
+        multiview: false,
+        es31: true,
+    };
+    let text = write(&shader.vertex, &shader.fragment, options)
+        .unwrap()
+        .source;
+    assert!(text.contains("ivec4(1065353216, 1073741824, 1077936128, 1082130432)"));
+    assert!(!text.contains("floatBitsToInt"));
+}
+
+/// What Unity adds to OpenGL ES 3.0 programs, which do not have the function.
+const INSERT: &str = "int int_bitfieldInsert(int base, int insert, int offset, int bits) {
+    uint mask = ~(uint(0xffffffffu) << uint(bits)) << uint(offset);
+    return int((uint(base) & ~mask) | ((uint(insert) << uint(offset)) & mask));
+}";
+
+#[test]
+fn inserts_bits_with_unitys_helper() {
+    let shader = parse_pair(
+        "void main() { gl_Position = vec4(1.); }",
+        &format!(
+            "precision highp float; flat in highp int vs_TEXCOORD0;
+            layout(location=0) out vec4 SV_Target0;
+            {INSERT}
+            void main() {{
+                SV_Target0 = vec4(1.0);
+                switch (vs_TEXCOORD0) {{
+                    case int_bitfieldInsert(0xff, 5, 4, 3): SV_Target0.x = 0.0; break;
+                    case int_bitfieldInsert(1, 6, 1 & 0x1F, 31): SV_Target0.x = 0.5; break;
+                }}
+                SV_Target0.y = float(int_bitfieldInsert(1, vs_TEXCOORD0, 1 & 0x1F, 31));
+            }}"
+        ),
+    );
+    let cases = shader.fragment.body.iter().filter_map(|item| match item {
+        Statement::Case(value) => Some(*value),
+        _ => None,
+    });
+    // Bits 4 to 6 of 0xff are now 5, and all but the lowest of 1 are 6.
+    assert_eq!(cases.collect::<Vec<_>>(), [0xdf, 13]);
+}
+
+#[test]
+fn refuses_other_helpers_with_that_name() {
+    for changed in [
+        INSERT.replace("& mask", "| mask"),
+        format!("{INSERT}\n{INSERT}"),
+    ] {
+        let fragment = fragment().replace("void main", &format!("{changed} void main"));
+        let vertex = "void main() { gl_Position = vec4(1.); }";
+        assert!(parse(&source(vertex, &fragment, 310), &Limits::default()).is_err());
+    }
+}

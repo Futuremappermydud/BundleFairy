@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 bundle-fairy-core.workspace = true
 texture2ddecoder = { version = "0.1", default-features = false, features = ["alloc"] }
+wide = { version = "1.8", default-features = false }

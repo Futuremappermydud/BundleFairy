@@ -1957,10 +1957,10 @@ url = "https://cdn.repo.totalbs.dev/2158164444.vivify"
 map = "43999"
 
 [asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+pc-birp-spi = "tessellation and geometry shaders from Quest"
+pc-urp-spi = "tessellation and geometry shaders from Quest"
+quest-urp-multiview = "more than two forward passes in a subshader"
+pc-birp-sp = "tessellation and geometry shaders from Quest"
 
 [[asset]]
 id = 2512046672
@@ -2004,10 +2004,8 @@ url = "https://cdn.repo.totalbs.dev/1563550775.vivify"
 map = "43a1f"
 
 [asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+pc-urp-spi = "UsePass in URP conversion"
+quest-urp-multiview = "UsePass in URP conversion"
 
 [[asset]]
 id = 377480426
@@ -2042,11 +2040,6 @@ md5 = "dc39237664bcc1a33d2fb7e23fa8bb83"
 url = "https://cdn.repo.totalbs.dev/3817251849.vivify"
 map = "43a2e"
 
-[asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
 
 [[asset]]
 id = 3360852256
@@ -2112,10 +2105,9 @@ url = "https://cdn.repo.totalbs.dev/3574805476.vivify"
 map = "51304"
 
 [asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+pc-birp-spi = "texture of class 187"
+pc-urp-spi = "texture of class 187"
+pc-birp-sp = "texture of class 187"
 
 [[asset]]
 id = 1425085518
@@ -2150,11 +2142,6 @@ md5 = "262208c7cf1cc51f344c04f26976cca6"
 url = "https://cdn.repo.totalbs.dev/78650609.vivify"
 map = "512ae"
 
-[asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
 
 [[asset]]
 id = 4044840886
@@ -2193,10 +2180,9 @@ inside = "bundleAndroid2021.vivify"
 map = "538b8"
 
 [asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+pc-birp-spi = "tessellation and geometry shaders from Quest"
+pc-urp-spi = "tessellation and geometry shaders from Quest"
+pc-birp-sp = "tessellation and geometry shaders from Quest"
 
 [[asset]]
 id = 3571597221
@@ -2243,10 +2229,10 @@ inside = "bundleAndroid2021.vivify"
 map = "512ea"
 
 [asset.refused]
-pc-birp-spi = "translating a Quest shader from Unity 2021 or later"
-pc-urp-spi = "translating a Quest shader from Unity 2021 or later"
-quest-urp-multiview = "several graphics APIs"
-pc-birp-sp = "translating a Quest shader from Unity 2021 or later"
+pc-birp-spi = "tessellation and geometry shaders from Quest"
+pc-urp-spi = "tessellation and geometry shaders from Quest"
+quest-urp-multiview = "more than two forward passes in a subshader"
+pc-birp-sp = "tessellation and geometry shaders from Quest"
 
 [[asset]]
 id = 4108798413

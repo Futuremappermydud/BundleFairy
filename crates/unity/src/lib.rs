@@ -1,6 +1,7 @@
 //! Reads and writes Unity's `UnityFS` bundles and the serialized files inside them.
 
 mod bundle;
+mod lzma;
 mod reader;
 mod serialized;
 mod serialized_file;

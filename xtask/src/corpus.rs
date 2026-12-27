@@ -219,6 +219,16 @@ pub fn ids(is_wanted: impl Fn(&Asset) -> bool) -> Result<Vec<u32>> {
     Ok(assets.map(|asset| asset.id).collect())
 }
 
+/// The PC bundle for instanced stereo that Unity made from the same project as a
+/// Quest bundle of a map.
+pub fn unitys_pc_version(quest: &Asset) -> Result<Option<Asset>> {
+    if quest.map.is_none() || quest.rendering != "birp_multiview" {
+        return Ok(None);
+    }
+    let mut others = assets()?.into_iter();
+    Ok(others.find(|other| other.map == quest.map && other.rendering == "birp_spi"))
+}
+
 /// Pairs of PC bundles that Unity made from one project, one for single-pass
 /// and one for instanced stereo. Both ways round, by id.
 pub fn twins() -> Result<BTreeMap<u32, u32>> {

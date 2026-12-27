@@ -33,6 +33,9 @@ pub fn convert_bundle(
         if file.target() != BuildTarget::Windows {
             return Err(Error::Unsupported("bundle mixes platforms".into()));
         }
+        if pipeline == Pipeline::BuiltIn {
+            urp::check_built_in(&file, limits)?;
+        }
         multiview::convert_shaders(&mut file, limits, &mut report.entries)?;
         if pipeline == Pipeline::Universal {
             urp::convert_shaders(&mut file, GLES3, limits, &mut report.entries)?;
