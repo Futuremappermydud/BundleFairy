@@ -1240,6 +1240,22 @@ impl Lower<'_> {
             O::Imul | O::Umul | O::Udiv => self.wide(operation)?,
             _ => {
                 let target = destination(operation, 0)?;
+                // DXBC can request all four dimensions but consume only width.
+                // Narrow the destination before applying the resource swizzle,
+                // keeping every live mip-count query subject to the GLES check.
+                let mut narrowed;
+                let target = if operation.opcode == O::Resinfo
+                    && let Components::Mask(mask) = target.components
+                    && let Some(unused) = self.storage.unused_query_lanes.get(&self.index)
+                {
+                    narrowed = target.clone();
+                    narrowed.components = Components::Mask(crate::sm5::ComponentMask::from_bits(
+                        mask.bits() & !unused,
+                    ));
+                    &narrowed
+                } else {
+                    target
+                };
                 let lanes = flow::written(target);
                 if lanes.is_empty() {
                     return Ok(());

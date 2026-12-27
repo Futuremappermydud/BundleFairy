@@ -315,6 +315,13 @@ fn vertex_model(code: Vec<Instruction>, major: u8) -> Vec<u8> {
 }
 
 fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
+    lowered_with_resources(container, Vec::new())
+}
+
+fn lowered_with_resources(
+    container: &[u8],
+    resources: Vec<(u32, String)>,
+) -> bundle_fairy_core::Result<Module> {
     lower(&StageInput {
         container,
         buffers: vec![BufferLayout {
@@ -330,9 +337,63 @@ fn lowered(container: &[u8]) -> bundle_fairy_core::Result<Module> {
             }],
             element_rows: None,
         }],
-        resources: Vec::new(),
+        resources,
         projections: &["unity_MatrixVP"],
     })
+}
+
+#[test]
+fn resinfo_follows_only_consumed_temp_lanes_through_joins() {
+    use crate::sm5::{Control, Dimension, InfoReturn, ReturnType};
+    use RegisterFile::{Input, Output, Resource, Temp};
+    let query = |dimension, kind, swizzle, lane, branch| {
+        let mut op = Operation::new(
+            Opcode::Resinfo,
+            vec![
+                to(Temp, 1),
+                Operand {
+                    kind: OperandKind::Immediate(0),
+                    components: Components::Scalar,
+                    ..all(Temp, &[0])
+                },
+                operand(Resource, &[0], Components::Swizzle(swizzle)),
+            ],
+        );
+        op.control = Control::ResourceInfo(kind);
+        let mut code = vec![
+            Instruction::Declaration(Declaration::Resource {
+                dimension,
+                samples: 0,
+                register: to(Resource, 0),
+                return_type: [ReturnType::Float; 4],
+            }),
+            Instruction::Operation(op),
+        ];
+        if branch {
+            code.push(operation(Opcode::If, vec![one(Input, &[0], Component::X)]));
+            code.push(operation(Opcode::Mov, vec![to(Temp, 1), all(Input, &[0])]));
+            code.push(operation(Opcode::Endif, vec![]));
+        }
+        code.push(operation(
+            Opcode::Mov,
+            vec![to(Output, 1), one(Temp, &[1], lane)],
+        ));
+        lowered_with_resources(&vertex_model(code, 5), vec![(0, "sourceTex".into())])
+    };
+    use Component::{W, X, Y, Z};
+    for (dim, kind) in [
+        (Dimension::Texture2d, InfoReturn::Float),
+        (Dimension::TextureCube, InfoReturn::Uint),
+    ] {
+        for branch in [false, true] {
+            query(dim, kind, Component::ALL, X, branch).unwrap();
+            query(dim, kind, [W, Z, X, Y], Z, branch).unwrap();
+            for (swizzle, lane) in [(Component::ALL, W), ([W, X, Y, Z], X)] {
+                assert!(matches!(query(dim, kind, swizzle, lane, branch),
+                    Err(Error::Unsupported(reason)) if reason.contains("mip levels")));
+            }
+        }
+    }
 }
 
 /// Copies `r0` to the second output. `component` picks what it repeats.

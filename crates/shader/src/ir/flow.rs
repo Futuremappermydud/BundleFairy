@@ -169,6 +169,8 @@ pub(super) struct Storage {
     /// Instruction, register and component.
     reads: HashSet<(usize, u32, u8)>,
     writes: HashSet<(usize, u32, u8)>,
+    /// Dead temporary lanes of each resinfo, keyed by instruction, not register.
+    pub unused_query_lanes: HashMap<usize, u32>,
     pub uses_clip_space: bool,
 }
 
@@ -273,6 +275,11 @@ pub(super) fn analyze(program: &Program, outside: Outside) -> Result<Storage> {
         }
     }
     for (key, node) in std::mem::take(&mut flow.writes) {
+        if matches!(program.instructions.get(key.0), Some(Instruction::Operation(op)) if op.opcode == Opcode::Resinfo)
+            && flow.nodes.get(node).is_some_and(|value| !value.used)
+        {
+            *storage.unused_query_lanes.entry(key.0).or_default() |= 1 << key.2;
+        }
         if flow.is_int(node) {
             storage.writes.insert(key);
         }
@@ -722,11 +729,11 @@ impl Flow<'_> {
             };
             for choice in choices {
                 self.join(index, choice);
-                if let Some(node) = self.nodes.get_mut(choice)
-                    && !node.choices.is_empty()
-                {
+                if let Some(node) = self.nodes.get_mut(choice) {
                     node.used = true;
-                    pending.push(choice);
+                    if !node.choices.is_empty() {
+                        pending.push(choice);
+                    }
                 }
             }
         }
