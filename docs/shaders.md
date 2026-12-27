@@ -237,6 +237,19 @@ We compared the result with Unity's Quest bundle of the map above, after taking 
 and 3D textures out of its PC bundle, which could not be converted otherwise. 89 of its 90 passes get
 the same sets of keywords. The other has no programs in Unity's.
 
+**Screen textures** become arrays with a slice for each eye. Besides those recognised by name, these
+are the 2D textures that are arrays in the same variant for instanced stereo, such as the `_MainTex` of
+an image effect. Bundles without such variants give no hint, so there a texture like that stays 2D.
+
+**Names.** GLSL reserves names with two underscores in a row, so a value with a semantic such as
+`_COLOR` is passed on as `vs_bf_5f434f4c4f52_0`, which has its letters as hexadecimal numbers. Vertex
+attributes keep their names, as Unity looks for them.
+
+**Logarithms** of negative numbers are NaN in Direct3D and undefined in OpenGL. According to #3, Adreno
+GPUs can use the absolute value, which fills gaps between highlights with colour. So `log` checks a
+component that had a negative constant added to it just before, as `pow(x - 0.5, y)` does. Others are
+not checked.
+
 **Clip space.** On D3D11, Unity draws into textures upside down with reversed depth, and
 sets `_ProjectionParams.x` to -1. Authors' code and Unity's macros can compile that into
 the way they find screen positions. So:

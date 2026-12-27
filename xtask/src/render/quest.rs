@@ -27,6 +27,11 @@ pub(super) type Listed = &'static [(&'static str, usize)];
 /// its edge, with many layers in a pixel. A nudge does not change as much as the
 /// other renderer does. The translation is hardly to blame: after going to Quest
 /// and back, they look like the original again. See `render pc original`.
+///
+/// The two of map 43999 make noise from the fraction of a sine times 43758, which
+/// depends on how exact a GPU's sines are. Written again for Direct3D, the first
+/// looks like the original, and the second differs no more than the original does
+/// from itself. See `render emit`.
 pub(super) const RENDERERS_DISAGREE: Listed = &[
     // 4666 has it too.
     ("3976 Custom/Fractal pass 0 ", 1600),
@@ -38,6 +43,8 @@ pub(super) const RENDERERS_DISAGREE: Listed = &[
     // The Quest bundle of the same map. Ours differs from Unity's PC version in
     // one pixel, by 0.03, if one renderer draws both.
     ("1563550775 You/SaberGuide pass 0 [INSTANCING_ON", 70),
+    ("1446668609 BlackHole/Screen pass 0 []", 260),
+    ("1446668609 PostProcessing/TVDistort pass 0 []", 5000),
 ];
 
 pub(super) struct QuestCase {

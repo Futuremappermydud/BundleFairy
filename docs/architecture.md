@@ -106,13 +106,18 @@ For example, these two profiles handle PC sources as follows.
 - `pc-birp-spi` changes only shaders. In a `.whacker` it replaces the Windows bundle and
   copies everything else.
 - `quest-birp-multiview` converts shaders and textures. BC1 to BC3, BC6H, BC7 and crunched DXT
-  become ETC2, with alpha only where a pixel needs it. BC4 and BC5 become EAC. RGB24 and RGBA32
-  stay. A `.saber` becomes a `.whacker` with bundles for both platforms, a `.whacker` without a
-  Quest bundle gains one, and any other bundle becomes an Android bundle. Both halves keep the
-  Unity version they came with.
+  become ETC2, with alpha only where a pixel needs it. BC4 and BC5 become EAC. RGB24, RGBA32 and R8
+  stay. DXT textures of at most 1 KiB become RGBA32, because some are lookup tables or masks, where
+  a second compression can move a texel past a threshold. A `.saber` becomes a `.whacker` with
+  bundles for both platforms, a `.whacker` without a Quest bundle gains one, and any other bundle
+  becomes an Android bundle. Both halves keep the Unity version they came with.
 
 From Quest to PC, ETC and ASTC become DXT1, or DXT5 where a pixel needs alpha, and EAC becomes BC4 and
 BC5. Sizes that Direct3D does not take in blocks become RGBA32.
+
+Texture arrays are converted in the same way. 3D textures are not, so only formats that both platforms
+read are accepted for them: RGB and RGBA in sRGB, one to four linear channels of 8 bits, and four
+floats. Both are refused from bundles older than Unity 2019, whose format field has other numbers.
 
 The bundles inside a Vivify map's archive are not changed, because the map's `Info.dat` lists a CRC
 of each and Vivify refuses any other. Convert them one by one.
