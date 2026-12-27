@@ -363,6 +363,8 @@ pub struct Module {
     pub uses_clip_space: bool,
     /// The position is for Direct3D's clip space and has to be converted.
     pub is_direct3d_position: bool,
+    /// Match desktop phase reduction for sensitive procedural noise on GLES.
+    pub preserve_sine_hashes: bool,
 }
 
 impl Module {
@@ -382,6 +384,7 @@ impl Module {
             body: Vec::new(),
             uses_clip_space: false,
             is_direct3d_position: false,
+            preserve_sine_hashes: false,
         }
     }
 }

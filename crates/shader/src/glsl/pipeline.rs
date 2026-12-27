@@ -180,6 +180,7 @@ pub fn write_pipeline(pipeline: &Pipeline, fragment: &Module, multiview: bool) -
     let others = modules.iter().skip(2);
     Ok(Linked {
         source,
+        es31: true,
         fragment_uniforms: shared.loose(fragment),
         vertex_uniforms: shared.loose(vertex),
         other_uniforms: others.map(|module| shared.loose(module)).collect(),
@@ -330,7 +331,7 @@ fn write_vertex(
     // The two-view vertex declaration is needed even with a tessellation pair.
     let views = shared.options.multiview;
     let extension = if views { MULTIVIEW } else { "" };
-    Shared::start(out, writer.module, "310", extension);
+    Shared::start(out, writer, "310", extension);
     if views {
         out.push_str("layout(num_views = 2) in;\n");
     }
@@ -383,7 +384,7 @@ fn write_vertex(
 
 fn write_fragment(out: &mut String, writer: &Writer, from: &Interface, shared: &Shared) {
     out.push_str("#ifdef FRAGMENT\n");
-    Shared::start(out, writer.module, "310", "");
+    Shared::start(out, writer, "310", "");
     for (location, input) in &from.inputs {
         match location {
             Some(location) => {
@@ -419,7 +420,7 @@ fn write_hull(
         );
     }
     out.push_str("#ifdef HULL\n");
-    Shared::start(out, writer.module, "310", TESSELLATION);
+    Shared::start(out, writer, "310", TESSELLATION);
     out.push_str("layout(vertices = 3) out;\n");
     from.declare_inputs(out, shared, &[]);
     to.declare_outputs(out, shared, "[]");
@@ -471,7 +472,7 @@ fn write_domain(
         _ => return Err(unsupported("geometry input after triangular tessellation")),
     };
     out.push_str("#ifdef DOMAIN\n");
-    Shared::start(out, writer.module, "310", TESSELLATION);
+    Shared::start(out, writer, "310", TESSELLATION);
     // Only clockwise triangles get here, and OpenGL calls them the opposite.
     line(
         out,
@@ -535,7 +536,7 @@ fn write_geometry(
         count => format!(", invocations = {count}"),
     };
     out.push_str("#ifdef GEOMETRY\n");
-    Shared::start(out, writer.module, "320", "");
+    Shared::start(out, writer, "320", "");
     if multiview {
         out.push_str("// BundleFairy: layered stereo geometry\n");
     }

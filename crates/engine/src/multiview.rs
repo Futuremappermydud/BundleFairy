@@ -959,6 +959,8 @@ impl Output<'_> {
                 Origin::Instanced => check_eye_independent(module)?,
             }
             ir::direct3d_clip_space(module, &PROJECTIONS, PROJECTION_PARAMETERS);
+            // Stereo and mono keyword variants must generate the same noise.
+            module.preserve_sine_hashes = self.defaults.is_some();
             if !self.depth_names.is_empty()
                 && ir::adapt_camera_depth(module, |name| self.depth_names.contains(name))
             {
@@ -999,13 +1001,18 @@ impl Output<'_> {
                 let es31 =
                     patch.is_some() || sources.any(|program| SM5_PROGRAMS.contains(&program.kind));
                 let options = Options { es31, multiview };
-                let kind = if es31 { GLES31_PROGRAM } else { GLES3_PROGRAM };
                 let write = if notes.contains(samplers::EXCESS) {
                     glsl::write_for_packing
                 } else {
                     glsl::write
                 };
-                (kind, write(module, &fragment_module, options)?)
+                let linked = write(module, &fragment_module, options)?;
+                let kind = if linked.es31 {
+                    GLES31_PROGRAM
+                } else {
+                    GLES3_PROGRAM
+                };
+                (kind, linked)
             }
             Translated::Pipeline(pipeline) => (
                 GLES31_EXTENDED_PROGRAM,
@@ -2209,6 +2216,7 @@ mod tests {
             array_size,
         };
         let linked = Linked {
+            es31: false,
             source: String::new(),
             vertex_uniforms: vec![],
             fragment_uniforms: vec![field("Scale", 1, false, 0)],

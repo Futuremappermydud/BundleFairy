@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, fmt::Write as _};
 mod array_blocks;
 pub mod parse;
 mod pipeline;
+mod sine_hash;
 
 pub use array_blocks::ArrayBlock;
 pub use pipeline::write_pipeline;
@@ -35,6 +36,8 @@ pub struct Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Linked {
     pub source: String,
+    /// The pair needs at least GLSL ES 3.10 even if its inputs were SM4.
+    pub es31: bool,
     pub fragment_uniforms: Vec<Uniform>,
     pub vertex_uniforms: Vec<Uniform>,
     /// Those of the hull, domain and geometry stages, if there are any.
@@ -146,6 +149,10 @@ fn write_pair(
         ));
     }
 
+    // Explicit fused arithmetic is available from ES 3.10 with gpu_shader5.
+    // Both stages and the Unity program record must agree on the version.
+    let mut options = options;
+    options.es31 |= !vertex_writer.hash_dots.is_empty() || !fragment_writer.hash_dots.is_empty();
     let shared = Shared {
         options,
         textures: &textures,
@@ -155,7 +162,7 @@ fn write_pair(
         eye_location: outputs.len(),
     };
     let mut source = String::from("#ifdef VERTEX\n");
-    shared.header(&mut source, vertex);
+    shared.header(&mut source, &vertex_writer);
     if options.multiview {
         source.push_str("layout(num_views = 2) in;\n");
     }
@@ -170,7 +177,7 @@ fn write_pair(
     vertex_writer.finish(&mut source, &shared);
     source.push_str("\n#endif\n#ifdef FRAGMENT\n");
 
-    shared.header(&mut source, fragment);
+    shared.header(&mut source, &fragment_writer);
     for (location, input) in &inputs {
         match location {
             Some(location) => {
@@ -186,6 +193,7 @@ fn write_pair(
 
     Ok(Linked {
         source,
+        es31: options.es31,
         fragment_uniforms: shared.loose(fragment),
         vertex_uniforms: shared.loose(vertex),
         other_uniforms: Vec::new(),
@@ -331,18 +339,22 @@ impl Shared<'_> {
             .collect()
     }
 
-    fn header(&self, out: &mut String, module: &Module) {
+    fn header(&self, out: &mut String, writer: &Writer) {
         let version = if self.options.es31 { "310" } else { "300" };
-        let extension = match module.stage {
+        let extension = match writer.module.stage {
             Stage::Vertex if self.options.multiview => MULTIVIEW,
             _ => "",
         };
-        Self::start(out, module, version, extension);
+        Self::start(out, writer, version, extension);
     }
 
-    fn start(out: &mut String, module: &Module, version: &str, extension: &str) {
+    fn start(out: &mut String, writer: &Writer, version: &str, extension: &str) {
+        let module = writer.module;
         line(out, format_args!("#version {version} es"));
         out.push_str(extension);
+        if !writer.hash_dots.is_empty() && version == "310" {
+            out.push_str(sine_hash::EXTENSION);
+        }
         if !module.blocks.is_empty() {
             out.push_str(INSTANCING_SIZE);
         }
@@ -411,11 +423,25 @@ struct Writer<'a> {
     /// Reads the eye itself.
     eye: bool,
     converts: bool,
+    hash_sines: BTreeSet<u32>,
+    hash_dots: BTreeSet<usize>,
 }
 
 impl<'a> Writer<'a> {
     fn new(module: &'a Module, options: Options, linked_widths: &'a [u8]) -> Self {
+        let hash_sines = if module.preserve_sine_hashes {
+            sine_hash::sine_hashes(&module.body)
+        } else {
+            BTreeSet::new()
+        };
+        let hash_dots = if hash_sines.is_empty() {
+            BTreeSet::new()
+        } else {
+            sine_hash::dots::dot_inputs(&module.body, &hash_sines)
+        };
         Self {
+            hash_sines,
+            hash_dots,
             module,
             options,
             linked_widths,
@@ -442,8 +468,8 @@ impl<'a> Writer<'a> {
 
     fn body(&mut self) {
         let module = self.module;
-        for statement in &module.body {
-            let text = self.statement(statement);
+        for (index, statement) in module.body.iter().enumerate() {
+            let text = self.statement(index, statement);
             self.body.push_str(&text);
         }
     }
@@ -560,13 +586,25 @@ impl<'a> Writer<'a> {
         if self.converts {
             out.push_str(TO_DIRECT3D);
         }
+        if !self.hash_sines.is_empty() {
+            out.push_str(sine_hash::SINE);
+        }
+        if !self.hash_dots.is_empty() {
+            out.push_str(sine_hash::DOT);
+        }
     }
 
-    fn statement(&mut self, statement: &Statement) -> String {
+    fn statement(&mut self, index: usize, statement: &Statement) -> String {
         match statement {
             Statement::Let(id, value) => {
                 let ty = type_name(value.ty);
-                format!("    {ty} bf_s{id} = {};\n", self.expr(value))
+                let rhs = match &value.kind {
+                    ExprKind::Call(Function::Sin, args) if self.hash_sines.contains(id) => {
+                        format!("bf_hashSin({})", self.list(args))
+                    }
+                    _ => self.expr(value),
+                };
+                format!("    {ty} bf_s{id} = {rhs};\n")
             }
             Statement::Assign {
                 place,
@@ -589,7 +627,13 @@ impl<'a> Writer<'a> {
                 } else {
                     swizzle_text(components)
                 };
-                format!("    {place}{mask} = {};\n", self.expr(value))
+                let rhs = match &value.kind {
+                    ExprKind::Call(Function::Dot, args) if self.hash_dots.contains(&index) => {
+                        format!("bf_hashDot({})", self.list(args))
+                    }
+                    _ => self.expr(value),
+                };
+                format!("    {place}{mask} = {rhs};\n")
             }
             Statement::If(test) => format!("    if ({}) {{\n", self.condition(test)),
             Statement::Else => "    } else {\n".into(),

@@ -374,6 +374,7 @@ mod tests {
             indexable: vec![],
             uses_clip_space: false,
             is_direct3d_position: false,
+            preserve_sine_hashes: false,
             body: vec![
                 Statement::Let(
                     0,

@@ -387,6 +387,7 @@ mod tests {
             body,
             uses_clip_space: false,
             is_direct3d_position: false,
+            preserve_sine_hashes: false,
         }
     }
     fn names() -> Defaults {
