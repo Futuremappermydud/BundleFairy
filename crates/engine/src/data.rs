@@ -70,6 +70,11 @@ const GRAPHICS_FORMATS: [(i64, i64, i64); 11] = [
     (EAC_RG, 127, 127),
 ];
 
+/// Textures of at most this many bytes are unpacked for Quest, to at most eight
+/// times the size. Some are lookup tables or masks, where the error of a second
+/// compression can move a texel past a threshold.
+const SMALL: usize = 1024;
+
 /// Alignment of each piece of data in a resource file.
 const RESOURCE_ALIGN: usize = 16;
 
@@ -540,6 +545,9 @@ fn convert_texture(
     // Direct3D only takes block formats in whole blocks at the largest level.
     let is_whole = layout.width.is_multiple_of(4) && layout.height.is_multiple_of(4);
     let output = match platform {
+        Platform::Android if [DXT1, DXT5].contains(&format) && data.len() <= SMALL => {
+            to_rgba8(data, source, layout, limits)?
+        }
         Platform::Android => to_etc2(data, source, layout, limits)?,
         Platform::Windows if is_whole => to_bc(data, source, layout, limits)?,
         Platform::Windows => to_rgba8(data, source, layout, limits)?,
@@ -552,6 +560,7 @@ fn convert_texture(
         (Target::EacRg, _) => (EAC_RG, "from BC5 to EAC"),
         (Target::Bc1, 48..) => (DXT1, "from ASTC to DXT1"),
         (Target::Bc3, 48..) => (DXT5, "from ASTC to DXT5"),
+        (Target::Rgba8, DXT1 | DXT5) => (RGBA32, "from DXT to RGBA32, as it is small"),
         (Target::Rgba8, 48..) => (RGBA32, "from ASTC to RGBA32, because of its size"),
         (Target::Bc1, _) => (DXT1, "from ETC to DXT1"),
         (Target::Bc3, _) => (DXT5, "from ETC to DXT5"),
@@ -592,6 +601,27 @@ mod tests {
     }
 
     #[test]
+    fn keeps_dark_texels_in_the_mips_of_small_textures() {
+        let mut value = texture(DXT1, 8, 8);
+        set_integer(value.field_mut("m_MipCount").unwrap(), 2).unwrap();
+        let mut bytes = [0xff; 40];
+        // Four white blocks, and then a smaller level that is white except for
+        // two texels.
+        bytes[32..].copy_from_slice(&[255, 255, 65, 8, 0, 4, 4, 0]);
+        let format = (DXT1, "m_ImageCount");
+        let limits = Limits::default();
+        let small = convert_texture(&value, format, &bytes, Platform::Android, &limits);
+        let small = small.unwrap().unwrap();
+        assert_eq!((small.format, small.image_size), (RGBA32, 320));
+        for (i, pixel) in small.data[256..].as_chunks::<4>().0.iter().enumerate() {
+            let level = if i == 5 || i == 9 { 8 } else { 255 };
+            assert_eq!(*pixel, [level, level, level, 255]);
+        }
+        let large = converted(DXT1, [64, 64], &[0; 2048], Platform::Android).unwrap();
+        assert_eq!(large.format, ETC2_RGB);
+    }
+
+    #[test]
     fn finds_data_of_textures_and_sounds() {
         let path = || Value::String(b"archive:/CAB-1/CAB-1.resource".to_vec());
         let sound = fields(vec![(
@@ -622,12 +652,12 @@ mod tests {
         assert!(converted(DXT5, [4, 4], &[7; 16], Platform::Windows).is_none());
     }
 
-    /// A texture array with two layers of 4 by 4 pixels, without its data.
+    /// A texture array with two layers of 64 by 64 pixels, without its data.
     fn array(format: i32) -> Value {
         fields(vec![
             ("m_Format", Value::I32(format)),
-            ("m_Width", Value::I32(4)),
-            ("m_Height", Value::I32(4)),
+            ("m_Width", Value::I32(64)),
+            ("m_Height", Value::I32(64)),
             ("m_Depth", Value::I32(2)),
             ("m_MipCount", Value::I32(2)),
         ])
@@ -639,7 +669,9 @@ mod tests {
         let white = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
         let black = [0; 8];
         // Each layer has all its levels before the next one starts.
-        let data = [white, black, black, white].concat();
+        let layer = |first: [u8; 8], second: [u8; 8]| [first.repeat(256), second.repeat(64)];
+        let data = [layer(white, black), layer(black, white)].concat().concat();
+        let size = 2 * 320 * 8;
         for (platform, from, to) in [
             (Platform::Android, 96, 119),
             (Platform::Android, 97, 120),
@@ -648,18 +680,18 @@ mod tests {
         ] {
             let texture = convert_array(&array(from), &data, platform, &limits);
             let texture = texture.unwrap().unwrap();
-            assert_eq!((texture.format, texture.image_size), (to, 32), "{from}");
-            assert_eq!(texture.data.len(), 32);
+            assert_eq!((texture.format, texture.image_size), (to, size), "{from}");
+            assert_eq!(texture.data.len() as i64, size);
         }
         let texture = convert_array(&array(96), &data, Platform::Android, &limits);
         let texture = texture.unwrap().unwrap();
-        let blocks = texture.data.as_chunks::<8>().0.iter();
-        let colors: Vec<_> = blocks
-            .map(|block| to_rgba(block, Source::Etc2Rgb, 1, 1, &limits).unwrap()[0][0])
-            .collect();
+        let colors = [0, 256, 320, 576].map(|block| {
+            let block = &texture.data[8 * block..];
+            to_rgba(block, Source::Etc2Rgb, 1, 1, &limits).unwrap()[0][0]
+        });
         assert_eq!(colors, [255, 0, 0, 255]);
         // Data that ends early.
-        let cut = convert_array(&array(96), &data[..24], Platform::Android, &limits);
+        let cut = convert_array(&array(96), &data[..5000], Platform::Android, &limits);
         assert!(matches!(cut, Err(Error::Malformed(_))));
         for format in PORTABLE_LAYERS {
             let value = array(format as i32);
