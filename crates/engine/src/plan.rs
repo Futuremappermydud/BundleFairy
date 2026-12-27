@@ -6,14 +6,15 @@ use bundle_fairy_core::{
 use bundle_fairy_unity::{Bundle, SerializedFile};
 
 use crate::{
-    d3d11,
     data::{self, Resources},
-    multiview,
-    shader_object::D3D11,
-    stereo, urp,
+    shader::{
+        api::{to_d3d11, to_gles3},
+        object::D3D11,
+        pipeline, stereo,
+    },
 };
 
-const GLES3: u64 = multiview::GLES3 as u64;
+const GLES3: u64 = to_gles3::GLES3 as u64;
 
 /// One change to each serialized file of a bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +48,11 @@ impl Step {
     pub fn apply(self, file: &mut SerializedFile, api: u64, work: &mut Work) -> Result<bool> {
         let (limits, entries) = (work.limits, &mut *work.entries);
         match self {
-            Self::ToBuiltIn => return urp::convert_to_built_in(file, api, limits, entries),
+            Self::ToBuiltIn => return pipeline::convert_to_built_in(file, api, limits, entries),
             Self::Stereo(mode) => return stereo::convert_shaders(file, limits, entries, mode),
-            Self::ToUniversal => return urp::convert_shaders(file, api, limits, entries),
-            Self::ToGles3 => multiview::convert_shaders(file, limits, entries)?,
-            Self::ToD3d11(mode) => d3d11::convert_shaders(file, mode, limits, entries)?,
+            Self::ToUniversal => return pipeline::convert_shaders(file, api, limits, entries),
+            Self::ToGles3 => to_gles3::convert_shaders(file, limits, entries)?,
+            Self::ToD3d11(mode) => to_d3d11::convert_shaders(file, mode, limits, entries)?,
             Self::Data(platform) => data::convert(
                 file,
                 work.bundle,
@@ -83,16 +84,16 @@ impl Step {
         limits: &Limits,
     ) -> Result<()> {
         match self {
-            Self::ToBuiltIn => urp::check_built_in(file, limits),
+            Self::ToBuiltIn => pipeline::check_built_in(file, limits),
             Self::Stereo(mode) => {
                 if stereo::convert_shaders(file, limits, &mut Vec::new(), mode)? {
                     return Err(Error::Malformed("converted bundle did not verify".into()));
                 }
                 Ok(())
             }
-            Self::ToGles3 => multiview::check_shaders(file, limits),
-            Self::ToD3d11(_) => d3d11::check_shaders(file, limits),
-            Self::ToUniversal => urp::check_shaders(file, api, limits),
+            Self::ToGles3 => to_gles3::check_shaders(file, limits),
+            Self::ToD3d11(_) => to_d3d11::check_shaders(file, limits),
+            Self::ToUniversal => pipeline::check_shaders(file, api, limits),
             Self::Data(platform) => data::check(file, bundle, platform, limits),
         }
     }

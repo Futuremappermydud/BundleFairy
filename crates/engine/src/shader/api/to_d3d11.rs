@@ -20,7 +20,8 @@ use bundle_fairy_unity::{
     ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, Value,
 };
 
-use crate::{multiview::*, shader_object::*};
+use super::to_gles3::*;
+use crate::shader::object::*;
 
 /// Program types for Shader Model 4. Those for 5 are one higher.
 const VERTEX_PROGRAM: i32 = 15;

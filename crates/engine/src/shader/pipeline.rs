@@ -10,16 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
 use bundle_fairy_unity::{SerializedFile, ShaderEntry, Value};
 
-use crate::shader_object::{
+use crate::shader::object::{
     Blob, D3D11, GLES3_PROGRAMS, GRAB_PASS, PlayerBlob, SHADER_CLASS, STAGES, array_mut,
     blob_index, in_shader, integer, keep_programs, passes, set_integer, set_platform,
     stage_variants,
 };
 
-mod built_in;
 mod rename;
-pub use built_in::convert_to_built_in;
+mod to_built_in;
 use rename::Renames;
+pub use to_built_in::convert_to_built_in;
 
 const GLES3: u64 = 9;
 const USE_PASS: i64 = 1;
@@ -507,8 +507,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        d3d11::tests::player::{UNITYS, shader, shader_drawing},
-        shader_object::{passes, stage_variants, variant_keywords},
+        shader::api::to_d3d11::tests::player::{UNITYS, shader, shader_drawing},
+        shader::object::{passes, stage_variants, variant_keywords},
     };
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {

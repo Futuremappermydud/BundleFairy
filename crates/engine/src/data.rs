@@ -9,7 +9,7 @@ use bundle_fairy_texture::{
 };
 use bundle_fairy_unity::{Bundle, FileParts, SerializedFile, Value};
 
-use crate::shader_object::{integer, set_integer};
+use crate::shader::object::{integer, set_integer};
 
 const TEXTURE_2D: i32 = 28;
 const CUBEMAP: i32 = 89;

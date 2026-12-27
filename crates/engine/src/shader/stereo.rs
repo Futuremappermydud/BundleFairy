@@ -9,7 +9,7 @@ use bundle_fairy_unity::{
     ShaderProgram, Value,
 };
 
-use crate::shader_object::*;
+use crate::shader::object::*;
 
 mod player;
 mod single_pass;

@@ -11,7 +11,7 @@ use bundle_fairy_unity::{
 };
 
 use super::GLES3;
-use crate::shader_object::{STAGES, array_mut, set_integer};
+use crate::shader::object::{STAGES, array_mut, set_integer};
 
 /// What HLSLcc puts before the name of a texture that it compares depths with.
 const HLSLCC_ZCMP: &str = "hlslcc_zcmp";

@@ -161,7 +161,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
-    use crate::shader_object::SHADER_CLASS;
+    use crate::shader::object::SHADER_CLASS;
 
     /// An archive with one file. The bundle inside need not be a real one here.
     fn archive(path: &str) -> Vec<u8> {

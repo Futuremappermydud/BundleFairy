@@ -1,8 +1,8 @@
 use super::Listing;
 use crate::{
     Error, Limits, Result,
-    multiview::{GLES3, stage_input},
-    shader_object::{
+    shader::api::to_gles3::{GLES3, stage_input},
+    shader::object::{
         Blob, D3D11, D3D11_PROGRAMS, GLES3_PROGRAMS, PlayerBlob, StageVariant, blob_index, integer,
         split,
     },

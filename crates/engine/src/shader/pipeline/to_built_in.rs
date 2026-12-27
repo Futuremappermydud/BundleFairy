@@ -21,7 +21,7 @@ use super::{
     UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, only, rename::Renames, set_tag_ci,
     tag_value, tag_value_ci, used_entries,
 };
-use crate::shader_object::{
+use crate::shader::object::{
     Blob, GLES3_PROGRAMS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, blob_index,
     in_shader, integer, keep_programs, set_integer, set_platform, split, stage_variants, unsigned,
 };
@@ -518,7 +518,7 @@ fn rewrite_d3d11_player(
                     let resolved = blob.resolve(
                         &pass_snapshot,
                         stage,
-                        &crate::shader_object::StageVariant {
+                        &crate::shader::object::StageVariant {
                             record: variant_record,
                             parameter_index: param_idx,
                             group: 0,
@@ -1077,7 +1077,7 @@ mod tests {
     use bundle_fairy_shader::glsl;
 
     use super::*;
-    use crate::d3d11::tests::player::{UNITYS, shader_drawing};
+    use crate::shader::api::to_d3d11::tests::player::{UNITYS, shader_drawing};
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {
         Value::Struct(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())

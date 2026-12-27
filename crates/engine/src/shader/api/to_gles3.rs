@@ -18,7 +18,7 @@ use bundle_fairy_unity::{
     ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, StructParameter, Value,
 };
 
-use crate::shader_object::*;
+use crate::shader::object::*;
 
 /// Unity's number for GLES3 among graphics APIs.
 pub const GLES3: u32 = 9;

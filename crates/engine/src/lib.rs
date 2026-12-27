@@ -4,17 +4,13 @@
 
 mod bundle;
 mod convert;
-mod d3d11;
 mod data;
 mod formats;
 mod inspect;
-mod multiview;
 mod package;
 mod plan;
-mod shader_object;
+mod shader;
 mod shaderlab;
-mod stereo;
-mod urp;
 
 pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,
@@ -26,9 +22,9 @@ pub use formats::avatar::{
 };
 pub use inspect::{BundleInfo, Container, Inspection, inspect};
 #[doc(hidden)]
-pub use shader_object::{Blob as ShaderBlob, PlayerBlob, stage_variants};
+pub use shader::object::{Blob as ShaderBlob, PlayerBlob, stage_variants};
+pub use shader::stereo::d3d11_variants;
 pub use shaderlab::{export_shaderlab, export_shaderlab_with_programs, export_unity_shader};
-pub use stereo::d3d11_variants;
 
 use sha2::{Digest, Sha256};
 

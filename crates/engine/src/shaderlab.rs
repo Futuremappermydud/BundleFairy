@@ -6,7 +6,7 @@ use crate::{
     Error, Limits, Result,
     convert::IS_SERIALIZED,
     inspect::{inspect_archive, open_archive},
-    shader_object::{
+    shader::object::{
         GRAB_PASS, SHADER_CLASS, STAGES, blob_index, integer, stage_variants, visit_keywords,
     },
 };
@@ -534,7 +534,7 @@ pub(crate) fn unity_pass(shader: &Value) -> Result<String> {
         limit: 65536,
     };
     let form = shader.field("m_ParsedForm")?;
-    let pass = crate::shader_object::passes(form)?[0];
+    let pass = crate::shader::object::passes(form)?[0];
     out.pass(
         form,
         pass,
@@ -551,7 +551,7 @@ pub(crate) fn debug_pass(shader: &Value) -> String {
         limit: 65536,
     };
     let form = shader.field("m_ParsedForm").unwrap();
-    let pass = crate::shader_object::passes(form).unwrap()[0];
+    let pass = crate::shader::object::passes(form).unwrap()[0];
     out.pass(
         form,
         pass,
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn unity_pass_lowers_gles_and_ignores_other_apis() {
-        use crate::d3d11::tests::player::{UNITYS, shader};
+        use crate::shader::api::to_d3d11::tests::player::{UNITYS, shader};
         let input = shader(UNITYS, &[&[]]);
         let pass = unity_pass(&input).unwrap();
         assert!(pass.contains("HLSLPROGRAM"));
@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn shows_combined_gles_source_once_across_tiers() {
-        use crate::d3d11::tests::player::{UNITYS, shader};
+        use crate::shader::api::to_d3d11::tests::player::{UNITYS, shader};
         let input = shader(UNITYS, &[&[]]);
         let listing = debug_pass(&input);
         assert_eq!(listing.matches("#ifdef VERTEX").count(), 1);
