@@ -12,6 +12,4 @@ workspace = true
 [dependencies]
 bundle-fairy-core.workspace = true
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
-
-[dev-dependencies]
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "encoder"] }

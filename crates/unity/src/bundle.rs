@@ -4,7 +4,10 @@ use std::{
     ops::Range,
 };
 
+use std::io::Write as _;
+
 use bundle_fairy_core::{Error, Limits, Result};
+use lzma_rust2::{LzmaOptions, LzmaWriter};
 
 use crate::{lzma, reader::Reader};
 
@@ -16,6 +19,7 @@ mod dense;
 compile_error!("bundle output is only deterministic on 64-bit targets");
 
 const COMPRESSION_MASK: u32 = 0x3f;
+const LZMA: u32 = 1;
 const LZ4: u32 = 2;
 
 // Header flags.
@@ -31,6 +35,8 @@ const LZ4_BLOCK: usize = 128 << 10;
 /// Unity stores uncompressed data as one block unless its size needs 64 bits.
 const STREAMED_BLOCK: usize = u32::MAX as usize;
 
+const LZMA_DICTIONARY: u32 = 512 << 10;
+
 /// How [`Bundle::write`] stores a bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compression {
@@ -38,6 +44,9 @@ pub enum Compression {
     Lz4,
     /// The same UnityFS block format, with an extra search for shorter encodings.
     Lz4Dense,
+    /// One stream over everything, as Unity's default. Much smaller, but slow to
+    /// write and for the game to load.
+    Lzma,
 }
 
 /// The pieces of a replacement file in order. Unchanged payloads can
@@ -295,6 +304,7 @@ impl Bundle {
         let (blocks, mut data) = match compression {
             Compression::None => store(&contents)?,
             Compression::Lz4 | Compression::Lz4Dense => compress(&contents, compression)?,
+            Compression::Lzma => compress_lzma(&contents)?,
         };
 
         let mut info = vec![0; 16]; // Data hash, zero as in Unity's own output.
@@ -316,7 +326,7 @@ impl Bundle {
         let unpacked_info = size_u32("block info", info.len())?;
         let (info, info_compression) = match compression {
             Compression::None => (info, 0),
-            Compression::Lz4 | Compression::Lz4Dense => pack_lz4(info),
+            Compression::Lz4 | Compression::Lz4Dense | Compression::Lzma => pack_lz4(info),
         };
 
         let mut out = Vec::new();
@@ -425,6 +435,30 @@ fn store(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
         })
         .collect::<Result<_>>()?;
     Ok((blocks, data))
+}
+
+/// Packs the joined files as one LZMA block: properties, dictionary size, then
+/// the stream, with Unity's settings.
+fn compress_lzma(contents: &[&[u8]]) -> Result<(Vec<Block>, Vec<u8>)> {
+    let failed = |error: std::io::Error| Error::Malformed(format!("LZMA block: {error}"));
+    let total: usize = contents.iter().map(|file| file.len()).sum();
+    let unpacked = size_u32("LZMA block", total)?;
+    let mut options = LzmaOptions::with_preset(6);
+    (options.lc, options.lp, options.pb) = (3, 0, 2);
+    options.dict_size = LZMA_DICTIONARY;
+    let mut data = vec![0x5d]; // lc, lp and pb in one byte.
+    data.extend(LZMA_DICTIONARY.to_le_bytes());
+    let mut writer = LzmaWriter::new_no_header(data, &options, false).map_err(failed)?;
+    for part in contents {
+        writer.write_all(part).map_err(failed)?;
+    }
+    let data = writer.finish().map_err(failed)?;
+    let block = Block {
+        unpacked,
+        packed: size_u32("LZMA block", data.len())?,
+        flags: STREAMED | LZMA,
+    };
+    Ok((vec![block], data))
 }
 
 /// Compresses fixed-size chunks of the joined files, which chunks may span.
@@ -693,7 +727,12 @@ mod tests {
     }
 
     fn assert_round_trip(bundle: &Bundle) {
-        for compression in [Compression::None, Compression::Lz4, Compression::Lz4Dense] {
+        for compression in [
+            Compression::None,
+            Compression::Lz4,
+            Compression::Lz4Dense,
+            Compression::Lzma,
+        ] {
             let written = bundle.write(compression).unwrap();
             assert_eq!(written, bundle.write(compression).unwrap());
             let parsed = parse(&written).unwrap();
@@ -835,7 +874,12 @@ mod tests {
     #[test]
     fn pieces_and_contiguous_files_produce_identical_bundles() {
         let data = noise(2 * LZ4_BLOCK + 17);
-        for compression in [Compression::None, Compression::Lz4, Compression::Lz4Dense] {
+        for compression in [
+            Compression::None,
+            Compression::Lz4,
+            Compression::Lz4Dense,
+            Compression::Lzma,
+        ] {
             let original = sample(8, PADDED | INFO_AT_END, &[b"prefix", &data, b"old", b"end"]);
             let input = original.write(compression).unwrap();
             let bundle = parse(&input).unwrap();
