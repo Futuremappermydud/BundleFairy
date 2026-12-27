@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
+use bundle_fairy_core::{Error, Limits, ReportEntry, Result};
 use bundle_fairy_shader::urp::{BuiltInInput, ConstantOverride, stereo_view_row, to_built_in};
 use bundle_fairy_unity::{
     ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
@@ -16,14 +16,14 @@ use bundle_fairy_unity::{
 };
 
 use super::{
-    D3D11, GLES3, GRAB_PASS, GRAB_TEXTURE, LIGHT_MODE, OPAQUE_TEXTURE, RENDER_PIPELINE,
-    SHADOW_CASTER, STEREO_GLOBALS, STEREO_GLOBALS_SIZE, STEREO_VIEW_BUFFER, ShaderOutcome,
-    UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, only, rename::Renames, set_tag_ci,
-    tag_value, tag_value_ci, used_entries,
+    GRAB_TEXTURE, LIGHT_MODE, OPAQUE_TEXTURE, RENDER_PIPELINE, SHADOW_CASTER, STEREO_VIEW_BUFFER,
+    ShaderOutcome, UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, convert_each, only,
+    rename::Renames, set_tag_ci, tag_value, tag_value_ci, used_entries,
 };
 use crate::shader::object::{
-    Blob, GLES3_PROGRAMS, Names, PlayerBlob, SHADER_CLASS, STAGES, array_mut, blob_index,
-    in_shader, integer, keep_programs, set_integer, set_platform, split, stage_variants, unsigned,
+    Blob, D3D11, GLES3, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES,
+    STEREO_GLOBALS, STEREO_GLOBALS_SIZE, array_mut, blob_index, integer, keep_programs,
+    set_integer, set_platform, split, stage_variants, unsigned,
 };
 
 const FORWARD_BASE: &str = "FORWARDBASE";
@@ -31,43 +31,39 @@ const FORWARD_BASE: &str = "FORWARDBASE";
 /// Rewrites every URP-only `Shader` object in `file` for the built-in render
 /// pipeline. Shaders that already contain a built-in SubShader are left alone.
 /// Returns `true` if at least one shader changed.
-pub fn convert_to_built_in(
+pub fn convert_shaders(
     file: &mut SerializedFile,
     api: u64,
     limits: &Limits,
     report: &mut Vec<ReportEntry>,
 ) -> Result<bool> {
-    let mut changed = false;
-    let objects: Vec<_> = file.objects.iter().map(|object| object.path_id).collect();
-    for path_id in objects {
-        let Some(object) = file.object(path_id) else {
-            continue;
-        };
+    convert_each(file, api, limits, report, convert_shader)
+}
+
+/// Refuses shaders that the built-in pipeline cannot draw. It skips each
+/// SubShader made for another pipeline, so one of its own has to be there.
+pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
+    for object in &file.objects {
         if file.object_type(object)?.class_id != SHADER_CLASS {
             continue;
         }
-        let mut shader = file.read_object(object, limits)?;
-        let name = shader
-            .field("m_ParsedForm")?
-            .field("m_Name")?
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        match convert_shader(&mut shader, api, limits).map_err(|e| in_shader(&name, e))? {
-            ShaderOutcome::Unchanged => {}
-            ShaderOutcome::Converted(note) => {
-                file.replace_object(path_id, &shader)?;
-                report.push(ReportEntry {
-                    kind: "shader".into(),
-                    name,
-                    fidelity: Fidelity::Translated,
-                    note: Some(note),
-                });
-                changed = true;
+        let shader = file.read_fields(object, limits, |field| field == "m_ParsedForm")?;
+        let form = shader.field("m_ParsedForm")?;
+        let mut other = None;
+        for sub in form.field("m_SubShaders")?.as_array().unwrap_or_default() {
+            other = tag_value(sub.field("m_Tags")?, RENDER_PIPELINE);
+            if other.is_none() {
+                break;
             }
         }
+        if let Some(pipeline) = other {
+            let name = form.field("m_Name")?.as_str().unwrap_or_default();
+            return Err(Error::Unsupported(format!(
+                "shader {name}: translating it from {pipeline} to the built-in pipeline"
+            )));
+        }
     }
-    Ok(changed)
+    Ok(())
 }
 
 #[derive(Default)]

@@ -140,7 +140,8 @@ pub(super) fn convert_program_to_sp(
         .bindings
         .iter()
         .find(|binding| {
-            binding.name == GLOBALS && matches!(binding.kind, ShaderBindingKind::ConstantBuffer(_))
+            binding.name == STEREO_GLOBALS
+                && matches!(binding.kind, ShaderBindingKind::ConstantBuffer(_))
         })
         .map(|binding| unsigned(binding.register))
         .transpose()?;
@@ -204,7 +205,7 @@ pub(super) fn convert_program_to_sp(
         (
             output.added_globals,
             ConstantBufferInfo {
-                name: GLOBALS.into(),
+                name: STEREO_GLOBALS.into(),
                 size: (stereo::GLOBALS_ROWS * 16) as i32,
                 parameters: vec![scale_parameter()],
                 structs: Vec::new(),
@@ -234,7 +235,7 @@ pub(super) fn convert_program_to_sp(
         let globals = program
             .buffers
             .iter_mut()
-            .find(|buffer| buffer.name == GLOBALS)
+            .find(|buffer| buffer.name == STEREO_GLOBALS)
             .ok_or_else(|| Error::Malformed("missing stereo globals layout".into()))?;
         globals.size = globals.size.max((stereo::GLOBALS_ROWS * 16) as i32);
         if !globals
@@ -276,15 +277,6 @@ pub(super) fn scale_parameter() -> ShaderParameter {
     }
 }
 
-fn fields(items: Vec<(&str, Value)>) -> Value {
-    Value::Struct(
-        items
-            .into_iter()
-            .map(|(name, value)| (name.into(), value))
-            .collect(),
-    )
-}
-
 fn vector(parameter: &ShaderParameter, names: &mut Names) -> Result<Value> {
     Ok(fields(vec![
         ("m_NameIndex", Value::I32(names.index(&parameter.name)?)),
@@ -305,7 +297,7 @@ impl ReverseEdit {
         }
         let buffers = array_mut(parsed.field_mut("m_ConstantBuffers")?)?;
         if self.extended_globals {
-            let globals = names.index(GLOBALS)?;
+            let globals = names.index(STEREO_GLOBALS)?;
             let buffer = buffers
                 .iter_mut()
                 .find(|buffer| integer(buffer, "m_NameIndex").ok() == Some(globals.into()))

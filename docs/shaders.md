@@ -147,7 +147,7 @@ names come only from its own metadata.
 
 SP shaders pick the eye from a per-draw constant and squeeze both eyes into one
 wide target. SPI takes the eye from the instance id and writes it as the output slice.
-`crates/shader/src/stereo.rs` rewrites the bytecode, and `crates/engine/src/stereo.rs`
+`crates/shader/src/stereo.rs` rewrites the bytecode, and `crates/engine/src/shader/stereo.rs`
 keeps Unity's metadata in step. The result has the shape of the SPI variants that Unity
 2021.3 compiled in the corpus: Shader Model 4.0, `SV_RenderTargetArrayIndex` written by
 the vertex shader, and feature bit 0x2000 in `SFI0`.
@@ -186,7 +186,7 @@ on something else as the instance id. The corpus has none of these.
 
 `pc-birp-sp` reverses the rewrite for PC bundles whose shaders lack `UNITY_SINGLE_PASS_STEREO`
 variants (including Unity 2021.3 and 6000.0 player blobs). `crates/shader/src/stereo/single_pass.rs`
-rewrites the bytecode, and `crates/engine/src/stereo/` updates the metadata and keywords.
+rewrites the bytecode, and `crates/engine/src/shader/stereo/` updates the metadata and keywords.
 
 - `SV_InstanceID` eye reads become `UnityStereoEyeIndex`, including `and dst, id, 1`,
   `ishl dst, id, k; and dst, dst, 1 << k`, and `bfi dst, 1, k, id, 0`. `id >> 1` becomes `id`.
@@ -209,8 +209,8 @@ instance id. So are geometry shaders with several output streams or instances of
 ### D3D11 to GLSL ES
 
 `ir/lower.rs` turns programs into the IR, `ir/multiview.rs` holds the
-passes for Quest, and `glsl.rs` writes all stages as one program. `crates/engine/src/multiview.rs`
-picks the variants and writes Unity's metadata. The result has the shape of what Unity
+passes for Quest, and `glsl.rs` writes all stages as one program.
+`crates/engine/src/shader/api/to_gles3.rs` picks the variants and writes Unity's metadata. The result has the shape of what Unity
 2019.3 compiled for the Quest half of each pair:
 
 - `platforms` is 9, and program types are 4 (GLES3) and 3 (GLES3.1, from Shader Model 5).
@@ -350,7 +350,7 @@ Where Direct3D and GLSL differ:
 
 ### Quest to PC
 
-`crates/engine/src/d3d11.rs` makes `pc-birp-sp` and `pc-birp-spi` shaders from Quest ones, by
+`crates/engine/src/shader/api/to_d3d11.rs` makes `pc-birp-sp` and `pc-birp-spi` shaders from Quest ones, by
 way of the parser and `emit/` above, and `data.rs` converts the rest of the bundle. This is
 only for assets without a PC bundle: Quest shaders often have less detail than PC ones, and
 the report says so for each shader. The result has the shape of the PC half of each pair:
@@ -396,8 +396,8 @@ Stages other than vertex and pixel are `Unsupported`.
 
 ### BiRP to URP
 
-`crates/engine/src/urp.rs` rewrites Built-in Render Pipeline shaders for URP (`pc-urp-spi`
-and `quest-urp-multiview`), running *after* stereo/multiview conversion so `GrabPass` screen
+`crates/engine/src/shader/pipeline/to_urp.rs` rewrites Built-in Render Pipeline shaders for URP
+(`pc-urp-spi` and `quest-urp-multiview`), running *after* stereo/multiview conversion so `GrabPass` screen
 textures are already promoted to texture arrays before the `GrabPass` is removed. Its rules
 come from paired BiRP/URP demo bundles built in `harness/urp` (Unity 6000.4.7f1, URP 17.4.0)
 for both D3D11 and GLES3:
@@ -421,8 +421,8 @@ for both D3D11 and GLES3:
 These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
 than two forward passes in one SubShader, and unknown `LightMode` tags.
 
-`crates/engine/src/urp/rename.rs` does the renaming in both directions, and only for programs that
-a kept pass uses. Two old names can become one, such as two grab textures in a pass:
+`crates/engine/src/shader/pipeline/rename.rs` does the renaming in both directions, and only for
+programs that a kept pass uses. Two old names can become one, such as two grab textures in a pass:
 
 - The pass keeps one number for the name, and everything that had the other number gets that one.
 - GLSL refuses a second declaration, and does not link stages that give a uniform another
@@ -434,8 +434,8 @@ a kept pass uses. Two old names can become one, such as two grab textures in a p
 
 ### URP to BiRP
 
-`crates/engine/src/urp/built_in.rs` and `crates/shader/src/urp.rs` reverse the rewrite when a
-shader has no built-in SubShader of its own (every SubShader targets `UniversalPipeline`), running
+`crates/engine/src/shader/pipeline/to_built_in.rs` and `crates/shader/src/urp.rs` reverse the
+rewrite when a shader has no built-in SubShader of its own (every SubShader targets `UniversalPipeline`), running
 *before* stereo/multiview conversion:
 
 - Removes `RenderPipeline = UniversalPipeline` from SubShaders and kept Passes, maps

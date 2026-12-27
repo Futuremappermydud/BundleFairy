@@ -20,8 +20,7 @@ use bundle_fairy_unity::{
     ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, Value,
 };
 
-use super::to_gles3::*;
-use crate::shader::object::*;
+use super::*;
 
 /// Program types for Shader Model 4. Those for 5 are one higher.
 const VERTEX_PROGRAM: i32 = 15;
@@ -31,14 +30,6 @@ const TIER: i64 = 3;
 /// The bits of the vertex and pixel stages in a pass's `m_ProgramMask`.
 const BOTH_STAGES: i64 = 2 | 4;
 const PREFIX_VERSION: u8 = 1;
-
-/// Matrices whose depth and height Unity adapts to the graphics API.
-const PROJECTIONS: [&str; 4] = [
-    "glstate_matrix_projection",
-    "unity_MatrixVP",
-    "unity_StereoMatrixP",
-    "unity_StereoMatrixVP",
-];
 
 /// Converts every GLES3 shader in `file`.
 pub fn convert_shaders(
@@ -106,7 +97,7 @@ fn convert_shader(
         }
     }
     // Unity often adds Vulkan programs, which are left out.
-    let source = Blob::read_among(shader, GLES3.into(), limits)?;
+    let source = Blob::read_among(shader, GLES3, limits)?;
     let form = shader.field_mut("m_ParsedForm")?;
     let player = match form.get("m_KeywordNames") {
         Some(_) => {
@@ -457,13 +448,6 @@ impl Output<'_> {
         self.known.insert(bytes, self.programs.len() - 1);
         Ok(self.programs.len() - 1)
     }
-}
-
-fn small(value: i32) -> Result<Value> {
-    let value = i8::try_from(value);
-    Ok(Value::I8(value.map_err(|_| {
-        Error::Unsupported("large value in shader metadata".into())
-    })?))
 }
 
 /// What a variant needs from the GPU, without what multiview adds. The variant

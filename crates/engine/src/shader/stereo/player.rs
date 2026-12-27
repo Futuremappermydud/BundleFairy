@@ -317,7 +317,7 @@ fn patch_parameters(
                 delta.buffers.remove(index);
             }
             (index, Some(updated))
-                if buffer.name == GLOBALS
+                if buffer.name == STEREO_GLOBALS
                     && updated.structs == buffer.structs
                     && updated.parameters.starts_with(&buffer.parameters) =>
             {

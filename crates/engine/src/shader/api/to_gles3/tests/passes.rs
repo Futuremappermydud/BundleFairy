@@ -363,7 +363,7 @@ struct Found {
 fn converted(mut shader: Value, stage: &str) -> (i64, Vec<Found>) {
     let limits = Limits::default();
     convert_shader(&mut shader, &limits).unwrap();
-    let blob = Blob::read_player(&shader, GLES3.into(), &limits).unwrap();
+    let blob = Blob::read_player(&shader, GLES3, &limits).unwrap();
     let form = shader.field("m_ParsedForm").unwrap();
     let pass = passes(form).unwrap()[0];
     let variants = stage_variants(pass, stage).unwrap();

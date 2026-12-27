@@ -1,10 +1,10 @@
 use super::Listing;
 use crate::{
     Error, Limits, Result,
-    shader::api::to_gles3::{GLES3, stage_input},
+    shader::api::stage_input,
     shader::object::{
-        Blob, D3D11, D3D11_PROGRAMS, GLES3_PROGRAMS, PlayerBlob, StageVariant, blob_index, integer,
-        split,
+        Blob, D3D11, D3D11_PROGRAMS, GLES3, GLES3_PROGRAMS, PlayerBlob, StageVariant, blob_index,
+        integer, split,
     },
 };
 use bundle_fairy_shader::{dxbc, glsl, ir, sm5::Program};
@@ -47,7 +47,7 @@ impl<'a> Programs<'a> {
         let api = if D3D11_PROGRAMS.contains(&kind) {
             D3D11
         } else if GLES3_PROGRAMS.contains(&kind) {
-            u64::from(GLES3)
+            GLES3
         } else {
             return writeln!(out, "            // No decoder for GPU type {kind}");
         };

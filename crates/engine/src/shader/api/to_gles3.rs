@@ -8,20 +8,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 
 use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
 use bundle_fairy_shader::{
-    glsl::{self, Linked, Options, STEREO_MATRICES},
-    ir::{
-        self, BufferLayout, CameraNames, MemberLayout, Scalar, StageInput, TextureShape, Uniform,
-    },
+    glsl::{self, Options},
+    ir::{self, CameraNames, TextureShape},
 };
 use bundle_fairy_unity::{
-    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
-    ShaderParameter, ShaderParameters, ShaderProgram, ShaderPrograms, StructParameter, Value,
+    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderEntry, ShaderParameters,
+    ShaderProgram, ShaderPrograms, Value,
 };
 
-use crate::shader::object::*;
+use super::*;
 
-/// Unity's number for GLES3 among graphics APIs.
-pub const GLES3: u32 = 9;
+mod links;
+mod metadata;
+
+use links::*;
+use metadata::describe;
+
 /// Program types.
 /// GLES 3.1 with the Android extension pack, which has geometry shaders.
 const GLES31_EXTENDED_PROGRAM: i32 = 2;
@@ -29,31 +31,13 @@ const GLES31_PROGRAM: i32 = 3;
 const GLES3_PROGRAM: i32 = 4;
 const SM5_PROGRAMS: [i32; 2] = [16, 18];
 
-/// Shadows from a screen-sized image, which Unity does not make on Android. The
-/// same keyword there means reading the light's own shadow map.
-pub const SCREEN_SHADOWS: &str = "SHADOWS_SCREEN";
-pub const MULTIVIEW: &str = "STEREO_MULTIVIEW_ON";
-/// What Unity adds to a variant's `m_ShaderRequirements` for multiview.
-pub const MULTIVIEW_REQUIREMENTS: i64 = 0xfeb;
 /// Unity stores every Android variant once for each of its hardware tiers.
 const TIERS: i64 = 3;
 
-/// The most programs for one pass. The largest in the corpus has 64.
-const MAX_LINKS: usize = 1 << 12;
-/// The most comparisons to find them. That pass needs 200,000.
-const MAX_COMPARISONS: usize = 1 << 24;
-
 const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, so displacement between vertices and patch culling are lost";
 const GEOMETRY_NOTE: &str = "it has a geometry shader, which has not been checked on Quest";
-/// The hull/domain bits of the pass mask and requirements word.
+/// The bits of the hull and domain stages in a pass's `m_ProgramMask`.
 const PATCH_PROGRAMS: i64 = 0x30;
-const PATCH_REQUIREMENTS: i64 = 0x30000;
-
-const LOOSE: &str = "$Globals";
-const STEREO_GLOBALS: &str = "UnityStereoGlobals";
-const STEREO_GLOBALS_SIZE: i32 = 1088;
-/// Unity scales screen positions by this, whose sign is that of the platform.
-pub const PROJECTION_PARAMETERS: &str = "_ProjectionParams";
 
 /// Single-eye matrices and their names in stereo.
 const CAMERA_MATRICES: [(&str, &str); 8] = [
@@ -74,14 +58,6 @@ const CAMERA: CameraNames = CameraNames {
     position: "_WorldSpaceCameraPos",
     eye: "unity_StereoEyeIndex",
 };
-/// Matrices whose depth Unity adapts to the graphics API. The
-/// `unity_CameraProjection` pair always follows OpenGL.
-pub(crate) const PROJECTIONS: [&str; 4] = [
-    "glstate_matrix_projection",
-    "unity_MatrixVP",
-    "unity_StereoMatrixP",
-    "unity_StereoMatrixVP",
-];
 /// The camera position of each eye, and what moves screen positions into the
 /// half of an eye. Programs for single-pass stereo use these.
 const SINGLE_PASS_VALUES: (&str, &str) =
@@ -136,7 +112,7 @@ pub fn check_shaders(file: &SerializedFile, limits: &Limits) -> Result<()> {
     for object in &file.objects {
         if file.object_type(object)?.class_id == SHADER_CLASS {
             let shader = file.read_object(object, limits)?;
-            Blob::read_player(&shader, GLES3.into(), limits)?;
+            Blob::read_player(&shader, GLES3, limits)?;
         }
     }
     Ok(())
@@ -200,24 +176,8 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
         programs,
         segmented,
     };
-    blob.write_only(shader, GLES3)?;
+    blob.write_only(shader, GLES3 as u32)?;
     Ok(notes)
-}
-
-/// One variant of a stage in the parsed form.
-#[derive(Clone)]
-pub struct Variant {
-    /// Sorted, with local ones included.
-    pub keywords: Vec<String>,
-    pub program: ShaderProgram,
-    pub parsed: Value,
-    pub group: usize,
-}
-
-impl Variant {
-    pub fn words(&self) -> &[String] {
-        &self.keywords
-    }
 }
 
 /// Which variants of a pass become the Quest ones.
@@ -693,104 +653,6 @@ enum Translated {
     Pipeline(Box<ir::Pipeline>),
 }
 
-/// The variants of a stage, for either generation of the format.
-#[derive(Default)]
-pub struct Records {
-    pub legacy: Vec<Value>,
-    /// The group, the record, and the entries of its program and parameters.
-    pub player: Vec<(usize, Value, usize, usize)>,
-}
-
-impl Records {
-    pub fn write(self, stage: &mut Value, tessellated: bool) -> Result<()> {
-        let mut legacy = self.legacy;
-        if tessellated {
-            for record in &mut legacy {
-                drop_patch_requirements(record)?;
-            }
-        }
-        *stage.field_mut("m_SubPrograms")? = Value::Array(legacy);
-        if self.player.is_empty() {
-            return Ok(());
-        }
-        // Unity leaves out the groups of a stage that has no variants.
-        let known = array_mut(stage.field_mut("m_PlayerSubPrograms")?)?.len();
-        let used = self
-            .player
-            .iter()
-            .map(|(group, ..)| group.saturating_add(1));
-        let count = used.fold(known, usize::max);
-        let (mut records, mut indices) = (vec![Vec::new(); count], vec![Vec::new(); count]);
-        for (group, mut record, index, params) in self.player {
-            if tessellated {
-                drop_patch_requirements(&mut record)?;
-            }
-            set_integer(record.field_mut("m_BlobIndex")?, index as i64)?;
-            records
-                .get_mut(group)
-                .ok_or_else(|| Error::Malformed("shader player group".into()))?
-                .push(record);
-            let params = u32::try_from(params)
-                .map_err(|_| Error::Unsupported("too many shader entries".into()))?;
-            indices
-                .get_mut(group)
-                .ok_or_else(|| Error::Malformed("shader player group".into()))?
-                .push(Value::U32(params));
-        }
-        *stage.field_mut("m_PlayerSubPrograms")? =
-            Value::Array(records.into_iter().map(Value::Array).collect());
-        *stage.field_mut("m_ParameterBlobIndices")? =
-            Value::Array(indices.into_iter().map(Value::Array).collect());
-        // All generated bindings are variant-specific, including loose uniforms.
-        clear_common(stage)
-    }
-}
-
-/// Empties a stage whose code is in the vertex programs.
-pub fn clear_stage(stage: &mut Value) -> Result<()> {
-    for field in [
-        "m_SubPrograms",
-        "m_PlayerSubPrograms",
-        "m_ParameterBlobIndices",
-    ] {
-        if let Some(array) = stage.get_mut(field) {
-            array_mut(array)?.clear();
-        }
-    }
-    match stage.get("m_CommonParameters") {
-        Some(_) => clear_common(stage),
-        None => Ok(()),
-    }
-}
-
-/// Removes what all variants of a stage share. It uses the pass's old names.
-fn clear_common(stage: &mut Value) -> Result<()> {
-    let common = stage.field_mut("m_CommonParameters")?;
-    for field in [
-        "m_VectorParams",
-        "m_MatrixParams",
-        "m_TextureParams",
-        "m_BufferParams",
-        "m_ConstantBuffers",
-        "m_ConstantBufferBindings",
-        "m_UAVParams",
-        "m_Samplers",
-    ] {
-        array_mut(common.field_mut(field)?)?.clear();
-    }
-    Ok(())
-}
-
-fn drop_patch_requirements(record: &mut Value) -> Result<()> {
-    if let Some(value) = record.get_mut("m_ShaderRequirements") {
-        set_integer(
-            value,
-            value.as_i64().unwrap_or_default() & !PATCH_REQUIREMENTS,
-        )?;
-    }
-    Ok(())
-}
-
 fn gles_kind(program: &ShaderProgram) -> i32 {
     if SM5_PROGRAMS.contains(&program.kind) {
         GLES31_PROGRAM
@@ -847,7 +709,6 @@ fn set_multiview(program: &mut ShaderProgram, multiview: bool) {
     }
 }
 
-/// Repeats a record for each hardware tier.
 /// Accounts for the copies of a record before they are made. A small file can
 /// make many programs repeat a long one.
 fn charge(size: &mut u64, record: &Value, limits: &Limits) -> Result<()> {
@@ -867,6 +728,7 @@ fn charge(size: &mut u64, record: &Value, limits: &Limits) -> Result<()> {
     limits.check_unpacked(*size)
 }
 
+/// Repeats a record for each hardware tier.
 fn push_tiers(records: &mut Vec<Value>, record: Value, index: usize) -> Result<()> {
     for tier in 0..TIERS {
         let mut record = record.clone();
@@ -877,684 +739,13 @@ fn push_tiers(records: &mut Vec<Value>, record: Value, index: usize) -> Result<(
     Ok(())
 }
 
-pub fn names_by_index(pass: &Value) -> Result<BTreeMap<i64, String>> {
-    let names = pass.field("m_NameIndices")?.as_map().unwrap_or_default();
-    names
-        .iter()
-        .map(|(name, index)| Some((index.as_i64()?, name.as_str()?.to_owned())))
-        .collect::<Option<_>>()
-        .ok_or_else(|| Error::Malformed("shader name table".into()))
-}
-
-/// The variant itself, or the one like it without shadows from the main light.
-fn shadowless<'a>(variant: &'a Variant, variants: &'a [Variant]) -> Result<&'a Variant> {
-    match variant.keywords.iter().any(|word| word == SCREEN_SHADOWS) {
-        true => without_shadows(variant, variants),
-        false => Ok(variant),
-    }
-}
-
-/// The variant that differs only in not having shadows from the main light.
-pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<&'a Variant> {
-    let wanted = || {
-        vertex
-            .keywords
-            .iter()
-            .filter(|word| *word != SCREEN_SHADOWS)
-    };
-    let mut candidates = vertices.iter();
-    candidates
-        .find(|variant| variant.keywords.iter().eq(wanted()))
-        .ok_or_else(|| Error::Unsupported("a shader that always has screen shadows".into()))
-}
-
-/// One program for Quest, which holds both stages.
-struct Link<'a, T> {
-    vertex: &'a T,
-    fragment: &'a T,
-    /// The variant that Direct3D would use, which may have screen shadows.
-    donor: &'a T,
-}
-
-impl<'a, T> Link<'a, T> {
-    /// The keywords of `donor` that the vertex variant lacks.
-    fn extra(&self, words: fn(&T) -> &[String]) -> Vec<&'a str> {
-        let known: BTreeSet<_> = words(self.vertex).iter().collect();
-        let extra = words(self.donor).iter().filter(|w| !known.contains(w));
-        extra.map(String::as_str).collect()
-    }
-}
-
-/// Pairs the variants of both stages.
-///
-/// Direct3D picks a variant for each stage by itself, so Unity leaves out the
-/// keywords that a stage does not use. A Quest program holds both stages. So, as
-/// Unity does there, this links each two variants that Direct3D would use
-/// together for some keywords.
-fn links<'a, T>(
-    vertices: &'a [T],
-    fragments: &'a [T],
-    words: fn(&T) -> &[String],
-) -> Result<Vec<Link<'a, T>>> {
-    let too_many = || Error::Unsupported("too many shader variants".into());
-    let refuse = |stage, variant| {
-        let keywords = words(variant).join(" ");
-        Error::Unsupported(format!("no {stage} variant for [{keywords}]"))
-    };
-    let pairs = vertices.len().saturating_mul(fragments.len());
-    if pairs.saturating_mul(vertices.len() + fragments.len()) > MAX_COMPARISONS {
-        return Err(too_many());
-    }
-    // If two have the same keywords, the last one counts.
-    let donors: BTreeMap<_, _> = fragments.iter().map(|item| (words(item), item)).collect();
-    let mut lost: BTreeSet<_> = donors.keys().copied().collect();
-    let mut links = Vec::new();
-    for vertex in vertices {
-        // In the order of the keywords that each adds.
-        let mut found = BTreeMap::new();
-        for (&keywords, &donor) in &donors {
-            let both = words(vertex).iter().chain(keywords);
-            let mut both: BTreeSet<_> = both.map(String::as_str).collect();
-            if !is_used(vertex, &both, vertices, words) || !is_used(donor, &both, fragments, words)
-            {
-                continue;
-            }
-            lost.remove(keywords);
-            let fragment = if both.remove(SCREEN_SHADOWS) {
-                matching(&both, fragments, words)?
-            } else {
-                donor
-            };
-            let link = Link {
-                vertex,
-                fragment,
-                donor,
-            };
-            found.insert(link.extra(words), link);
-        }
-        if found.is_empty() {
-            return Err(refuse("fragment", vertex));
-        }
-        links.extend(found.into_values());
-        if links.len() > MAX_LINKS {
-            return Err(too_many());
-        }
-    }
-    match lost.first().and_then(|keywords| donors.get(keywords)) {
-        Some(fragment) => Err(refuse("vertex", fragment)),
-        None => Ok(links),
-    }
-}
-
-/// The geometry variant of each link, out of the vertex, fragment and geometry
-/// variants.
-///
-/// Links are only made for what the vertex and fragment stages tell apart. If a
-/// geometry stage tells more apart, something would be lost.
-fn geometry_variants<'a, T>(
-    links: &[Link<T>],
-    [vertices, fragments, geometries]: [&'a [T]; 3],
-    words: fn(&T) -> &[String],
-) -> Result<Vec<&'a T>> {
-    let all = vertices.len() + fragments.len() + geometries.len();
-    let pairs = links.len().saturating_mul(geometries.len());
-    if pairs.saturating_mul(all) > MAX_COMPARISONS {
-        return Err(Error::Unsupported("too many shader variants".into()));
-    }
-    let find = |link: &Link<T>| {
-        let both = words(link.vertex).iter().chain(words(link.donor));
-        let both: BTreeSet<_> = both.map(String::as_str).collect();
-        let mut found = None;
-        for geometry in geometries {
-            let mut wanted = both.clone();
-            wanted.extend(words(geometry).iter().map(String::as_str));
-            if !is_used(geometry, &wanted, geometries, words)
-                || !is_used(link.vertex, &wanted, vertices, words)
-                || !is_used(link.donor, &wanted, fragments, words)
-            {
-                continue;
-            }
-            if wanted.len() > both.len() {
-                return Err(Error::Unsupported(
-                    "keywords that only geometry programs tell apart".into(),
-                ));
-            }
-            found = Some(geometry);
-        }
-        found.ok_or_else(|| {
-            let keywords: Vec<_> = both.iter().copied().collect();
-            let keywords = keywords.join(" ");
-            Error::Unsupported(format!("no geometry variant for [{keywords}]"))
-        })
-    };
-    links.iter().map(find).collect()
-}
-
-/// Whether Direct3D would use this variant for `wanted`, which has all of its
-/// keywords. That is not clear if another one fits just as well.
-fn is_used<T>(
-    variant: &T,
-    wanted: &BTreeSet<&str>,
-    variants: &[T],
-    words: fn(&T) -> &[String],
-) -> bool {
-    let own = words(variant);
-    variants.iter().map(words).all(|other| {
-        other.len() < own.len()
-            || other == own
-            || !other.iter().all(|word| wanted.contains(word.as_str()))
-    })
-}
-
-/// The keywords that `variants` have and none of `others` do.
-pub fn only_in<'a, T>(
-    variants: &'a [T],
-    others: &[T],
-    words: fn(&T) -> &[String],
-) -> BTreeSet<&'a str> {
-    let known: BTreeSet<_> = others.iter().flat_map(words).collect();
-    let all = variants.iter().flat_map(words);
-    all.filter(|word| !known.contains(word))
-        .map(String::as_str)
-        .collect()
-}
-
-/// Adds the ones of `donor` that are in `extra`.
-fn add_words(words: &mut Vec<String>, donor: &[String], extra: &[&str]) {
-    let added = donor.iter().filter(|word| extra.contains(&word.as_str()));
-    words.extend(added.cloned());
-    words.sort_unstable();
-}
-
-/// Lists the keywords `extra` in a vertex record, as the fragment record `donor`
-/// does.
-fn add_keywords(
-    record: &mut Value,
-    donor: &Value,
-    extra: &[&str],
-    (form, pass): (&Value, &Value),
-) -> Result<()> {
-    let mut words = variant_keywords(form, pass, donor)?.into_iter();
-    for field in keyword_fields(donor) {
-        let donor = donor.field(field)?.as_array().unwrap_or_default();
-        let added = donor.iter().zip(words.by_ref());
-        let added = added.filter(|(_, word)| extra.contains(&word.as_str()));
-        let indices = array_mut(record.field_mut(field)?)?;
-        indices.extend(added.map(|(index, _)| index.clone()));
-        indices.sort_by_key(Value::as_u64);
-    }
-    Ok(())
-}
-
-/// The variant of another stage that Direct3D would use with these keywords.
-/// Some, such as `VERTEXLIGHT_ON`, only exist for vertex programs.
-fn matching<'a, T>(
-    wanted: &BTreeSet<&str>,
-    variants: &'a [T],
-    words: fn(&T) -> &[String],
-) -> Result<&'a T> {
-    variants
-        .iter()
-        .filter(|variant| {
-            let mut keywords = words(variant).iter();
-            keywords.all(|keyword| wanted.contains(keyword.as_str()))
-        })
-        .max_by_key(|variant| words(variant).len())
-        .ok_or_else(|| {
-            let keywords: Vec<_> = wanted.iter().copied().collect();
-            let keywords = keywords.join(" ");
-            Error::Unsupported(format!("no fragment variant for [{keywords}]"))
-        })
-}
-
-/// Reads a program with the names from its metadata.
-pub(crate) fn stage_input(program: &ShaderProgram) -> Result<StageInput<'_>> {
-    let (_, container) = split(program)?;
-    let (mut buffers, mut resources) = (Vec::new(), Vec::new());
-    for binding in &program.bindings {
-        let register = unsigned(binding.register)?;
-        match binding.kind {
-            ShaderBindingKind::Texture { .. } | ShaderBindingKind::Other { kind: 2, .. } => {
-                resources.push((register, binding.name.clone()));
-            }
-            ShaderBindingKind::Other { .. } => {}
-            ShaderBindingKind::ConstantBuffer(_) => {
-                let mut known = program.buffers.iter();
-                let buffer = known
-                    .find(|buffer| buffer.name == binding.name)
-                    .ok_or_else(|| Error::Malformed(format!("no buffer {}", binding.name)))?;
-                buffers.push(layout(buffer, register)?);
-            }
-        }
-    }
-    Ok(StageInput {
-        container,
-        buffers,
-        resources,
-        projections: &PROJECTIONS,
-    })
-}
-
-fn layout(buffer: &ConstantBufferInfo, slot: u32) -> Result<BufferLayout> {
-    let element_rows = match buffer.structs.as_slice() {
-        [] => None,
-        [only] if only.offset == 0 && buffer.parameters.is_empty() && only.size % 16 == 0 => {
-            Some(unsigned(only.size)? / 16)
-        }
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "structures in buffer {}",
-                buffer.name
-            )));
-        }
-    };
-    let members = buffer.parameters.iter().map(|item| {
-        let is_matrix = item.is_matrix != 0;
-        if is_matrix && (item.rows, item.columns) != (4, 4) || !(1..=4).contains(&item.columns) {
-            return Err(Error::Unsupported(format!("the shape of {}", item.name)));
-        }
-        Ok(MemberLayout {
-            name: item.name.clone(),
-            offset: unsigned(item.offset)?,
-            scalar: match item.component {
-                0 => Scalar::Float,
-                // Booleans are stored as integers too.
-                1 | 2 => Scalar::Int,
-                other => {
-                    let name = &item.name;
-                    return Err(Error::Unsupported(format!("type {other} of {name}")));
-                }
-            },
-            columns: item.columns as u8,
-            is_matrix,
-            array_size: unsigned(item.array_size)?,
-        })
-    });
-    Ok(BufferLayout {
-        slot,
-        name: buffer.name.clone(),
-        members: members.collect::<Result<_>>()?,
-        element_rows,
-    })
-}
-
-/// Fills in what a linked program needs bound to it.
-fn describe(
-    program: &mut ShaderProgram,
-    linked: &Linked,
-    sources: &[&ShaderProgram],
-) -> Result<()> {
-    // Unity's order.
-    let first = [&linked.fragment_uniforms, &linked.vertex_uniforms];
-    for uniforms in first.into_iter().chain(&linked.other_uniforms) {
-        if !uniforms.is_empty() {
-            program.buffers.push(loose_uniforms(uniforms)?);
-        }
-    }
-    for (index, texture) in linked.textures.iter().enumerate() {
-        let index = signed(u32::try_from(index).unwrap_or(u32::MAX))?;
-        let dimension = match texture.shape {
-            TextureShape::D2 => TEXTURE_2D,
-            TextureShape::D3 => 3,
-            TextureShape::Cube => 4,
-            TextureShape::D2Array => TEXTURE_2D_ARRAY,
-            TextureShape::CubeArray => 6,
-        };
-        program.bindings.push(ShaderBinding {
-            name: texture.name.clone(),
-            register: index,
-            kind: ShaderBindingKind::Texture {
-                dimension,
-                sampler: index,
-                multisampled: false,
-            },
-        });
-    }
-    for (index, block) in linked.blocks.iter().enumerate() {
-        let info = match block {
-            None => stereo_globals(),
-            Some(block) => {
-                let mut buffers = sources.iter().flat_map(|source| &source.buffers);
-                let source = buffers
-                    .find(|buffer| buffer.name == block.name)
-                    .ok_or_else(|| Error::Malformed(format!("no buffer {}", block.name)))?;
-                instanced(source)?
-            }
-        };
-        program.bindings.push(ShaderBinding {
-            name: info.name.clone(),
-            register: signed(u32::try_from(index).unwrap_or(u32::MAX))?,
-            kind: ShaderBindingKind::ConstantBuffer(0),
-        });
-        program.buffers.push(info);
-    }
-    for (slot, name) in &linked.buffers {
-        program.bindings.push(ShaderBinding {
-            name: name.clone(),
-            register: signed(*slot)?,
-            kind: ShaderBindingKind::Other { kind: 2, value: 0 },
-        });
-    }
-    Ok(())
-}
-
-/// Lays out the uniforms of one stage as Unity does: like a constant buffer,
-/// although OpenGL binds each by name.
-fn loose_uniforms(uniforms: &[Uniform]) -> Result<ConstantBufferInfo> {
-    let too_large = || Error::Unsupported("too many uniforms".into());
-    let (mut parameters, mut end) = (Vec::new(), 0u32);
-    for uniform in uniforms {
-        let columns = u32::from(uniform.columns);
-        let is_list = uniform.is_matrix || uniform.array_size > 0;
-        let (align, size) = if is_list {
-            let rows = if uniform.is_matrix { 4 } else { 1 };
-            let size = uniform.array_size.max(1).checked_mul(16 * rows);
-            (16, size.ok_or_else(too_large)?)
-        } else {
-            let align = match columns {
-                1 => 4,
-                2 => 8,
-                _ => 16,
-            };
-            (align, 4 * columns)
-        };
-        let offset = end.checked_next_multiple_of(align).ok_or_else(too_large)?;
-        end = offset.checked_add(size).ok_or_else(too_large)?;
-        parameters.push(ShaderParameter {
-            name: uniform.name.clone(),
-            component: match uniform.name.as_str() {
-                // Unity's own type for its only integer on Android.
-                "unity_BaseInstanceID" => 5,
-                _ => i32::from(uniform.scalar != Scalar::Float),
-            },
-            rows: if uniform.is_matrix { 4 } else { 1 },
-            columns: columns as i32,
-            is_matrix: uniform.is_matrix.into(),
-            array_size: signed(uniform.array_size)?,
-            offset: signed(offset)?,
-        });
-    }
-    // The parsed form keeps vectors and matrices apart, so the order must not
-    // depend on how they are mixed.
-    parameters.sort_by_key(|parameter| parameter.is_matrix);
-    Ok(ConstantBufferInfo {
-        name: LOOSE.into(),
-        size: signed(end)?,
-        parameters,
-        structs: Vec::new(),
-    })
-}
-
-fn stereo_globals() -> ConstantBufferInfo {
-    let parameter = |name: &str, columns, is_matrix: bool, offset| ShaderParameter {
-        name: name.into(),
-        component: 0,
-        rows: if is_matrix { 4 } else { 1 },
-        columns,
-        is_matrix: is_matrix.into(),
-        array_size: 2,
-        offset,
-    };
-    let mut parameters = vec![
-        parameter("unity_StereoWorldSpaceCameraPos", 3, false, 1024),
-        parameter("unity_StereoScaleOffset", 4, false, 1056),
-    ];
-    let matrices = STEREO_MATRICES.iter().zip((0..).step_by(128));
-    parameters.extend(matrices.map(|(name, offset)| parameter(name, 4, true, offset)));
-    ConstantBufferInfo {
-        name: STEREO_GLOBALS.into(),
-        size: STEREO_GLOBALS_SIZE,
-        parameters,
-        structs: Vec::new(),
-    }
-}
-
-/// A buffer with one structure for each instance. Unity declares two and lets
-/// the player raise that.
-fn instanced(source: &ConstantBufferInfo) -> Result<ConstantBufferInfo> {
-    const DECLARED: i32 = 2;
-    let structs: Vec<StructParameter> = source
-        .structs
-        .iter()
-        .map(|item| StructParameter {
-            array_size: DECLARED,
-            ..item.clone()
-        })
-        .collect();
-    let size = structs.iter().try_fold(0i32, |size, item| {
-        size.checked_add(item.size.checked_mul(DECLARED)?)
-    });
-    Ok(ConstantBufferInfo {
-        name: source.name.clone(),
-        size: size.ok_or_else(|| Error::Unsupported("large instance buffer".into()))?,
-        parameters: Vec::new(),
-        structs,
-    })
-}
-
 // The parsed form
-
-pub fn fields(fields: Vec<(&str, Value)>) -> Value {
-    let fields = fields.into_iter();
-    Value::Struct(fields.map(|(name, value)| (name.into(), value)).collect())
-}
-
-fn small(value: i32) -> Result<Value> {
-    let value = i8::try_from(value);
-    Ok(Value::I8(value.map_err(|_| {
-        Error::Unsupported("large value in shader metadata".into())
-    })?))
-}
-
-fn parameter_record(item: &ShaderParameter, names: &mut Names) -> Result<Value> {
-    let is_matrix = item.is_matrix != 0;
-    let (count, value) = if is_matrix {
-        ("m_RowCount", item.rows)
-    } else {
-        ("m_Dim", item.columns)
-    };
-    Ok(fields(vec![
-        ("m_NameIndex", Value::I32(names.index(&item.name)?)),
-        ("m_Index", Value::I32(item.offset)),
-        ("m_ArraySize", Value::I32(item.array_size)),
-        ("m_Type", small(item.component)?),
-        (count, small(value)?),
-    ]))
-}
-
-fn parameter_records(
-    items: &[ShaderParameter],
-    matrices: bool,
-    names: &mut Names,
-) -> Result<Value> {
-    let items = items
-        .iter()
-        .filter(|item| (item.is_matrix != 0) == matrices);
-    let records = items.map(|item| parameter_record(item, names));
-    Ok(Value::Array(records.collect::<Result<_>>()?))
-}
-
-/// Describes `program` as a `SerializedSubProgram`. The original record gives
-/// the fields that this Unity version has. The blob index and hardware tier are
-/// left for the caller.
-pub fn record(
-    original: &Value,
-    program: &ShaderProgram,
-    names: &mut Names,
-    old_names: &BTreeMap<i64, String>,
-) -> Result<Value> {
-    let mut record = original.clone();
-    let multiview = program.has_keyword(MULTIVIEW);
-    for field in keyword_fields(original) {
-        let is_global = *field != LOCAL_KEYWORDS;
-        let mut indices = Vec::new();
-        for index in original.field(field)?.as_array().unwrap_or_default() {
-            let name = index.as_i64().and_then(|index| old_names.get(&index));
-            let name = name.ok_or_else(|| Error::Malformed("unknown shader keyword".into()))?;
-            indices.push(names.index(name)?);
-        }
-        if multiview && is_global {
-            indices.push(names.index(MULTIVIEW)?);
-        }
-        let indices = indices.into_iter().map(|index| {
-            let index = u16::try_from(index);
-            index.map(Value::U16)
-        });
-        let indices: std::result::Result<_, _> = indices.collect();
-        *record.field_mut(field)? =
-            Value::Array(indices.map_err(|_| Error::Unsupported("too many shader names".into()))?);
-    }
-    *record.field_mut("m_Channels")? = fields(vec![
-        ("m_Channels", Value::Array(Vec::new())),
-        ("m_SourceMap", Value::I32(program.source_map)),
-    ]);
-    set_integer(record.field_mut("m_GpuProgramType")?, program.kind.into())?;
-
-    let (mut textures, mut structured, mut bindings) = (Vec::new(), Vec::new(), Vec::new());
-    for binding in &program.bindings {
-        let name = ("m_NameIndex", Value::I32(names.index(&binding.name)?));
-        let index = ("m_Index", Value::I32(binding.register));
-        match binding.kind {
-            ShaderBindingKind::Texture {
-                dimension,
-                sampler,
-                multisampled,
-            } => textures.push(fields(vec![
-                name,
-                index,
-                ("m_SamplerIndex", Value::I32(sampler)),
-                ("m_MultiSampled", Value::Bool(multisampled)),
-                ("m_Dim", small(dimension)?),
-            ])),
-            ShaderBindingKind::ConstantBuffer(_) => bindings.push(fields(vec![name, index])),
-            ShaderBindingKind::Other { .. } => structured.push(fields(vec![name, index])),
-        }
-    }
-    let mut buffers = Vec::new();
-    // The first has no name and is only in the compiled copy.
-    for buffer in program
-        .buffers
-        .iter()
-        .filter(|buffer| !buffer.name.is_empty())
-    {
-        let mut structs = Vec::new();
-        for item in &buffer.structs {
-            structs.push(fields(vec![
-                ("m_NameIndex", Value::I32(names.index(&item.name)?)),
-                ("m_Index", Value::I32(item.offset)),
-                ("m_ArraySize", Value::I32(item.array_size)),
-                ("m_StructSize", Value::I32(item.size)),
-                (
-                    "m_VectorMembers",
-                    parameter_records(&item.members, false, names)?,
-                ),
-                (
-                    "m_MatrixMembers",
-                    parameter_records(&item.members, true, names)?,
-                ),
-            ]));
-        }
-        buffers.push(fields(vec![
-            ("m_NameIndex", Value::I32(names.index(&buffer.name)?)),
-            (
-                "m_MatrixParams",
-                parameter_records(&buffer.parameters, true, names)?,
-            ),
-            (
-                "m_VectorParams",
-                parameter_records(&buffer.parameters, false, names)?,
-            ),
-            ("m_StructParams", Value::Array(structs)),
-            ("m_Size", Value::I32(buffer.size)),
-        ]));
-    }
-    for (field, values) in [
-        ("m_VectorParams", Vec::new()),
-        ("m_MatrixParams", Vec::new()),
-        ("m_TextureParams", textures),
-        ("m_BufferParams", structured),
-        ("m_ConstantBuffers", buffers),
-        ("m_ConstantBufferBindings", bindings),
-        ("m_UAVParams", Vec::new()),
-        ("m_Samplers", Vec::new()),
-    ] {
-        *record.field_mut(field)? = Value::Array(values);
-    }
-    if multiview && let Some(requirements) = record.get_mut("m_ShaderRequirements") {
-        let old = requirements.as_i64().unwrap_or(0);
-        set_integer(requirements, old | MULTIVIEW_REQUIREMENTS)?;
-    }
-    Ok(record)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     mod passes;
-
-    /// Links variants given as keywords, and shows each program as
-    /// `vertex+extra>fragment`.
-    fn linked(vertices: &[&str], fragments: &[&str]) -> Result<Vec<String>> {
-        let variants = |list: &[&str]| -> Vec<Vec<String>> {
-            let words = |text: &&str| text.split_whitespace().map(str::to_owned).collect();
-            list.iter().map(words).collect()
-        };
-        let (vertices, fragments) = (variants(vertices), variants(fragments));
-        let links = links(&vertices, &fragments, Vec::as_slice)?;
-        let show = |link: &Link<Vec<String>>| {
-            let (vertex, fragment) = (link.vertex.join(" "), link.fragment.join(" "));
-            format!(
-                "{vertex}+{}>{fragment}",
-                link.extra(Vec::as_slice).join(" ")
-            )
-        };
-        Ok(links.iter().map(show).collect())
-    }
-
-    #[test]
-    fn links_each_vertex_variant_with_its_fragment_variant() {
-        let links = linked(&["", "A", "A V", "V"], &["", "A"]).unwrap();
-        assert_eq!(links, ["+>", "A+>A", "A V+>A", "V+>"]);
-        let error = linked(&["A", "B"], &["A"]).unwrap_err().to_string();
-        assert!(error.contains("no fragment variant for [B]"), "{error}");
-    }
-
-    /// Unity gives Quest a program for each of these too. On PC it leaves the
-    /// keyword out of the vertex stage, as in `Particles/Standard Unlit`.
-    #[test]
-    fn links_keywords_that_only_the_fragment_stage_has() {
-        let links = linked(&["", "A"], &["", "F", "A", "A F"]).unwrap();
-        assert_eq!(links, ["+>", "+F>F", "A+>A", "A+F>A F"]);
-        // One of the two is always on.
-        assert_eq!(linked(&[""], &["F", "G"]).unwrap(), ["+F>F", "+G>G"]);
-        // `F` does nothing without `A`, so it needs no program there.
-        let links = linked(&["", "A"], &["", "A F"]).unwrap();
-        assert_eq!(links, ["+>", "A+>", "A+F>A F"]);
-    }
-
-    #[test]
-    fn no_fragment_variant_is_lost() {
-        // The vertex stage only tells `A` and `B` apart from the rest together.
-        let links = linked(&["", "A B"], &["", "A", "B", "A B"]).unwrap();
-        assert_eq!(links, ["+>", "+A>A", "+B>B", "A B+>A B"]);
-        // Two vertex variants fit `A B` equally well, so it is not clear which
-        // one Direct3D would use.
-        let error = linked(&["", "A", "B"], &["", "A", "B", "A B"]);
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("no vertex variant for [A B]"), "{error}");
-    }
-
-    #[test]
-    fn refuses_too_many_combinations_before_making_them() {
-        // Unity's largest pass in the corpus has 64 by 32.
-        let words = |count: usize| (0..count).map(|n| format!("K{n}")).collect::<Vec<_>>();
-        let (vertices, fragments) = (words(300), words(300));
-        let list = |words: &'static [String]| words.iter().map(String::as_str).collect::<Vec<_>>();
-        let error = linked(&list(vertices.leak()), &list(fragments.leak()));
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("too many shader variants"), "{error}");
-    }
 
     #[test]
     fn counts_records_before_copying_them() {
@@ -1568,48 +759,5 @@ mod tests {
         charge(&mut size, &record, &limits).unwrap();
         let result = charge(&mut size, &record, &limits);
         assert!(matches!(result, Err(Error::LimitExceeded(_))), "{size}");
-    }
-
-    #[test]
-    fn records_extra_keywords_as_the_fragment_variant_has_them() {
-        let indices = |list: &[u16]| Value::Array(list.iter().copied().map(Value::U16).collect());
-        let names = [("A", 1), ("F", 5), ("G", 6)];
-        let names = names.map(|(name, index)| (Value::String(name.into()), Value::I32(index)));
-        let pass = fields(vec![("m_NameIndices", Value::Map(names.into()))]);
-        let record = |global: &[u16], local: &[u16]| {
-            fields(vec![
-                ("m_GlobalKeywordIndices", indices(global)),
-                (LOCAL_KEYWORDS, indices(local)),
-            ])
-        };
-        let mut found = record(&[1], &[]);
-        let form = Value::Array(Vec::new());
-        add_keywords(&mut found, &record(&[1], &[5, 6]), &["F"], (&form, &pass)).unwrap();
-        assert_eq!(found, record(&[1], &[5]));
-
-        // Unity 2021 numbers them for the whole shader and has one list.
-        let words = ["F", "A", "G"].map(|word| Value::String(word.into()));
-        let form = fields(vec![("m_KeywordNames", Value::Array(words.into()))]);
-        let record = |list: &[u16]| fields(vec![("m_KeywordIndices", indices(list))]);
-        let mut found = record(&[1]);
-        add_keywords(&mut found, &record(&[0, 1, 2]), &["F"], (&form, &pass)).unwrap();
-        assert_eq!(found, record(&[0, 1]));
-    }
-
-    #[test]
-    fn finds_keywords_that_only_one_stage_has() {
-        let variants = |words: &[&str]| vec![words.iter().map(|word| (*word).into()).collect()];
-        let (vertex, domain): (Vec<Vec<String>>, _) = (variants(&["A"]), variants(&["A", "D"]));
-        let only = only_in(&domain, &vertex, Vec::as_slice);
-        assert_eq!(only, BTreeSet::from(["D"]));
-    }
-
-    #[test]
-    fn leaves_out_screen_shadows() {
-        let shadows = format!("A {SCREEN_SHADOWS}");
-        let links = linked(&["A", &shadows], &["A", &shadows]).unwrap();
-        assert_eq!(links, ["A+>A", &format!("{shadows}+>A")]);
-        let links = linked(&["A"], &["A", &shadows]).unwrap();
-        assert_eq!(links, ["A+>A", &format!("A+{SCREEN_SHADOWS}>A")]);
     }
 }

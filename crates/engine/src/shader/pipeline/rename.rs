@@ -10,8 +10,7 @@ use bundle_fairy_unity::{
     ShaderProgram, Value,
 };
 
-use super::GLES3;
-use crate::shader::object::{STAGES, array_mut, set_integer};
+use crate::shader::object::{GLES3, STAGES, array_mut, set_integer};
 
 /// What HLSLcc puts before the name of a texture that it compares depths with.
 const HLSLCC_ZCMP: &str = "hlslcc_zcmp";
@@ -505,7 +504,8 @@ mod tests {
 
     #[test]
     fn rewrites_glsl_identifiers_without_touching_comments_or_substrings() {
-        let table = super::super::build_renames(&BTreeSet::from(["_SceneColor".into()]));
+        let table =
+            crate::shader::pipeline::to_urp::build_renames(&BTreeSet::from(["_SceneColor".into()]));
         let src = "// _WorldSpaceLightPos0 in comment\nuniform vec4 _WorldSpaceLightPos0;\nuniform vec4 _WorldSpaceLightPos0Extra;\nuniform sampler2DArray _SceneColor;\nuniform sampler2DShadow hlslcc_zcmp_SceneColor;\n/* _LightColor0 */ col = _LightColor0.rgb;\n";
         let out = rename_identifiers(src, &table);
         assert!(out.contains("// _WorldSpaceLightPos0 in comment"));

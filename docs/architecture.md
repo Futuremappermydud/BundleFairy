@@ -63,6 +63,17 @@ file, writes the bundle, reads it back and lets each step check the result. For 
 bundle for `quest-urp-multiview` gets `ToGles3`, `ToUniversal` and `Data(Android)`. A new kind of
 conversion is a new `Step`, with its `apply` and `check`, and a place for it in the plan.
 
+The steps for shaders are in `crates/engine/src/shader/`, by what they change:
+
+| Module | Purpose |
+|---|---|
+| `object` | Reads and edits Unity's shader objects: programs, names, keywords and variants |
+| `api` | `to_gles3` and `to_d3d11`, and what both need |
+| `stereo` | Single-pass and single-pass instanced variants for D3D11 |
+| `pipeline` | `to_urp` and `to_built_in`, and the renaming that both do |
+
+They all use `object`, but do not depend on each other.
+
 A bundle stays unpacked from identification through conversion, also inside a ZIP if it is already
 for the target's platform. The writer takes unchanged resources and large unchanged objects straight
 from the unpacked source as it compresses. Reading the result back reuses the source's buffer.

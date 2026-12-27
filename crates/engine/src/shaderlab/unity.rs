@@ -1,10 +1,10 @@
 use super::Listing;
 use crate::{
     Error, Limits, Result,
-    shader::api::to_gles3::{GLES3, PROJECTION_PARAMETERS, PROJECTIONS, stage_input},
+    shader::api::{PROJECTION_PARAMETERS, PROJECTIONS, stage_input},
     shader::object::{
-        Blob, D3D11, D3D11_PROGRAMS, GLES3_PROGRAMS, PlayerBlob, StageVariant, blob_index, integer,
-        stage_variants, visit_keywords,
+        Blob, D3D11, D3D11_PROGRAMS, GLES3, GLES3_PROGRAMS, PlayerBlob, StageVariant, blob_index,
+        integer, stage_variants, visit_keywords,
     },
 };
 use bundle_fairy_shader::{glsl, hlsl, ir};
@@ -22,7 +22,7 @@ impl<'a> Unity<'a> {
         let pc = super::array(shader.field("platforms")?)?
             .iter()
             .any(|v| v.as_u64() == Some(D3D11));
-        let api = if pc { D3D11 } else { u64::from(GLES3) };
+        let api = if pc { D3D11 } else { GLES3 };
         Ok(Self {
             blob: Blob::read_among(shader, api, limits)?,
             pc,

@@ -148,9 +148,9 @@ pub fn shader_drawing(shape: Shape, variants: &[&[u16]], uniforms: &str, color: 
     let lengths = [blob.len() as u32, data.len() as u32];
     let apis = if shape.is_unitys {
         blob.extend(b"not LZ4");
-        vec![GLES3, VULKAN]
+        vec![GLES3 as u32, VULKAN]
     } else {
-        vec![GLES3]
+        vec![GLES3 as u32]
     };
     let per_api = |values: [u32; 2]| {
         let values = apis.iter().zip(values);

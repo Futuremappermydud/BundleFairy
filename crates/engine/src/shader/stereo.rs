@@ -14,7 +14,6 @@ use crate::shader::object::*;
 mod player;
 mod single_pass;
 
-const GLOBALS: &str = "UnityStereoGlobals";
 const EYE_BUFFER: &str = "UnityStereoEyeIndex";
 /// Camera values that Unity keeps for each eye, with their stereo name and
 /// first row in `UnityStereoGlobals`.
@@ -400,7 +399,7 @@ fn convert_program(
         })
     };
     let eye_buffer = slot_of(EYE_BUFFER);
-    let globals = slot_of(GLOBALS);
+    let globals = slot_of(STEREO_GLOBALS);
     let (mut camera, mut parameters) = (Vec::new(), Vec::new());
     if from_mono {
         if eye_buffer.is_some() || globals.is_some() {
@@ -512,13 +511,13 @@ fn convert_program(
                 return Err(Error::Unsupported("undeclared constant buffer".into()));
             }
             program.buffers.push(ConstantBufferInfo {
-                name: GLOBALS.into(),
+                name: STEREO_GLOBALS.into(),
                 size: signed(stereo::GLOBALS_ROWS * 16)?,
                 parameters: parameters.clone(),
                 structs: Vec::new(),
             });
             program.bindings.push(ShaderBinding {
-                name: GLOBALS.into(),
+                name: STEREO_GLOBALS.into(),
                 register: slot,
                 kind: ShaderBindingKind::ConstantBuffer(0),
             });
@@ -608,7 +607,7 @@ impl MetadataEdit {
             set_integer(item.field_mut("m_ArraySize")?, parameter.array_size.into())?;
             list.push(item);
         }
-        let name = i64::from(names.index(GLOBALS)?);
+        let name = i64::from(names.index(STEREO_GLOBALS)?);
         let mut buffer = buffers.first().cloned().ok_or_else(missing)?;
         set_integer(buffer.field_mut("m_NameIndex")?, name)?;
         set_integer(
