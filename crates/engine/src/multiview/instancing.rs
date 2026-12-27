@@ -157,12 +157,20 @@ fn special(name: &str) -> bool {
 struct Coverage<'a> {
     automatic: BTreeMap<i64, Vec<&'a ShaderParameter>>,
     ordinary: BTreeMap<i64, Vec<&'a [ConstantBufferInfo]>>,
+    empty_auto: BTreeMap<i64, &'a [u8]>,
+    empty_plain: BTreeMap<i64, &'a [u8]>,
     procedural: bool,
 }
 
 impl Coverage<'_> {
     fn complete(&self) -> bool {
         (!self.procedural || !self.automatic.is_empty())
+            && self.empty_auto.iter().all(|(kind, code)| {
+                !self.procedural
+                    && !self.automatic.contains_key(kind)
+                    && !self.ordinary.contains_key(kind)
+                    && self.empty_plain.get(kind) == Some(code)
+            })
             && self.automatic.iter().all(|(kind, required)| {
                 self.ordinary.get(kind).is_some_and(|variants| {
                     variants
@@ -171,6 +179,24 @@ impl Coverage<'_> {
                 })
             })
     }
+}
+
+// Some permutations compile to the same constant draw with and without
+// batching. The blob reader may retain an empty anonymous parameter block.
+fn unbound(
+    program: &ShaderProgram,
+    buffers: &[ConstantBufferInfo],
+    bindings: &[ShaderBinding],
+) -> bool {
+    program.source_map == 0
+        && program.channels.is_empty()
+        && bindings.is_empty()
+        && buffers.iter().all(|b| {
+            b.name.is_empty() && b.size == 0 && b.parameters.is_empty() && b.structs.is_empty()
+        })
+        && std::str::from_utf8(&program.code).is_ok_and(|s| {
+            !s.is_empty() && !s.contains("gl_InstanceID") && !s.contains("gl_BaseInstance")
+        })
 }
 
 fn packed_geometry(code: &[u8], vertex: bool, tessellated: bool) -> bool {
@@ -269,7 +295,18 @@ fn check(form: &Value, programs: &ShaderPrograms<ShaderEntry>) -> Result<bool> {
                 {
                     return Ok(false);
                 }
-                if instanced {
+                if vertex && !geometry && unbound(program, buffers, bindings) {
+                    // Match only within this pass, keyword set, tier and kind.
+                    // A resource-free pair never counts as transform coverage.
+                    let pairs = if instanced {
+                        &mut draws.empty_auto
+                    } else {
+                        &mut draws.empty_plain
+                    };
+                    if pairs.insert(kind, &program.code).is_some() {
+                        return Ok(false);
+                    }
+                } else if instanced {
                     let required = draws.automatic.entry(kind).or_default();
                     if vertex {
                         let Some(fields) = per_instance(buffers, bindings) else {
@@ -514,6 +551,55 @@ mod tests {
                 _ => loose.array_size = 1,
             }
             assert!(!eligible(&shader, &programs), "fault {fault}");
+        }
+    }
+
+    #[test]
+    fn constant_variants_require_an_identical_sibling_and_a_real_draw() {
+        let mut programs = linked();
+        let mut empty = programs.program(1).unwrap().clone();
+        empty.buffers.clear();
+        empty.code = b"void main(){ gl_Position = vec4(0.0); }".to_vec();
+        programs.programs.push(ShaderEntry::Program(empty.clone()));
+        programs.programs.push(ShaderEntry::Program(empty));
+        let auto = record(2, 1, &[0, 2], &[]);
+        let plain = record(3, 1, &[2], &[]);
+        let shader = |other| {
+            form(
+                vec![
+                    record(0, 1, &[0], &[]),
+                    record(1, 1, &[], &[]),
+                    auto.clone(),
+                    other,
+                ],
+                vec![],
+            )
+        };
+        assert!(eligible(&shader(plain.clone()), &programs));
+        assert!(!eligible(
+            &form(vec![auto.clone(), plain.clone()], vec![]),
+            &programs
+        ));
+        assert!(!eligible(&shader(record(3, 2, &[2], &[])), &programs));
+        assert!(!eligible(&shader(record(3, 1, &[1], &[])), &programs));
+        assert!(!eligible(&shader(record(1, 1, &[2], &[])), &programs));
+        for fault in 0..4 {
+            let mut bad = programs.clone();
+            for entry in bad.programs.iter_mut().skip(2) {
+                let ShaderEntry::Program(p) = entry else {
+                    unreachable!()
+                };
+                match fault {
+                    0 => {
+                        p.code.push(b' ');
+                        break;
+                    }
+                    1 => p.source_map = 1,
+                    2 => p.code = b"void main(){ int i = gl_InstanceID; }".to_vec(),
+                    _ => p.buffers.push(transforms(2)),
+                }
+            }
+            assert!(!eligible(&shader(plain.clone()), &bad), "fault {fault}");
         }
     }
 
