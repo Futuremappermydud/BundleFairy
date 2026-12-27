@@ -1,0 +1,13 @@
+{
+  "manifest_version": 2,
+  "browser_specific_settings": {"gecko": {"data_collection_permissions": {"required": ["none"]}}},
+  "name": "Discord File Archive",
+  "version": "1.2.0",
+  "description": "Collect non-image attachments as you scroll through an open Discord channel.",
+  "permissions": ["activeTab", "downloads"],
+  "browser_action": {
+    "default_title": "Archive Discord files",
+    "default_popup": "popup.html"
+  },
+  "background": { "scripts": ["background.js"] }
+}

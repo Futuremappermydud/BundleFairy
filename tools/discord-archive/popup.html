@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Discord File Archive</title>
+<style>
+  body { margin: 18px; width: 340px; background: #191b24; color: #fafaff; font: 14px/1.45 system-ui }
+  h1 { font-size: 19px; margin: 0 }
+  p, small { color: #bec3d8; overflow-wrap: anywhere }
+  ul { padding: 0; list-style: none; max-height: 250px; overflow: auto }
+  li { display: flex; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid #353848; overflow-wrap: anywhere }
+  button { width: 100%; border: none; border-radius: 7px; padding: 11px; background: #5865ee; color: white; font-weight: bold; cursor: pointer }
+  button:hover { background: #4956dc }
+  button:disabled { background: #363949; cursor: default }
+</style>
+<h1>Discord File Archive</h1>
+<p id="hint">Looking for attachments…</p>
+<button hidden id="auto">Auto-scroll and download</button>
+<p id="counts"></p>
+<ul></ul>
+<button hidden id="manual">Download files</button>
+<p id="folder"></p>
+<script src="popup.js"></script>
