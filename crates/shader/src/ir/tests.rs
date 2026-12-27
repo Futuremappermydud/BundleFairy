@@ -449,6 +449,49 @@ fn bitfield_insert_masks_each_component() {
 }
 
 #[test]
+fn logarithms_of_lowered_numbers_can_be_nan() {
+    let lowered_log = |opcode, bias: f32, component, absolute| {
+        let x = Components::Mask(ComponentMask::from_bits(1));
+        let target = operand(RegisterFile::Temp, &[0], x);
+        let mut sources = vec![target.clone(), one(RegisterFile::Temp, &[0], Component::Y)];
+        if opcode == Opcode::Mad {
+            sources.push(one(RegisterFile::Temp, &[0], Component::W));
+        }
+        sources.push(Operand {
+            kind: OperandKind::Immediate(bias.to_bits()),
+            components: Components::Scalar,
+            ..target.clone()
+        });
+        let input = Operand {
+            absolute,
+            ..one(RegisterFile::Temp, &[0], component)
+        };
+        let code = vec![
+            operation(opcode, sources),
+            operation(Opcode::Log, vec![target, input]),
+            export(Component::X),
+        ];
+        source(&for_quest(lowered(&vertex(code)).unwrap()), &fragment())
+    };
+    let nan = "< 0.0 ? uintBitsToFloat(2143289344u) : log2(";
+    let x = Component::X;
+    for opcode in [Opcode::Add, Opcode::Mad] {
+        let source = lowered_log(opcode, -0.5, x, false);
+        assert!(source.contains(nan), "{source}");
+        for (bias, component, absolute) in [
+            (0.5, x, false),
+            (0.0, x, false),
+            (-0.5, Component::Y, false),
+            (-0.5, x, true),
+        ] {
+            let source = lowered_log(opcode, bias, component, absolute);
+            assert!(!source.contains("uintBitsToFloat"), "{source}");
+            assert!(source.contains("log2("), "{source}");
+        }
+    }
+}
+
+#[test]
 fn values_between_stages_avoid_reserved_names() {
     let named = |name: &str, index| Varying {
         index,

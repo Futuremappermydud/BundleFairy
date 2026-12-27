@@ -1261,10 +1261,18 @@ impl Lower<'_> {
             _ => None,
         };
         if let Some(function) = function {
-            return Ok(unary(
-                function,
-                self.argument(operation, 0, lanes, Scalar::Float)?,
-            ));
+            let input = self.argument(operation, 0, lanes, Scalar::Float)?;
+            if opcode == O::Log && is_lowered(self.module.body.last(), &input) {
+                // Direct3D gives NaN for a negative number. OpenGL leaves it
+                // undefined, and Adreno GPUs can use the absolute value.
+                let kind = ExprKind::Select(
+                    Box::new(compare(Comparison::Less, input.clone(), Expr::float(0.0))),
+                    Box::new(Expr::float(f32::NAN)),
+                    Box::new(unary(function, input)),
+                );
+                return Ok(Expr::new(Scalar::Float, 1, kind));
+            }
+            return Ok(unary(function, input));
         }
         let comparison = match opcode {
             O::Eq | O::Ieq => Some(Comparison::Equal),
@@ -1621,6 +1629,33 @@ impl Lower<'_> {
 }
 
 // Helpers
+
+/// Whether `input` is a component that the statement before it adds a negative
+/// constant to, as `pow(x - 0.5, y)` does. Others are rarely negative.
+fn is_lowered(previous: Option<&Statement>, input: &Expr) -> bool {
+    let ExprKind::Swizzle(read, lanes) = &input.kind else {
+        return false;
+    };
+    let Some(Statement::Assign {
+        place,
+        components,
+        value,
+    }) = previous
+    else {
+        return false;
+    };
+    let is_same = matches!(place, Place::Temp { int: false, .. })
+        && matches!(&read.kind, ExprKind::Read(from) if from == place)
+        && lanes.len() == 1
+        && lanes == components;
+    let is_negative = |value: &Expr| {
+        matches!(&value.kind, ExprKind::Literal(bits)
+            if matches!(bits.as_slice(), [bits] if f32::from_bits(*bits) < 0.0))
+    };
+    is_same
+        && matches!(&value.kind, ExprKind::Binary(Binary::Add, a, b)
+            if is_negative(a) || is_negative(b))
+}
 
 fn compare(comparison: Comparison, a: Expr, b: Expr) -> Expr {
     let kind = ExprKind::Compare(comparison, Box::new(a), Box::new(b));
