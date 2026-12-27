@@ -20,9 +20,11 @@ use super::*;
 
 mod links;
 mod metadata;
+mod screens;
 
 use links::*;
 use metadata::describe;
+use screens::InstancedArrays;
 
 /// Program types.
 /// GLES 3.1 with the Android extension pack, which has geometry shaders.
@@ -35,6 +37,8 @@ const SM5_PROGRAMS: [i32; 2] = [16, 18];
 const TIERS: i64 = 3;
 
 const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, so displacement between vertices and patch culling are lost";
+const NO_PROGRAMS: &str = "has no programs";
+const SCREENS_NOTE: &str = "its instanced variants say which textures hold an image for each eye";
 const GEOMETRY_NOTE: &str = "it has a geometry shader, which has not been checked on Quest";
 /// The bits of the hull and domain stages in a pass's `m_ProgramMask`.
 const PATCH_PROGRAMS: i64 = 0x30;
@@ -80,10 +84,12 @@ pub fn convert_shaders(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let notes = convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
+        let mut notes =
+            convert_shader(&mut shader, limits).map_err(|error| in_shader(&name, error))?;
         file.replace_object(object.path_id, &shader)?;
-        let mut note = String::from("from its Direct3D 11 variants");
         let fidelity = fidelity(&notes);
+        let start = notes.take(NO_PROGRAMS);
+        let mut note = String::from(start.unwrap_or("from its Direct3D 11 variants"));
         for extra in notes {
             note.push_str("; ");
             note.push_str(extra);
@@ -102,6 +108,9 @@ pub fn convert_shaders(
 fn fidelity(notes: &BTreeSet<&str>) -> Fidelity {
     if notes.contains(TESSELLATION_NOTE) || notes.contains(GEOMETRY_NOTE) {
         Fidelity::Fallback
+    } else if notes.contains(NO_PROGRAMS) {
+        // It draws nothing on a PC either.
+        Fidelity::Exact
     } else {
         Fidelity::Translated
     }
@@ -168,8 +177,15 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<BTreeSet<&'stat
         }
     }
     let Output {
-        programs, notes, ..
+        programs,
+        mut notes,
+        ..
     } = output;
+    let has_code =
+        |entry: &ShaderEntry| matches!(entry, ShaderEntry::Program(p) if !p.code.is_empty());
+    if !programs.iter().any(has_code) {
+        notes.insert(NO_PROGRAMS);
+    }
     let segmented = source.programs.segmented;
     let mut blob = source;
     blob.programs = ShaderPrograms {
@@ -298,6 +314,10 @@ impl Output<'_> {
         } else {
             vec![None; links.len()]
         };
+        let arrays = match origin {
+            Origin::SingleEye => self.instanced_arrays(form, pass)?,
+            Origin::SinglePass | Origin::Instanced => InstancedArrays::default(),
+        };
         // Many variants differ in nothing but their keywords.
         let mut translated = HashMap::new();
         for (link, geometry) in links.into_iter().zip(linked_geometries) {
@@ -336,10 +356,16 @@ impl Output<'_> {
                 geometry,
                 fragment,
             };
+            let bindings = &fragment.program.bindings;
+            let mut screens = arrays.screens(fragment.group, &fragment.keywords, bindings);
+            screens.retain(|name| !is_screen_texture(name, self.grabbed, false));
             for multiview in [false, true] {
-                let (program, notes) = match translated.entry((stages.contents(), multiview)) {
+                let key = (stages.contents(), screens.clone(), multiview);
+                let (program, notes) = match translated.entry(key) {
                     Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(new) => new.insert(self.translate(stages, origin, multiview)?),
+                    Entry::Vacant(new) => {
+                        new.insert(self.translate(stages, origin, &screens, multiview)?)
+                    }
                 };
                 let mut program = program.clone();
                 program.keywords.clone_from(&vertex.program.keywords);
@@ -458,6 +484,22 @@ impl Output<'_> {
         Ok(found)
     }
 
+    /// Which textures are arrays in the instanced versions of the pixel programs.
+    fn instanced_arrays(&self, form: &Value, pass: &Value) -> Result<InstancedArrays> {
+        let mut arrays = InstancedArrays::default();
+        for variant in stage_variants(pass, "progFragment")? {
+            let mut words = variant_keywords(form, pass, variant.record)?;
+            if !words.iter().any(|word| word == INSTANCED) {
+                continue;
+            }
+            words.retain(|word| word != INSTANCED);
+            words.sort_unstable();
+            let program = self.source.resolve(pass, "progFragment", &variant)?;
+            arrays.add(variant.group, words, &program.bindings);
+        }
+        Ok(arrays)
+    }
+
     fn store(&mut self, entry: ShaderEntry) -> Result<usize> {
         let bytes = match &entry {
             ShaderEntry::Program(program) => program.write()?,
@@ -505,6 +547,7 @@ impl Output<'_> {
         &self,
         stages: Stages,
         origin: Origin,
+        screens: &BTreeSet<&str>,
         multiview: bool,
     ) -> Result<(ShaderProgram, BTreeSet<&'static str>)> {
         let Stages {
@@ -547,7 +590,11 @@ impl Output<'_> {
                 Translated::Vertex(Box::new(ir::lower(&stage_input(&vertex.program)?)?))
             }
         };
-        let is_screen = |name: &str| is_screen_texture(name, self.grabbed, false);
+        let is_screen =
+            |name: &str| is_screen_texture(name, self.grabbed, false) || screens.contains(name);
+        if !screens.is_empty() {
+            notes.insert(SCREENS_NOTE);
+        }
         let mut fragment_module = ir::lower(&stage_input(&fragment.program)?)?;
         let mut modules = match &mut translated {
             Translated::Vertex(module) => vec![module.as_mut()],

@@ -389,6 +389,17 @@ fn text(found: &Found) -> &str {
 }
 
 #[test]
+fn a_shader_without_programs_says_so() {
+    for is_player in [false, true] {
+        for (stages, is_empty) in [(&PLAIN[..], false), (&[], true)] {
+            let mut shader = shader(is_player, stages);
+            let notes = convert_shader(&mut shader, &Limits::default()).unwrap();
+            assert_eq!(notes.contains(NO_PROGRAMS), is_empty);
+        }
+    }
+}
+
+#[test]
 fn a_geometry_program_goes_into_the_vertex_entry() {
     for is_player in [false, true] {
         let (mask, found) = converted(shader(is_player, &PLAIN), "progVertex");
