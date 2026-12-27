@@ -188,6 +188,9 @@ struct Outcome {
     different: [u32; 2],
     largest: [f32; 2],
     between_eyes: u32,
+    /// How many draws were lost at first, and came out when drawn again.
+    #[serde(default)]
+    redrawn: u32,
 }
 
 /// `packed` draws the originals as single-pass stereo does, with both eyes'
@@ -372,6 +375,24 @@ const LISTED: [(&str, u32, &str); 3] = [
     ),
 ];
 
+/// Shaders whose originals crash Apple's Metal compiler, and in how many variants
+/// at most. Ours of the same variants do not.
+const UNCOMPILED: [(&str, usize); 1] = [("Hidden/lilToonFurTwoPass", 18)];
+
+/// Whether nothing was compared for a reason that [`UNCOMPILED`] has. `found`
+/// counts the variants of each shader there.
+fn is_uncompiled(name: &str, error: &str, found: &mut [usize; UNCOMPILED.len()]) -> bool {
+    let is_listed = |(shader, _): &(&str, usize)| name.contains(&format!(" {shader} pass "));
+    let Some(place) = UNCOMPILED.iter().position(is_listed) else {
+        return false;
+    };
+    if error != ORIGINAL_NOT_COMPILED {
+        return false;
+    }
+    found[place] += 1;
+    found[place] <= UNCOMPILED[place].1
+}
+
 /// `nudged` compares the original with itself, and `unity` ours with Unity's.
 fn excuse(result: &Outcome, nudged: &Outcome, unity: Option<&Outcome>) -> Option<Excuse> {
     let sum = |pixels: [u32; 2]| pixels[0] + pixels[1];
@@ -424,6 +445,8 @@ fn summarize(
 ) -> Result<()> {
     let (mut matched, mut blank, mut failed, mut flat) = (0, 0, 0, 0);
     let (mut rounded, mut same, mut halves, mut listed) = (0, 0, 0, 0);
+    let mut uncompiled = [0; UNCOMPILED.len()];
+    let mut skipped = 0;
     for (index, case) in cases.iter().enumerate() {
         let Some(result) = results.get(&index) else {
             failed += 1;
@@ -431,7 +454,11 @@ fn summarize(
             continue;
         };
         if let Some(error) = &result.error {
-            failed += 1;
+            if is_uncompiled(&case.name, error, &mut uncompiled) {
+                skipped += 1;
+            } else {
+                failed += 1;
+            }
             println!(
                 "{}: {}",
                 case.name,
@@ -489,6 +516,7 @@ fn summarize(
         "{halves} read the other eye's half of a shared texture, and match with separate textures"
     );
     println!("{listed} are listed in the code, and are the same as Unity's own version");
+    println!("{skipped} not compared, because the original crashes Metal's compiler, as listed");
     println!("{blank} drew nothing, {failed} failed, {flat} look the same from both eyes");
     ensure!(failed == 0, "{failed} variants failed");
     Ok(())
@@ -588,13 +616,9 @@ fn draw_chunk(
     let input = work.join(format!("jobs-{worker}.jsonl"));
     let output = work.join(format!("results-{worker}.jsonl"));
     fs::write(&input, jobs)?;
-    start(program, work, &input, &output, worker)?;
-    fs::read_to_string(&output)?
-        .lines()
-        .map(|line| {
-            let outcome: Outcome = serde_json::from_str(line)?;
-            Ok((outcome.name.parse()?, outcome))
-        })
+    start(program, work, &input, &output)?
+        .into_iter()
+        .map(|outcome| Ok((outcome.name.parse()?, outcome)))
         .collect()
 }
 
@@ -633,11 +657,14 @@ fn in_batches<T: Send>(
 
 /// How long the renderer may take for one result.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How much of what it printed goes into an error.
+const LOG_LINES: usize = 20;
 
 /// Runs the renderer, through Wine unless this is Windows. Game Porting Toolkit
 /// sometimes waits forever for a geometry shader to compile, so if nothing
-/// happens for a while it is started again.
-fn start(program: &Path, work: &Path, input: &Path, output: &Path, worker: usize) -> Result<()> {
+/// happens for a while it is started again. What it prints goes beside `input`.
+fn start(program: &Path, work: &Path, input: &Path, output: &Path) -> Result<Vec<Outcome>> {
+    let log = input.with_extension("log");
     for _ in 0..3 {
         if output.exists() {
             fs::remove_file(output)?;
@@ -652,28 +679,77 @@ fn start(program: &Path, work: &Path, input: &Path, output: &Path, worker: usize
             command
                 .arg(program)
                 .env("WINEPREFIX", work.join("prefix"))
-                .env("WINEDEBUG", "-all");
+                .env("WINEDEBUG", "-all,err+all");
             command
         };
-        let log = fs::File::create(work.join(format!("log-{worker}.txt")))?;
+        let printed = fs::File::create(&log)?;
         let child = command
             .arg(input)
             .arg(output)
-            .stdout(log.try_clone()?)
-            .stderr(log)
+            .stdout(printed.try_clone()?)
+            .stderr(printed)
             .spawn()
             .context("starting the renderer")?;
         let written = || fs::metadata(output).map_or(0, |file| file.len());
         if let Some(status) = watch(child, written, PATIENCE)? {
-            ensure!(
-                status.success(),
-                "the renderer failed with {status}; see target/render/log-{worker}.txt"
+            if status.success() {
+                let printed = fs::read(&log)?;
+                return outcomes(
+                    &fs::read_to_string(output)?,
+                    &String::from_utf8_lossy(&printed),
+                );
+            }
+            // The next run replaces these files, so the error says what they hold.
+            let done = fs::read_to_string(output).unwrap_or_default();
+            let done = done.lines().count();
+            let printed = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
+            let printed: Vec<_> = printed.lines().collect();
+            let last = printed[printed.len().saturating_sub(LOG_LINES)..].join("\n");
+            bail!(
+                "the renderer failed with {status} after {done} results from {}. It printed:\n{last}",
+                input.display()
             );
-            return Ok(());
         }
         println!("a renderer made no progress and was stopped");
     }
     bail!("the renderer hangs; its jobs are in {}", input.display())
+}
+
+/// The errors of a job with a draw that Game Porting Toolkit left out.
+const ORIGINAL_NOT_COMPILED: &str = "not compared, because Metal could not compile the original";
+const OTHER_NOT_COMPILED: &str =
+    "not compared, because Metal could not compile what the original is compared with";
+
+/// Reads the results. Game Porting Toolkit leaves out draws that Metal cannot
+/// compile, and tells only the log. An image without them proves nothing. The
+/// log has each pipeline once, so a later job with the same one just looks
+/// blank. Blank ones are drawn again without those found here, which finds them.
+fn outcomes(results: &str, printed: &str) -> Result<Vec<Outcome>> {
+    let mut job = None;
+    let mut skipped = BTreeMap::new();
+    for line in printed.lines() {
+        if let Some(name) = line.strip_prefix("job: ") {
+            job = Some((name.trim_end(), ORIGINAL_NOT_COMPILED));
+        } else if line.starts_with("compared with:") {
+            job = job.map(|(name, _)| (name, OTHER_NOT_COMPILED));
+        } else if line.contains("marking PSO") && line.contains("as no-op") {
+            let (name, error) = job.context("a draw was left out before the first job")?;
+            skipped.insert(name, error);
+        }
+    }
+    let read = |line| {
+        let mut outcome: Outcome = serde_json::from_str(line)?;
+        if let Some(error) = skipped.get(outcome.name.as_str()) {
+            outcome.error.get_or_insert_with(|| (*error).into());
+        }
+        Ok(outcome)
+    };
+    let found: Vec<_> = results.lines().map(read).collect::<Result<_>>()?;
+    let redrawn: u32 = found.iter().map(|outcome| outcome.redrawn).sum();
+    if redrawn > 0 {
+        println!("{redrawn} draws came out empty at first, and were drawn again");
+    }
+    Ok(found)
 }
 
 /// Waits for a process to end. Stops it and returns nothing if `progress` stays
@@ -1668,6 +1744,7 @@ mod tests {
             different,
             largest: [1.0; 2],
             between_eyes: 1,
+            redrawn: 0,
         }
     }
 
@@ -1916,6 +1993,42 @@ mod tests {
         // Another depth too, or faces towards the camera would still coincide.
         assert!((first[13] - second[13]).abs() > 0.5);
         assert!((first[14] - second[14]).abs() > 0.1);
+    }
+
+    #[test]
+    fn a_draw_that_was_left_out_is_an_error_of_its_own_job() {
+        let result = |name| {
+            json!({"name": name, "error": null, "covered": [0, 0], "different": [0, 0],
+                "largest": [0.0, 0.0], "between_eyes": 0})
+        };
+        let results = format!("{}\n{}\n{}\n", result("6"), result("7"), result("8"));
+        let skipped = "[ERROR] Failed to create pipeline state: ..., marking PSO(8) as no-op";
+        let printed = format!(
+            "device: some\njob: 6\ncompared with:\njob: 7\r\n{skipped}\ncompared with:\r\n\
+             job: 8\ncompared with:\n{skipped}\n"
+        );
+        let found = outcomes(&results, &printed).unwrap();
+        let errors: Vec<_> = found.iter().map(|item| item.error.as_deref()).collect();
+        let expected = [None, Some(ORIGINAL_NOT_COMPILED), Some(OTHER_NOT_COMPILED)];
+        assert_eq!(errors, expected);
+        assert!(outcomes(&results, skipped).is_err());
+    }
+
+    #[test]
+    fn only_listed_originals_may_fail_to_compile() {
+        let (shader, most) = UNCOMPILED[0];
+        let name = format!("1 {shader} pass 1 []");
+        let mut found = [0; UNCOMPILED.len()];
+        assert!(!is_uncompiled(&name, OTHER_NOT_COMPILED, &mut found));
+        assert!(!is_uncompiled(
+            "1 Other pass 1 []",
+            ORIGINAL_NOT_COMPILED,
+            &mut found
+        ));
+        for _ in 0..most {
+            assert!(is_uncompiled(&name, ORIGINAL_NOT_COMPILED, &mut found));
+        }
+        assert!(!is_uncompiled(&name, ORIGINAL_NOT_COMPILED, &mut found));
     }
 
     #[test]

@@ -543,7 +543,7 @@ impl Tools<'_> {
                 writeln!(jobs, "{job}")?;
             }
         }
-        if let Some((index, error)) = self.run_direct3d(&dir, &jobs, WORKERS)?.iter().next() {
+        if let Some((index, error)) = self.run_direct3d(&dir, &jobs)?.iter().next() {
             bail!("{}, nudged: {error}", cases[index.parse::<usize>()?].name);
         }
         let read = |index, nudged| image(&path(index, nudged));
@@ -554,21 +554,14 @@ impl Tools<'_> {
     }
 
     /// Runs jobs with Direct3D, and returns the errors by job.
-    fn run_direct3d(
-        &self,
-        dir: &Path,
-        jobs: &str,
-        worker: usize,
-    ) -> Result<BTreeMap<String, String>> {
+    fn run_direct3d(&self, dir: &Path, jobs: &str) -> Result<BTreeMap<String, String>> {
         let mut errors = BTreeMap::new();
         if jobs.is_empty() {
             return Ok(errors);
         }
         let (input, output) = (dir.join("jobs.jsonl"), dir.join("results.jsonl"));
         fs::write(&input, jobs)?;
-        start(self.direct3d, self.work, &input, &output, worker)?;
-        for line in fs::read_to_string(&output)?.lines() {
-            let outcome: Outcome = serde_json::from_str(line)?;
+        for outcome in start(self.direct3d, self.work, &input, &output)? {
             if let Some(error) = outcome.error {
                 errors.insert(outcome.name, error);
             }
@@ -634,7 +627,7 @@ impl Tools<'_> {
                 }
             }
         }
-        if let Some((index, error)) = self.run_direct3d(&dir, &jobs, worker)?.iter().next() {
+        if let Some((index, error)) = self.run_direct3d(&dir, &jobs)?.iter().next() {
             bail!("{}: D3D11: {error}", cases[index.parse::<usize>()?].name);
         }
         let log = self.run_gles(&dir, &draws)?;

@@ -138,11 +138,8 @@ pub fn run() -> Result<()> {
     let input_path = work.join("jobs-urp.jsonl");
     let output_path = work.join("results-urp.jsonl");
     fs::write(&input_path, jobs)?;
-    start(&program, &work, &input_path, &output_path, 99)?;
-
     let mut failed = 0usize;
-    for line in fs::read_to_string(&output_path)?.lines() {
-        let outcome: Outcome = serde_json::from_str(line)?;
+    for outcome in start(&program, &work, &input_path, &output_path)? {
         let idx: usize = outcome.name.parse()?;
         let name = &names[idx];
         if let Some(error) = &outcome.error {

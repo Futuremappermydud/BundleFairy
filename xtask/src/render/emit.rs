@@ -542,9 +542,7 @@ fn draw_batch(
     if output.exists() {
         fs::remove_file(&output)?;
     }
-    start(program, work, &input, &output, worker)?;
-    for line in fs::read_to_string(&output)?.lines() {
-        let outcome: Outcome = serde_json::from_str(line)?;
+    for outcome in start(program, work, &input, &output)? {
         results.push((outcome.name.parse()?, Ok(outcome)));
     }
     Ok(results)

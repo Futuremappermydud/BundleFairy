@@ -72,7 +72,18 @@ The bundles come from `target/convert`. A full run fails if one is missing there
 conversion is and the manifest does not say that it cannot be converted.
 
 A renderer that shows no result for a minute is stopped and started again, up to three times, and
-that is printed. Game Porting Toolkit sometimes never finishes compiling a geometry shader.
+that is printed. Game Porting Toolkit sometimes never finishes compiling a geometry shader. If a
+renderer fails, the error has the last lines it printed. All of them are in the `.log` file beside its
+jobs in `target/render`, until the next run.
+
+Game Porting Toolkit leaves out a draw if Metal cannot compile its shaders, and only its log says so.
+Such a variant counts as failed, not as blank, unless `UNCOMPILED` in `xtask/src/render.rs` lists it.
+The 18 there are of lilToon's two-pass fur: Unity's SPI version of them crashes Apple's compiler, so
+they have not been compared with ours.
+
+It has also lost a single draw now and then, for no reason that we found. So an eye that comes out
+empty is drawn once more, and the report says how often that helped. A shader that really draws
+nothing does so again.
 
 No pixel may differ by more than 0.001, with four exceptions. They are counted apart, and print each
 variant with its numbers. The first two allow at most 0.1% of pixels:

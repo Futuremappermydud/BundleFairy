@@ -19,6 +19,8 @@ foreach (var line in File.ReadLines(args[0]))
 {
     var job = JsonSerializer.Deserialize<Job>(line, options)!;
     var result = new Result { name = job.name };
+    // What Game Porting Toolkit prints after this is about this job.
+    Console.WriteLine($"job: {job.name}");
     try { renderer.Run(job, result); }
     catch (Exception error) { result.error = error.Message; }
     output.WriteLine(JsonSerializer.Serialize(result, options));
@@ -87,6 +89,8 @@ class Result
     public float[] largest = [0, 0];
     /// Pixels that differ between the original's two eyes.
     public int between_eyes;
+    /// How many draws were lost at first, and came out when drawn again.
+    public int redrawn;
 }
 
 class Renderer
@@ -176,9 +180,25 @@ class Renderer
     public void Run(Job job, Result result)
     {
         this.job = job;
-        float[][] Images(Draw? both, Draw[] eyes) => both != null ? Render(both, 2)
-            : [Render(eyes[0], 0)[0], Render(eyes[1], 1)[1]];
+        const float Clear = -1234;
+        // Game Porting Toolkit has lost a draw now and then, which leaves an eye
+        // empty. A shader that draws nothing does so again.
+        float[][] Drawn(Draw draw, int view)
+        {
+            int Empty(float[][] images) =>
+                Enumerable.Range(0, 2).Count(eye => (view == 2 || view == eye) && images[eye].All(value => value == Clear));
+            var images = Render(draw, view);
+            int empty = Empty(images);
+            if (empty == 0) return images;
+            var again = Render(draw, view);
+            if (Empty(again) >= empty) return images;
+            result.redrawn++;
+            return again;
+        }
+        float[][] Images(Draw? both, Draw[] eyes) => both != null ? Drawn(both, 2)
+            : [Drawn(eyes[0], 0)[0], Drawn(eyes[1], 1)[1]];
         var expected = Images(job.both, job.eyes);
+        Console.WriteLine("compared with:");
         var actual = job.stereo == null && job.separate.Length == 0 ? expected
             : Images(job.stereo, job.separate);
         if (job.pixels != null)
@@ -186,7 +206,6 @@ class Renderer
             using var file = File.Create(job.pixels);
             foreach (var eye in actual) file.Write(MemoryMarshal.AsBytes<float>(eye));
         }
-        const float Clear = -1234;
         for (int p = 0; p < size * size; p++)
         {
             bool eyesDiffer = false;
