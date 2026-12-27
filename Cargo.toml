@@ -31,6 +31,11 @@ indexing_slicing = "deny"
 lto = "thin"
 codegen-units = 1
 
+# Backtraces need no more than this. All of it adds gigabytes to `target`, as
+# Cargo keeps the files of old builds.
+[profile.dev]
+debug = "line-tables-only"
+
 # Decompression dominates corpus checks, and the LZMA decoder is generic, so it
 # is compiled as part of our crate.
 [profile.dev.package.bundle-fairy-unity]
