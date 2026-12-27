@@ -10,24 +10,23 @@ use bundle_fairy_core::{Error, Limits, Result};
 use bundle_fairy_unity::{Bundle, SerializedFile, Value};
 use serde::Serialize;
 
+use super::{
+    cover,
+    scene::{
+        ASSET_BUNDLE, BEHAVIOUR, GAME_OBJECT, MONO_SCRIPT, RECT_TRANSFORM, Reference, Scene,
+        TRANSFORM, local, reference,
+    },
+};
 use crate::convert::IS_SERIALIZED;
-use crate::package::thumbnail;
-use crate::whacker::{Scene, TextureReference, cover_texture, local, reference};
 
 /// Version of [`AvatarDescription`].
 pub const AVATAR_SCHEMA: u32 = 1;
 
 const PREFAB: &str = "assets/_customavatar.prefab";
 
-const GAME_OBJECT: i32 = 1;
-const TRANSFORM: i32 = 4;
 const MESH_RENDERER: i32 = 23;
 const ANIMATOR: i32 = 95;
-const BEHAVIOUR: i32 = 114;
-const MONO_SCRIPT: i32 = 115;
 const SKINNED_MESH_RENDERER: i32 = 137;
-const ASSET_BUNDLE: i32 = 142;
-const RECT_TRANSFORM: i32 = 224;
 
 /// Guide meshes that Beat Saber on PC never draws are on this layer.
 const HIDDEN_LAYER: i64 = 24;
@@ -95,7 +94,7 @@ pub fn describe_avatar(input: &[u8], limits: &Limits) -> Result<Avatar> {
             continue;
         }
         let file = SerializedFile::parse(bundle.contents(entry), limits)?;
-        let scene = Scene::read_classes(
+        let scene = Scene::read(
             &file,
             limits,
             &[
@@ -116,10 +115,10 @@ pub fn describe_avatar(input: &[u8], limits: &Limits) -> Result<Avatar> {
         let (description, cover) = describe(&scene, root, limits)?;
         // A cover that cannot be decoded is no reason to refuse the avatar.
         let cover_png = match cover {
-            Some(cover) => cover_texture(&file, limits, cover)
+            Some(cover) => cover::texture(&file, limits, cover)
                 .ok()
                 .flatten()
-                .and_then(|cover| thumbnail(&bundle, &file, cover, limits).ok()),
+                .and_then(|cover| cover::png(&bundle, &file, cover, limits).ok()),
             None => None,
         };
         return Ok(Avatar {
@@ -339,19 +338,11 @@ fn owner_of(scene: &Scene, value: &Value) -> Option<i64> {
     local(component.value.get("m_GameObject")?).ok().flatten()
 }
 
-/// The field of the first script that has a value for it.
-fn first<'a>(
-    scripts: &[Option<&'a Value>],
-    field: impl Fn(&'a Value) -> Option<NodePath>,
-) -> Option<NodePath> {
-    scripts.iter().flatten().find_map(|script| field(script))
-}
-
 fn describe(
     scene: &Scene,
     root: i64,
     limits: &Limits,
-) -> Result<(AvatarDescription, Option<TextureReference>)> {
+) -> Result<(AvatarDescription, Option<Reference>)> {
     let prefab = Prefab::read(scene, root, limits)?;
     let scripts = prefab.scripts();
     let script = |class: &str| scripts.iter().find(|script| script.class == class);
@@ -532,21 +523,20 @@ fn targets(
     TARGETS
         .iter()
         .filter_map(|&(key, group, field, plain)| {
-            let found = first(&[manager], |script| {
-                prefab.pointed(script.get(&format!("solver_{group}_{field}")))
-            })
-            .or_else(|| first(&managers, |script| prefab.pointed(script.get(plain))))
-            .or_else(|| {
-                first(&[solver], |solver| {
-                    prefab.pointed(solver.get(group)?.get(field))
+            let own = format!("solver_{group}_{field}");
+            let found = prefab
+                .pointed(manager.and_then(|manager| manager.get(&own)))
+                .or_else(|| {
+                    let mut managers = managers.iter().flatten();
+                    managers.find_map(|manager| prefab.pointed(manager.get(plain)))
                 })
-            })
-            .or_else(|| match key {
-                "head" => tracked.head.clone(),
-                "leftHand" => tracked.left_hand.clone(),
-                "rightHand" => tracked.right_hand.clone(),
-                _ => None,
-            })?;
+                .or_else(|| prefab.pointed(solver?.get(group)?.get(field)))
+                .or_else(|| match key {
+                    "head" => tracked.head.clone(),
+                    "leftHand" => tracked.left_hand.clone(),
+                    "rightHand" => tracked.right_hand.clone(),
+                    _ => None,
+                })?;
             Some((key.to_string(), found))
         })
         .collect()

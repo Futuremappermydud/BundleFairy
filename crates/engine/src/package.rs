@@ -13,10 +13,9 @@ use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileO
 use crate::{
     bundle,
     convert::IS_SERIALIZED,
-    data,
+    formats::{cover, whacker},
     inspect::read_entry,
     plan::Plan,
-    whacker::{self, TextureReference},
 };
 
 const MANIFEST: &str = "package.json";
@@ -53,7 +52,7 @@ pub fn to_quest(
         }
         let mut descriptor = whacker::map_saber(&mut file, limits, &mut report.entries)?;
         let thumbnail = match descriptor.cover_image {
-            Some(cover) => match thumbnail(&bundle, &file, cover, limits) {
+            Some(cover) => match cover::png(&bundle, &file, cover, limits) {
                 Ok(png) => Some(png),
                 Err(Error::Unsupported(why)) => {
                     report.entries.push(ReportEntry {
@@ -214,36 +213,6 @@ fn rename(file: &mut SerializedFile, name: &str, limits: &Limits) -> Result<()> 
         }
     }
     Ok(())
-}
-
-/// Writes a texture as PNG.
-pub(crate) fn thumbnail(
-    bundle: &Bundle,
-    file: &SerializedFile,
-    cover: TextureReference,
-    limits: &Limits,
-) -> Result<Vec<u8>> {
-    let object = file
-        .object(cover.path_id)
-        .ok_or_else(|| Error::Malformed("no cover texture".into()))?;
-    let value = file.read_object(object, limits)?;
-    let (pixels, width, height) = data::pixels(&value, bundle, limits)?;
-    let mut bytes = Vec::with_capacity(pixels.len() * 4);
-    // Unity stores the bottom row first.
-    for row in pixels.chunks_exact(width as usize).rev() {
-        bytes.extend_from_slice(row.as_flattened());
-    }
-    let mut output = Vec::new();
-    let mut encoder = png::Encoder::new(&mut output, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let write = |encoder: png::Encoder<&mut Vec<u8>>| {
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&bytes)?;
-        writer.finish()
-    };
-    write(encoder).map_err(|error| Error::Malformed(format!("cover image: {error}")))?;
-    Ok(output)
 }
 
 #[cfg(test)]

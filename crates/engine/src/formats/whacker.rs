@@ -1,25 +1,37 @@
 //! Maps the saber prefab and its trail data to the Qosmetics layout.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use bundle_fairy_core::{Error, Fidelity, Limits, ReportEntry, Result};
 use bundle_fairy_unity::{External, ScriptType, SerializedFile, SerializedType, Value};
 
+use super::{
+    cover,
+    scene::{
+        ASSET_BUNDLE, BEHAVIOUR, GAME_OBJECT, MONO_SCRIPT, Node, RECT_TRANSFORM, Reference, Scene,
+        TRANSFORM, array, array_mut, bad, fields, integer, local, name, object_bytes, ptr,
+        reference, string,
+    },
+};
+
 pub const SABER: &str = "assets/_customsaber.prefab";
 const WHACKER: &str = "assets/qosmetics/_whacker.prefab";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextureReference {
-    pub file_id: i32,
-    pub path_id: i64,
-}
+/// What a saber's trails and descriptor are made of.
+const CLASSES: [i32; 6] = [
+    GAME_OBJECT,
+    TRANSFORM,
+    BEHAVIOUR,
+    MONO_SCRIPT,
+    ASSET_BUNDLE,
+    RECT_TRANSFORM,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhackerDescriptor {
     pub name: String,
     pub author: String,
     pub description: String,
-    pub cover_image: Option<TextureReference>,
+    pub cover_image: Option<Reference>,
     pub has_trail: bool,
 }
 
@@ -44,7 +56,7 @@ fn map(
     limits: &Limits,
     report: &mut Vec<ReportEntry>,
 ) -> Result<WhackerDescriptor> {
-    let mut scene = Scene::read(file, limits)?;
+    let mut scene = Scene::read(file, limits, &CLASSES)?;
     let mut containers = scene.nodes.iter().filter(|(_, node)| node.class == 142);
     let (&bundle, _) = containers
         .next()
@@ -96,7 +108,7 @@ fn map(
                 }
                 let (mut metadata, cover) = read_descriptor(&node.value)?;
                 if let Some(cover) = cover {
-                    metadata.cover_image = cover_texture(file, limits, cover)?;
+                    metadata.cover_image = cover::texture(file, limits, cover)?;
                     if cover.path_id != 0 && metadata.cover_image.is_none() {
                         note(
                             report,
@@ -221,7 +233,7 @@ fn map(
     Ok(descriptor)
 }
 
-fn read_descriptor(value: &Value) -> Result<(WhackerDescriptor, Option<TextureReference>)> {
+fn read_descriptor(value: &Value) -> Result<(WhackerDescriptor, Option<Reference>)> {
     // The oldest descriptors contain only the name and author.
     let description = if value.get("Description").is_some() {
         name(value, "Description")?
@@ -241,185 +253,7 @@ fn read_descriptor(value: &Value) -> Result<(WhackerDescriptor, Option<TextureRe
     ))
 }
 
-pub(crate) fn cover_texture(
-    file: &SerializedFile<'_>,
-    limits: &Limits,
-    mut cover: TextureReference,
-) -> Result<Option<TextureReference>> {
-    if cover.path_id == 0 || cover.file_id != 0 {
-        return Ok(None);
-    }
-    if let Some(object) = file.object(cover.path_id)
-        && file.object_type(object)?.class_id == 213
-    {
-        let sprite = file.read_object(object, limits)?;
-        let render = sprite.field("m_RD")?;
-        cover = reference(render.field("texture")?)?;
-        // A sprite needs its atlas to resolve this field when it is packed.
-        if cover.path_id == 0 || cover.file_id != 0 {
-            return Ok(None);
-        }
-    }
-    Ok(file
-        .object(cover.path_id)
-        .filter(|object| {
-            file.object_type(object)
-                .is_ok_and(|kind| kind.class_id == 28)
-        })
-        .map(|_| cover))
-}
-
-pub(crate) struct Node {
-    pub(crate) class: i32,
-    pub(crate) value: Value,
-}
-
-pub(crate) struct Scene {
-    pub(crate) nodes: BTreeMap<i64, Node>,
-    pub(crate) transforms: BTreeMap<i64, i64>,
-    /// The class of every object in the file, also of those that are not read.
-    pub(crate) classes: BTreeMap<i64, i32>,
-    game_object_types: BTreeMap<i64, usize>,
-    pub(crate) unreadable_scripts: BTreeSet<i64>,
-    changed: BTreeSet<i64>,
-    added: BTreeMap<i64, usize>,
-    reserved: BTreeSet<i64>,
-    next_id: i64,
-}
-
 impl Scene {
-    fn read(file: &SerializedFile<'_>, limits: &Limits) -> Result<Self> {
-        Self::read_classes(file, limits, &[1, 4, 114, 115, 142, 224])
-    }
-
-    /// Reads the objects of the classes in `wanted`.
-    pub(crate) fn read_classes(
-        file: &SerializedFile<'_>,
-        limits: &Limits,
-        wanted: &[i32],
-    ) -> Result<Self> {
-        let mut scene = Self {
-            nodes: BTreeMap::new(),
-            transforms: BTreeMap::new(),
-            classes: BTreeMap::new(),
-            game_object_types: BTreeMap::new(),
-            unreadable_scripts: BTreeSet::new(),
-            changed: BTreeSet::new(),
-            added: BTreeMap::new(),
-            reserved: file.objects.iter().map(|object| object.path_id).collect(),
-            next_id: 1,
-        };
-        for object in &file.objects {
-            let class = file.object_type(object)?.class_id;
-            scene.classes.insert(object.path_id, class);
-            if !wanted.contains(&class) {
-                continue;
-            }
-            let value = match file.read_object(object, limits) {
-                Ok(value) => value,
-                Err(Error::Unsupported(_)) if class == 114 => {
-                    scene.unreadable_scripts.insert(object.path_id);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if matches!(class, 4 | 224)
-                && let Some(owner) = local(value.field("m_GameObject")?)?
-                && scene.transforms.insert(owner, object.path_id).is_some()
-            {
-                return Err(bad("GameObject has multiple transforms"));
-            }
-            if class == 1 {
-                scene
-                    .game_object_types
-                    .insert(object.path_id, object.type_index);
-            }
-            scene.nodes.insert(object.path_id, Node { class, value });
-        }
-        Ok(scene)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn empty() -> Self {
-        Self {
-            nodes: BTreeMap::new(),
-            transforms: BTreeMap::new(),
-            classes: BTreeMap::new(),
-            game_object_types: BTreeMap::new(),
-            unreadable_scripts: BTreeSet::new(),
-            changed: BTreeSet::new(),
-            added: BTreeMap::new(),
-            reserved: BTreeSet::new(),
-            next_id: 1,
-        }
-    }
-
-    fn node(&self, id: i64) -> Result<&Node> {
-        self.nodes
-            .get(&id)
-            .ok_or_else(|| bad(format!("no scene object {id}")))
-    }
-
-    fn class(&self, id: i64) -> Result<i32> {
-        Ok(self.node(id)?.class)
-    }
-
-    fn value(&self, id: i64) -> Result<&Value> {
-        Ok(&self.node(id)?.value)
-    }
-
-    fn value_mut(&mut self, id: i64) -> Result<&mut Value> {
-        self.changed.insert(id);
-        self.nodes
-            .get_mut(&id)
-            .map(|node| &mut node.value)
-            .ok_or_else(|| bad(format!("no scene object {id}")))
-    }
-
-    fn set(&mut self, id: i64, key: &str, value: Value) -> Result<()> {
-        *self.value_mut(id)?.field_mut(key)? = value;
-        Ok(())
-    }
-
-    fn transform(&self, game_object: i64) -> Result<i64> {
-        self.transforms
-            .get(&game_object)
-            .copied()
-            .ok_or_else(|| bad("missing transform"))
-    }
-
-    fn add(&mut self, class: i32, kind: usize, value: Value) -> Result<i64> {
-        while !self.reserved.insert(self.next_id) {
-            self.next_id = self
-                .next_id
-                .checked_add(1)
-                .ok_or_else(|| bad("object IDs exhausted"))?;
-        }
-        let id = self.next_id;
-        self.nodes.insert(id, Node { class, value });
-        self.added.insert(id, kind);
-        Ok(id)
-    }
-
-    fn attach(&mut self, owner: i64, component: i64) -> Result<()> {
-        array_mut(self.value_mut(owner)?.field_mut("m_Component")?)?
-            .push(fields([("component", ptr(0, component))]));
-        Ok(())
-    }
-
-    fn owner(&self, transform: i64) -> Result<i64> {
-        local(self.value(transform)?.field("m_GameObject")?)?
-            .ok_or_else(|| bad("Transform has no local GameObject"))
-    }
-
-    fn game_object(&self, transform: i64) -> Result<&Value> {
-        self.value(self.owner(transform)?)
-    }
-
-    fn is_leaf(&self, transform: i64) -> Result<bool> {
-        Ok(array(self.value(transform)?.field("m_Children")?)?.is_empty())
-    }
-
     /// Whether nothing is on a GameObject but its transform and scripts, which
     /// are removed.
     fn is_marker(&self, game_object: i64) -> Result<bool> {
@@ -432,26 +266,6 @@ impl Scene {
             }
         }
         Ok(true)
-    }
-
-    /// Lists the nodes from child upward, excluding the requested ancestor.
-    fn path_to(&self, mut child: i64, ancestor: i64) -> Result<Option<Vec<i64>>> {
-        let mut path = Vec::new();
-        let mut seen = BTreeSet::new();
-        while child != ancestor {
-            if !seen.insert(child) {
-                return Err(bad("cycle in Transform parents"));
-            }
-            if !matches!(self.class(child)?, 4 | 224) {
-                return Err(bad("hierarchy reference is not a Transform"));
-            }
-            path.push(child);
-            let Some(parent) = local(self.value(child)?.field("m_Father")?)? else {
-                return Ok(None);
-            };
-            child = parent;
-        }
-        Ok(Some(path))
     }
 
     fn relative_position(&self, path: &[i64]) -> Result<[f32; 3]> {
@@ -505,53 +319,6 @@ impl Scene {
         array_mut(self.value_mut(parent)?.field_mut("m_Children")?)?.push(ptr(0, transform));
         Ok((owner, transform))
     }
-
-    fn write(
-        self,
-        file: &mut SerializedFile<'_>,
-        limits: &Limits,
-        removed: &BTreeSet<i64>,
-    ) -> Result<()> {
-        file.objects
-            .retain(|object| !removed.contains(&object.path_id));
-        let mut total = object_bytes(file)?;
-        for (id, node) in self.nodes {
-            if removed.contains(&id) {
-                continue;
-            }
-            let previous_size = file.object(id).map_or(0, |object| object.data.len() as u64);
-            if let Some(&kind) = self.added.get(&id) {
-                if file.object(id).is_some() {
-                    file.replace_typed_value(id, kind, &node.value)?;
-                } else {
-                    file.add_value(id, kind, &node.value)?;
-                }
-            } else if self.changed.contains(&id) {
-                file.replace_object(id, &node.value)?;
-            } else {
-                continue;
-            }
-            total = total
-                .checked_sub(previous_size)
-                .ok_or_else(|| bad("object sizes underflow"))?
-                .checked_add(
-                    file.object(id)
-                        .ok_or_else(|| bad("missing edited object"))?
-                        .data
-                        .len() as u64,
-                )
-                .ok_or_else(|| bad("object sizes overflow"))?;
-            limits.check_unpacked(total)?;
-        }
-        Ok(())
-    }
-}
-
-fn object_bytes(file: &SerializedFile<'_>) -> Result<u64> {
-    file.objects.iter().try_fold(0u64, |size, object| {
-        size.checked_add(object.data.len() as u64)
-            .ok_or_else(|| bad("object sizes overflow"))
-    })
 }
 
 struct Trail {
@@ -1000,10 +767,6 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::Unsupported(message.into())
 }
 
-fn array(value: &Value) -> Result<&[Value]> {
-    value.as_array().ok_or_else(|| bad("expected an array"))
-}
-
 fn point_json(id: usize, is_top: bool) -> String {
     format!("{{\r\n  \"isTop\": {is_top},\r\n  \"trailId\": {id}\r\n}}")
 }
@@ -1024,37 +787,6 @@ fn color_json(color: &Value) -> Result<String> {
     ))
 }
 
-fn bad(message: impl Into<String>) -> Error {
-    Error::Malformed(message.into())
-}
-
-pub(crate) fn reference(value: &Value) -> Result<TextureReference> {
-    Ok(TextureReference {
-        file_id: i32::try_from(integer(value, "m_FileID")?)
-            .map_err(|_| bad("file ID out of range"))?,
-        path_id: integer(value, "m_PathID")?,
-    })
-}
-
-pub(crate) fn local(value: &Value) -> Result<Option<i64>> {
-    let ptr = reference(value)?;
-    Ok((ptr.file_id == 0 && ptr.path_id != 0).then_some(ptr.path_id))
-}
-
-fn integer(value: &Value, key: &str) -> Result<i64> {
-    value
-        .field(key)?
-        .as_i64()
-        .ok_or_else(|| bad(format!("{key} is not an integer")))
-}
-
-fn name<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value
-        .field(key)?
-        .as_str()
-        .ok_or_else(|| bad(format!("{key} is not UTF-8 text")))
-}
-
 fn note(report: &mut Vec<ReportEntry>, kind: &str, name: &str, fidelity: Fidelity, message: &str) {
     report.push(ReportEntry {
         kind: kind.into(),
@@ -1064,32 +796,6 @@ fn note(report: &mut Vec<ReportEntry>, kind: &str, name: &str, fidelity: Fidelit
     });
 }
 
-pub(crate) fn fields<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Struct(
-        fields
-            .into_iter()
-            .map(|(key, value)| (key.into(), value))
-            .collect(),
-    )
-}
-
-pub(crate) fn ptr(file_id: i32, path_id: i64) -> Value {
-    fields([
-        ("m_FileID", Value::I32(file_id)),
-        ("m_PathID", Value::I64(path_id)),
-    ])
-}
-
-pub(crate) fn string(s: &str) -> Value {
-    Value::String(s.as_bytes().to_vec())
-}
-
-fn array_mut(value: &mut Value) -> Result<&mut Vec<Value>> {
-    match value {
-        Value::Array(items) => Ok(items),
-        _ => Err(bad("expected an array")),
-    }
-}
 /// Produces deterministic package metadata with JSON string escaping.
 /// When a cover texture exists, the archive writer must supply thumbnail.png.
 /// Clear the cover reference if the archive writer cannot produce that file,
@@ -1708,6 +1414,8 @@ const TREE_224: &[Field] = &[
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn test_transform(
@@ -1806,17 +1514,9 @@ mod tests {
     }
 
     fn fixture_scene(nodes: BTreeMap<i64, Node>) -> Scene {
-        Scene {
-            nodes,
-            transforms: BTreeMap::new(),
-            classes: BTreeMap::new(),
-            game_object_types: BTreeMap::new(),
-            unreadable_scripts: BTreeSet::new(),
-            changed: BTreeSet::new(),
-            added: BTreeMap::new(),
-            reserved: BTreeSet::new(),
-            next_id: 10,
-        }
+        let mut scene = Scene::empty();
+        scene.nodes = nodes;
+        scene
     }
 
     #[test]

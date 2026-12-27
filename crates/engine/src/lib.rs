@@ -2,11 +2,11 @@
 //!
 //! This crate does no file, network or thread work. Heads own all of that.
 
-mod avatar;
 mod bundle;
 mod convert;
 mod d3d11;
 mod data;
+mod formats;
 mod inspect;
 mod multiview;
 mod package;
@@ -15,16 +15,15 @@ mod shader_object;
 mod shaderlab;
 mod stereo;
 mod urp;
-mod whacker;
 
-pub use avatar::{
-    AVATAR_SCHEMA, Avatar, AvatarDescription, AvatarRig, NodePath, TrackedPoints, describe_avatar,
-};
 pub use bundle_fairy_core::{
     Error, Fidelity, GraphicsApi, Limits, Pipeline, Platform, Report, ReportEntry, Result,
     StereoMode, TRANSLATOR_REVISION, TargetProfile,
 };
 pub use convert::{convert, pack_lzma};
+pub use formats::avatar::{
+    AVATAR_SCHEMA, Avatar, AvatarDescription, AvatarRig, NodePath, TrackedPoints, describe_avatar,
+};
 pub use inspect::{BundleInfo, Container, Inspection, inspect};
 #[doc(hidden)]
 pub use shader_object::{Blob as ShaderBlob, PlayerBlob, stage_variants};

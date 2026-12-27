@@ -1,17 +1,6 @@
-use std::collections::BTreeMap;
-
-use bundle_fairy_core::{Error, Limits};
-use bundle_fairy_unity::Value;
-
 use super::*;
-use crate::whacker::{Node, Scene, fields, ptr, string};
+use crate::formats::scene::{Node, fields, ptr, string};
 
-const GAME_OBJECT: i32 = 1;
-const TRANSFORM: i32 = 4;
-const SKINNED: i32 = 137;
-const ANIMATOR: i32 = 95;
-const BEHAVIOUR: i32 = 114;
-const SCRIPT: i32 = 115;
 const AVATAR_ASSET: i32 = 90;
 
 struct Prefab {
@@ -92,7 +81,7 @@ impl Prefab {
 
     /// A renderer is not read, only its class is known.
     fn renderer(&mut self, object: i64) {
-        let id = self.id(SKINNED);
+        let id = self.id(SKINNED_MESH_RENDERER);
         self.attach(object, id);
     }
 
@@ -111,8 +100,12 @@ impl Prefab {
     }
 
     fn script<const N: usize>(&mut self, object: i64, class: &str, data: [(&str, Value); N]) {
-        let script = self.id(SCRIPT);
-        self.node(script, SCRIPT, fields([("m_ClassName", string(class))]));
+        let script = self.id(MONO_SCRIPT);
+        self.node(
+            script,
+            MONO_SCRIPT,
+            fields([("m_ClassName", string(class))]),
+        );
         let id = self.id(BEHAVIOUR);
         let mut values = vec![
             ("m_GameObject".into(), ptr(0, object)),
@@ -472,12 +465,12 @@ fn missing_descriptor_is_unsupported() {
 #[test]
 fn a_bundle_without_the_avatar_prefab_is_unsupported() {
     let mut prefab = Prefab::new();
-    let bundle = prefab.id(142);
+    let bundle = prefab.id(ASSET_BUNDLE);
     let container = Value::Map(vec![(
         string("assets/_customsaber.prefab"),
         fields([("asset", ptr(0, prefab.root))]),
     )]);
-    prefab.node(bundle, 142, fields([("m_Container", container)]));
+    prefab.node(bundle, ASSET_BUNDLE, fields([("m_Container", container)]));
     assert!(matches!(
         find_prefab(&prefab.scene),
         Err(Error::Unsupported(_))
