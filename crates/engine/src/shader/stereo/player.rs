@@ -41,7 +41,7 @@ pub(super) fn convert_shader(
         let has_keyword = |keyword: &str| variants.iter().flatten().any(|word| word == keyword);
         plan.push(if variants.is_empty() {
             Source::Empty
-        } else if has_keyword(target) {
+        } else if has_keyword(target) || to_instanced && has_keyword(OWN_INSTANCED) {
             Source::Target
         } else if has_keyword(opposite) {
             Source::Opposite

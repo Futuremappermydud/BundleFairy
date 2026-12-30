@@ -116,22 +116,22 @@ The counts below are unique programs. `cargo xtask dxbc` prints them.
 
 ## What converts
 
-195 of the 212 assets convert to every target.
+205 of the 212 assets convert to every target.
 
 | Kind | SPI | Quest | PC URP | Quest URP |
 | --- | --- | --- | --- | --- |
 | `.saber` | 105 of 107 | 105 | 105 | 105 |
 | `.whacker` | 14 of 14 | 14 | 14 | 14 |
 | Notes | 21 of 21 | 21 | 21 | 21 |
-| Platforms | 25 of 25 | 25 | 22 | 22 |
+| Platforms | 25 of 25 | 25 | 25 | 25 |
 | Avatars | 18 of 18 | 18 | 18 | 18 |
-| Vivify, PC | 20 of 20 | 18 | 12 | 12 |
-| Vivify, Quest | 4 of 7 | 7, unchanged | 3 | 4 |
+| Vivify, PC | 20 of 20 | 18 | 20 | 18 |
+| Vivify, Quest | 4 of 7 | 7, unchanged | 4 | 7 |
 
 What converts to SPI also converts from there to SP. An asset that is already made for a target comes
 back unchanged.
 
-The other 17 are refused for at least one target. The manifest lists each refusal with the first
+The other 7 are refused for at least one target. The manifest lists each refusal with the first
 reason found, and `cargo xtask corpus` fails if one changes. Twelve more conversions to Quest do not
 go back to PC, for their geometry shaders: 3940, 6781 and the PC bundles of maps 43999, 43a4b, 538b8,
 50158 and 512ea.
@@ -141,7 +141,6 @@ go back to PC, for their geometry shaders: 3940, 6781 and the PC bundles of maps
 | Geometry shaders | the Quest bundles of maps 43999, 512ea and 538b8 | PC |
 | Several graphics APIs, and program format 201609010 | 5016, 5033 | all but SP, which they are |
 | More than 16 textures in one stage (up to 52, in lilToon) | both PC bundles of map 44384 | Quest |
-| More than two forward passes, `UsePass`, or an unknown `LightMode` | 5610, 6319, 7151, eight PC map bundles, and the Quest ones of maps 43a1f, 43999 and 512ea | URP |
 
 **Notes, platforms and avatars become a bare Android bundle.** Their shaders, textures and meshes
 are converted, but their scripts stay those of the PC mods, so no Quest mod is known to load them.
@@ -372,9 +371,59 @@ made-up inputs before and after conversion. Its README explains the rules and om
   In the game they are halves of one. Drawn like that, 306 variants of 78 shaders look different,
   because their patterns or distortion depend on screen positions. The conversion report warns about
   each of the 78.
-- **URP** output has not been drawn.
+- **URP** output was drawn in a Unity player instead. See below.
 - **No headset** has run any of it. For geometry shaders, start with a PC bundle of map 43a4b (3360852256
   or 2608972127): its grass uses every stage there is.
+
+## URP in a Unity player
+
+On 2026-12-29 a Unity 6000.4.7f1 player (URP 17.4.0, Direct3D 11, Radeon RX 9070 XT) drew whole assets:
+the PC bundles of 203 corpus assets, and 298 files chosen at random from the local collection (see [more
+sabers](#more-sabers)). BiRP drew each original one eye at a time. URP drew its `pc-urp-spi` version in
+instanced stereo with Unity's mock headset, at 512x512 for each eye. The scene was made up: a directional
+light, ambient light, a reflection, and a box behind the asset. The game, a headset and Quest output
+were not tested. The player's project is not in this repository.
+
+An asset looks the same if, in every part and eye, at most 3 pixels or 0.1% of those it covers differ by
+more than 8 of 255 in a channel. Up to 2% is a slight difference.
+
+| | Look the same | Slight | Different | Show nothing |
+| --- | --- | --- | --- | --- |
+| Random files | 266 of 298 | 16 | 14 | 2 |
+| Corpus | 160 of 203 | 14 | 28 | 1 |
+
+Together, 307 of 354 sabers look the same, 47 of 49 avatars, all 33 notes, 28 of 41 platforms, 7 of 20 map
+bundles and 4 of 4 others. As a control, 24 originals that BiRP drew twice were identical, and 24 that URP
+drew without conversion all looked different. These are the reasons for the 72 that differ:
+
+- **The screen copy (25):** URP's has no transparent objects in it, and is read without smoothing. With
+  smoothing, and without other transparent materials, 23 look the same and one still differs by 0.45%.
+  `MC 01 - Black Hole` reads it before URP has made it. Drawn later, 3.0% differs instead of 9.6%.
+- **Lights (5):** those in two bundles each of the maps `Fall Away` and `Sweet Memories` do not reach
+  their shaders in URP. The ones on particles of the platform `INZO` make URP lose the directional light.
+- **Stereo (27):** fine patterns or a few pixels at edges (17), shaders that already have stereo bugs in the
+  original (7), and shaders that show each eye something else on purpose (3).
+- **Order (13):** things in exactly the same place are drawn in another order.
+- **Materials (2):** an empty slot.
+
+The first drawing also found four gaps in the conversion, in 16 of these assets: the height of the screen
+copy, `Vertex` passes, `Lighting On` and high render queues (see [shader translation](shaders.md#birp-to-urp)).
+With them fixed, five of the 16 look the same, and the others are among the 25 above. None of the 43 assets
+that were drawn again got worse.
+
+Of the 3,485 distinct files in the local collection, 199 convert differently since then, and none is newly
+refused. 155 have D3D11 programs that read the height, 23 a queue over 5000, 21 a `Vertex` pass and 3 a
+pass with `Lighting On`. The first drawing did not have 185 of them. 51 of those were drawn too, converted
+without and with the fixes: 23 looked the same before and 35 do now, and none got worse. The other 16 differ
+for the reasons above, mostly the screen copy.
+
+**Read too early:** URP copies the screen after queue 2500, so a material in an earlier queue reads an empty
+copy. In 407 files of the collection there is one whose shader can read it. In 382 of them the names of all
+such shaders begin with `BeatSaber/Uber`. Of the 68 drawn assets with one, it shows in four. The conversion
+does not change this, because four others differ more if such materials are drawn later.
+
+Whether the game's URP makes a copy of the screen is not known. 820 of 3,478 files in the collection read
+one.
 
 ## PC/Quest pairs
 
@@ -460,26 +509,41 @@ On 2026-12-23, 254 PC sabers that were not in the corpus then were converted, wi
 On 2026-12-26, a local collection of 3,628 files of all kinds was used to find what still fails. These
 counts are of files that are refused, before and after the fixes that followed. Files that converted
 before were not all converted again, only a random 215 of them, which still do. Geometry shaders were
-not supported yet.
+not supported yet. The last column is from 2026-12-29, with geometry shaders and later fixes. That time
+every file was converted for every target.
 
-| Target | Before | After |
-| --- | --- | --- |
-| `pc-birp-spi` | 19 | 13 |
-| `pc-birp-sp` | 7 | 1 |
-| `quest-birp-multiview` | 82 | 26 |
-| `pc-urp-spi` | 37 | 21 |
-| `quest-urp-multiview` | 106 | 35 |
+| Target | Before | After | 2026-12-29 |
+| --- | --- | --- | --- |
+| `pc-birp-spi` | 19 | 13 | 3 |
+| `pc-birp-sp` | 7 | 1 | 1 |
+| `quest-birp-multiview` | 82 | 26 | 5 |
+| `pc-urp-spi` | 37 | 21 | 4 |
+| `quest-urp-multiview` | 106 | 35 | 7 |
 
 - **Whackers:** with their PC half taken away, 412 of 416 get a new one for SPI. Before, 58 did,
   because many Quest halves also hold `STEREO_INSTANCING_ON` or GLES2 programs. The other four have
   crunched ETC textures (formats 64 and 65), or a shader with only GLES2 programs.
-- **Still refused for Quest:** geometry shaders (9), more than 1 GiB once unpacked (7), too many
+- **Refused for Quest on 2026-12-26:** geometry shaders (9), more than 1 GiB once unpacked (7), too many
   shader variants (3), texture arrays (2), program format 201609010 (2), and one each for a 3D
   texture, hull patch data and a missing fragment variant.
 - **Drawn:** 143 distinct variants from six of the files that failed for some target, converted
   from PC to Quest. All match D3D11 in both eyes. The other files were converted without drawing
   them. One shader (`DawnXofXFear/Crazy_Fresnel`) only has stereo variants, and is compared with
   its single-pass one.
+- **Refused on 2026-12-29** are seven files. 5016 and 5033 are in the corpus. The platforms
+  `Cherry Grove` and `Cherry Grove (Perf)` and the saber `LYX-Hilted` have more than 16 textures in one
+  stage, so they do not convert to Quest. The platform `MWT-Path` has more than three forward passes in
+  a subshader, so it does not convert to URP. The whacker `T7-EngimaV2` has no PC half, and a shader
+  with only GLES2 programs, so it does not convert to PC or URP.
+- **Drawn on 2026-12-29:** the five files that the last fixes were for, which are the avatar `Ambi`, the
+  sabers `iSF-Turbined`, `ATK-Leviathan` and `MC 02B - Copper`, and the platform `Reflects Dojo -
+  Soloroom`. They have 1,045 variants for Quest. 1,014 match D3D11 in both eyes. 18 are empty, all in the
+  outline pass of `VRM/MToon`. The other 13 are of the platform, and the test causes the difference:
+  `Standard` (10) and `GrainBaker` (1) match when Apple's OpenGL draws them, and two debug views of
+  Unity's post-processing package do when both renderers get structured buffers of the same size. There
+  and back, 1,025 of 1,043 look the same and 18 are empty. For SPI, 1,196 of 1,340 match and 144 are
+  empty, all in that outline pass. The platform's `Uber` and `FinalPass` are left as they are for SPI,
+  so they were not drawn. Copper's hull shaders are dropped, and the test cannot show what that loses.
 
 ## Gaps
 

@@ -28,7 +28,7 @@ const SCALE_OFFSET_ROW: u32 = 66;
 const IDENTITY_SCALE_OFFSET: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 
 /// Maximum number of temporary registers allowed in SM4/SM5 bytecode.
-const MAX_TEMPS: u32 = 4096;
+pub(crate) const MAX_TEMPS: u32 = 4096;
 /// Maximum number of 32-bit values that one run of a geometry shader may emit.
 const MAX_GEOMETRY_VALUES: u64 = 1024;
 /// Set in `SFI0` by shaders that choose a slice outside a geometry shader.
@@ -109,6 +109,20 @@ pub fn highest_varying(container: &[u8]) -> Result<Option<u32>> {
         }
     }
     Ok(highest)
+}
+
+/// Whether a program picks the slice of the target that it draws into.
+pub fn writes_slice(container: &[u8]) -> Result<bool> {
+    for chunk in dxbc::chunks(container)? {
+        if SignatureDirection::of(chunk.tag) == Some(SignatureDirection::Output) {
+            let elements = Signature::decode(chunk.tag, chunk.data)?.elements;
+            let slice = SignatureSemantic::RenderTargetArrayIndex;
+            if elements.iter().any(|item| item.system == slice) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Rewrites one program. It comes back unchanged if stereo does not affect it.
@@ -438,13 +452,7 @@ impl Pass<'_> {
     }
 
     fn body(&mut self, body: &mut Vec<Instruction>) -> Result<bool> {
-        let temp = body
-            .iter()
-            .find_map(|item| match item {
-                Instruction::Declaration(Declaration::Temps(count)) => Some(*count),
-                _ => None,
-            })
-            .unwrap_or(0);
+        let temp = temps(body);
         let coordinates = temp
             .checked_add(1)
             .filter(|count| *count <= MAX_TEMPS)
@@ -609,38 +617,7 @@ impl Pass<'_> {
             .and_then(|count| count.checked_add(u32::from(needs.eye_float)))
             .filter(|count| *count <= MAX_TEMPS)
             .ok_or_else(|| unsupported("no free temporary register for stereo"))?;
-        let mut has_temps = false;
-        for item in body.iter_mut() {
-            if let Instruction::Declaration(Declaration::Temps(temps)) = item {
-                *temps = count;
-                has_temps = true;
-            }
-        }
-        if !has_temps {
-            declarations.push(Declaration::Temps(count));
-        }
-        let is_code = |item: &Instruction| {
-            matches!(item, Instruction::Operation(operation) if !matches!(
-                operation.opcode,
-                Opcode::HsDecls | Opcode::HsForkPhase | Opcode::HsJoinPhase
-            ))
-        };
-        let start = body.iter().position(is_code).unwrap_or(body.len());
-        body.splice(start..start, code.into_iter().map(Instruction::Operation));
-        let before = |item: &Instruction| {
-            is_code(item)
-                || matches!(
-                    item,
-                    Instruction::Declaration(
-                        Declaration::Temps(_) | Declaration::IndexableTemp { .. }
-                    )
-                )
-        };
-        let at = body.iter().position(before).unwrap_or(body.len());
-        body.splice(
-            at..at,
-            declarations.into_iter().map(Instruction::Declaration),
-        );
+        prepend(body, count, declarations, code);
         Ok(())
     }
 
@@ -1069,6 +1046,53 @@ pub(crate) fn decode_program(chunks: &[Chunk]) -> Result<Program> {
         .find(|chunk| matches!(&chunk.tag, b"SHDR" | b"SHEX"))
         .ok_or_else(|| Error::Malformed("shader container without a program".into()))?;
     Program::decode(chunk.data)
+}
+
+/// How many temporary registers a program declares.
+pub(crate) fn temps(body: &[Instruction]) -> u32 {
+    let count = body.iter().find_map(|item| match item {
+        Instruction::Declaration(Declaration::Temps(count)) => Some(*count),
+        _ => None,
+    });
+    count.unwrap_or(0)
+}
+
+/// Puts declarations and code before the first operation, and declares this many
+/// temporary registers.
+pub(crate) fn prepend(
+    body: &mut Vec<Instruction>,
+    temps: u32,
+    mut declarations: Vec<Declaration>,
+    code: Vec<Operation>,
+) {
+    let mut has_temps = false;
+    for item in body.iter_mut() {
+        if let Instruction::Declaration(Declaration::Temps(count)) = item {
+            *count = temps;
+            has_temps = true;
+        }
+    }
+    if !has_temps {
+        declarations.push(Declaration::Temps(temps));
+    }
+    let is_code = |item: &Instruction| {
+        matches!(item, Instruction::Operation(operation) if !matches!(
+            operation.opcode,
+            Opcode::HsDecls | Opcode::HsForkPhase | Opcode::HsJoinPhase
+        ))
+    };
+    let start = body.iter().position(is_code).unwrap_or(body.len());
+    body.splice(start..start, code.into_iter().map(Instruction::Operation));
+    let before = |item: &Instruction| {
+        is_code(item)
+            || matches!(
+                item,
+                Instruction::Declaration(Declaration::Temps(_) | Declaration::IndexableTemp { .. })
+            )
+    };
+    let at = body.iter().position(before).unwrap_or(body.len());
+    let declarations = declarations.into_iter().map(Instruction::Declaration);
+    body.splice(at..at, declarations);
 }
 
 /// Vertices that a hull, domain or geometry shader takes in at a time.

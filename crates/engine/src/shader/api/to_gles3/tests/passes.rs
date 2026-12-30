@@ -617,3 +617,45 @@ fn unity_export_restores_material_switch_with_shared_vertex_code() {
     assert_eq!(shader.matches("void bf_frag").count(), 2);
     assert_eq!(shader.matches("#pragma fragment").count(), 1);
 }
+
+/// Gives the keyword of a letter another name.
+fn rename(shader: &mut Value, letter: u8, name: &str) {
+    let form = shader.field_mut("m_ParsedForm").unwrap();
+    let names = array_mut(form.field_mut("m_KeywordNames").unwrap()).unwrap();
+    names[usize::from(letter - b'A')] = Value::String(name.into());
+}
+
+#[test]
+fn stereo_modes_of_the_post_processing_package_are_left_out() {
+    let all = &["", "A", "I", "W", "AI", "AW"];
+    let mut both = shader(true, &[(Stage::Vertex, all), (Stage::Pixel, all)]);
+    rename(&mut both, b'I', "STEREO_INSTANCING_ENABLED");
+    rename(&mut both, b'W', "STEREO_DOUBLEWIDE_TARGET");
+    let notes = convert_shader(&mut both.clone(), &Limits::default()).unwrap();
+    assert!(notes.contains(POST_PROCESSING_NOTE), "{notes:?}");
+    for stage in ["progVertex", "progFragment"] {
+        let (_, found) = converted(both.clone(), stage);
+        let words: Vec<_> = found.iter().map(|one| one.keywords.join(" ")).collect();
+        assert_eq!(words, ["", MULTIVIEW, "A", &format!("A {MULTIVIEW}")]);
+    }
+}
+
+#[test]
+fn keywords_that_only_come_with_shadows_need_to_change_nothing() {
+    let missing = "a shader that always has screen shadows";
+    for (vertices, refused) in [
+        // With shadows, `M` makes no difference.
+        (&["", "S", "MS"][..], false),
+        // Nothing tells what it does.
+        (&["", "MS"], true),
+        (&["MS"], true),
+    ] {
+        let pixels: &[&str] = &[""];
+        let mut shader = shader(true, &[(Stage::Vertex, vertices), (Stage::Pixel, pixels)]);
+        rename(&mut shader, b'S', SCREEN_SHADOWS);
+        match refused {
+            true => assert_eq!(refusal(shader), missing),
+            false => assert_eq!(converted(shader, "progVertex").1.len(), 6),
+        }
+    }
+}

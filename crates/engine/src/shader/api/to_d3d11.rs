@@ -806,7 +806,7 @@ fn layouts(stereo: bool) -> Vec<SharedBuffer> {
                 slot: 0,
                 name: (*name).to_owned(),
                 members: members.iter().map(member).collect(),
-                element_rows: None,
+                element: None,
             },
             size: *size,
         })

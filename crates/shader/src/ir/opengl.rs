@@ -297,6 +297,8 @@ mod tests {
             vertex.blocks.push(crate::ir::Block {
                 name: name.into(),
                 rows: 1,
+                array: "Items".into(),
+                members: Vec::new(),
             });
         }
         let varying = |stage| {

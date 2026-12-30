@@ -3,7 +3,7 @@
 use bundle_fairy_core::{Error, Result};
 use bundle_fairy_shader::{
     glsl::{Linked, STEREO_MATRICES},
-    ir::{Scalar, TextureShape, Uniform},
+    ir::{Block, Scalar, TextureShape, Uniform},
 };
 use bundle_fairy_unity::{
     ConstantBufferInfo, ShaderBinding, ShaderBindingKind, ShaderParameter, ShaderProgram,
@@ -54,7 +54,7 @@ pub(super) fn describe(
                 let source = buffers
                     .find(|buffer| buffer.name == block.name)
                     .ok_or_else(|| Error::Malformed(format!("no buffer {}", block.name)))?;
-                instanced(source)?
+                instanced(source, block)?
             }
         };
         program.bindings.push(ShaderBinding {
@@ -147,9 +147,10 @@ fn stereo_globals() -> ConstantBufferInfo {
 
 /// A buffer with one structure for each instance. Unity declares two and lets
 /// the player raise that.
-fn instanced(source: &ConstantBufferInfo) -> Result<ConstantBufferInfo> {
+fn instanced(source: &ConstantBufferInfo, block: &Block) -> Result<ConstantBufferInfo> {
     const DECLARED: i32 = 2;
-    let structs: Vec<StructParameter> = source
+    let (offsets, end) = block.opengl_layout();
+    let mut structs: Vec<StructParameter> = source
         .structs
         .iter()
         .map(|item| StructParameter {
@@ -157,6 +158,15 @@ fn instanced(source: &ConstantBufferInfo) -> Result<ConstantBufferInfo> {
             ..item.clone()
         })
         .collect();
+    for item in &mut structs {
+        item.size = item.size.max(signed(end.next_multiple_of(16))?);
+        for member in &mut item.members {
+            let mut places = block.members.iter().zip(&offsets);
+            if let Some((_, offset)) = places.find(|(known, _)| known.name == member.name) {
+                member.offset = signed(*offset)?;
+            }
+        }
+    }
     let size = structs.iter().try_fold(0i32, |size, item| {
         size.checked_add(item.size.checked_mul(DECLARED)?)
     });

@@ -429,9 +429,13 @@ fn urp_or_birp_value(
         (Runtime::Urp, "_ScaledScreenParams") | (_, "_ScreenParams") => {
             fixed(&[128.0, 128.0, 1.0 + 1.0 / 128.0, 1.0 + 1.0 / 128.0])
         }
-        (Runtime::Urp, "_CameraOpaqueTexture_TexelSize")
-        | (Runtime::Birp, "_GrabTexture_TexelSize")
-        | (_, "_CameraDepthTexture_TexelSize") => fixed(&[1.0 / 128.0, 1.0 / 128.0, 128.0, 128.0]),
+        // Measured in Unity 6000.4.7f1: only this one has a negative height.
+        (Runtime::Birp, "_GrabTexture_TexelSize") => {
+            fixed(&[1.0 / 128.0, -1.0 / 128.0, 128.0, 128.0])
+        }
+        (Runtime::Urp, "_CameraOpaqueTexture_TexelSize") | (_, "_CameraDepthTexture_TexelSize") => {
+            fixed(&[1.0 / 128.0, 1.0 / 128.0, 128.0, 128.0])
+        }
         // Perspective camera (unity_OrthoParams.w == 0) in both URP and BiRP.
         (_, "unity_OrthoParams") => fixed(&[128.0, 128.0, 0.0, 0.0]),
         // Realistic distortion strength from `URP_Distortion.shader` so packed

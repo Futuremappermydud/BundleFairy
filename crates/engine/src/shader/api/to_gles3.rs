@@ -12,8 +12,7 @@ use bundle_fairy_shader::{
     ir::{self, CameraNames, TextureShape},
 };
 use bundle_fairy_unity::{
-    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderEntry, ShaderParameters,
-    ShaderProgram, ShaderPrograms, Value,
+    SerializedFile, ShaderEntry, ShaderParameters, ShaderProgram, ShaderPrograms, Value,
 };
 
 use super::*;
@@ -40,6 +39,11 @@ const TESSELLATION_NOTE: &str = "tessellation is evaluated at triangle corners, 
 const NO_PROGRAMS: &str = "has no programs";
 const SCREENS_NOTE: &str = "its instanced variants say which textures hold an image for each eye";
 const GEOMETRY_NOTE: &str = "it has a geometry shader, which has not been checked on Quest";
+/// Stereo modes of Unity's post-processing package. Its script turns them on, and
+/// has none for multiview.
+const POST_PROCESSING_STEREO: [&str; 2] = ["STEREO_INSTANCING_ENABLED", "STEREO_DOUBLEWIDE_TARGET"];
+const POST_PROCESSING_NOTE: &str = "variants for the post-processing package's own stereo modes, which Quest does not have, are left out";
+const UNCLEAR_NOTE: &str = "for some keywords several pixel variants fit equally well, and Unity may draw with another one than this uses";
 /// The bits of the hull and domain stages in a pass's `m_ProgramMask`.
 const PATCH_PROGRAMS: i64 = 0x30;
 
@@ -306,7 +310,7 @@ impl Output<'_> {
                 ));
             }
         }
-        let links = links(&vertices, &fragments, Variant::words)?;
+        let links = links(&vertices, &fragments, Variant::words, contents)?;
         let linked_geometries = if has_geometry {
             let geometries =
                 geometry_variants(&links, [&vertices, &fragments, &geometries], Variant::words)?;
@@ -326,7 +330,11 @@ impl Output<'_> {
                 vertex,
                 fragment,
                 donor,
+                is_unclear,
             } = link;
+            if is_unclear {
+                self.notes.insert(UNCLEAR_NOTE);
+            }
             let mut parsed = vertex.parsed.clone();
             if !extra.is_empty() {
                 add_keywords(&mut parsed, &donor.parsed, &extra, (form, pass))?;
@@ -450,7 +458,7 @@ impl Output<'_> {
     }
 
     fn variants(
-        &self,
+        &mut self,
         form: &Value,
         pass: &Value,
         stage: &str,
@@ -463,6 +471,11 @@ impl Output<'_> {
             let is_stereo = |word: &str| [SINGLE_PASS, INSTANCED, MULTIVIEW].contains(&word);
             let stereo = words.iter().map(String::as_str);
             if !stereo.filter(|word| is_stereo(word)).eq(origin.keyword()) {
+                continue;
+            }
+            let of_package = |word: &String| POST_PROCESSING_STEREO.contains(&word.as_str());
+            if words.iter().any(of_package) {
+                self.notes.insert(POST_PROCESSING_NOTE);
                 continue;
             }
             let mut program = self.source.resolve(pass, stage, &variant)?;
@@ -661,16 +674,6 @@ struct Stages<'a> {
     fragment: &'a Variant,
 }
 
-/// Everything in a program that its translation depends on, so not its
-/// keywords.
-type Contents<'a> = (
-    [i32; 2],
-    &'a [u8],
-    &'a [[i32; 2]],
-    &'a [ConstantBufferInfo],
-    &'a [ShaderBinding],
-);
-
 impl<'a> Stages<'a> {
     fn contents(self) -> [Option<Contents<'a>>; 5] {
         let (hull, domain) = self.patch.unzip();
@@ -681,16 +684,7 @@ impl<'a> Stages<'a> {
             self.geometry,
             Some(self.fragment),
         ]
-        .map(|variant| {
-            let program = &variant?.program;
-            Some((
-                [program.version, program.kind],
-                program.code.as_slice(),
-                program.channels.as_slice(),
-                program.buffers.as_slice(),
-                program.bindings.as_slice(),
-            ))
-        })
+        .map(|variant| variant.map(contents))
     }
 }
 

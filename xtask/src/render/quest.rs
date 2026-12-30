@@ -372,7 +372,13 @@ fn combinations(
     vertices: &BTreeSet<BTreeSet<String>>,
     fragments: &BTreeSet<BTreeSet<String>>,
 ) -> BTreeSet<BTreeSet<String>> {
-    const STEREO: [&str; 2] = ["UNITY_SINGLE_PASS_STEREO", "STEREO_INSTANCING_ON"];
+    // The last two are of Unity's post-processing package. We leave them out.
+    const STEREO: [&str; 4] = [
+        "UNITY_SINGLE_PASS_STEREO",
+        "STEREO_INSTANCING_ON",
+        "STEREO_INSTANCING_ENABLED",
+        "STEREO_DOUBLEWIDE_TARGET",
+    ];
     let mono = |words: &&BTreeSet<String>| STEREO.iter().all(|word| !words.contains(*word));
     let known: BTreeSet<_> = fragments.iter().flatten().collect();
     let shared: BTreeSet<_> = vertices.iter().flatten().cloned().collect();

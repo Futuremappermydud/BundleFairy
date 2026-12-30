@@ -10,13 +10,14 @@ use super::{
     Binary, Block, Comparison, Expr, ExprKind, Function, Module, Place, Sample, SampleMode, Scalar,
     Statement, Texture, TextureShape, Type, Unary, Uniform, Varying,
     flow::{self, Class, Outside, Storage},
+    instances,
 };
 use crate::{
     dxbc::{self, ComponentType, Signature, SignatureElement, SignatureSemantic},
     sm5::{
         Components, Control, Declaration, Dimension, Index, InfoReturn, Instruction, Interpolation,
         MinPrecision, Opcode, Operand, OperandKind, Operation, Program, RegisterFile, Stage,
-        SystemName, SystemValue, TessDomain, TessOutput, Test,
+        SystemName, TessDomain, TessOutput, Test,
     },
 };
 
@@ -38,12 +39,22 @@ pub struct BufferLayout {
     pub slot: u32,
     pub name: String,
     pub members: Vec<MemberLayout>,
-    /// The 16-byte rows in each element, if the buffer holds an array of
-    /// structures.
-    pub element_rows: Option<u32>,
+    /// Set if the buffer holds an array of structures and nothing else.
+    pub element: Option<ElementLayout>,
 }
 
+/// One structure of the array that a buffer holds.
 #[derive(Debug, Clone)]
+pub struct ElementLayout {
+    /// The name of the array.
+    pub name: String,
+    /// 16-byte rows.
+    pub rows: u32,
+    /// Offsets are from the start of the structure.
+    pub members: Vec<MemberLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberLayout {
     pub name: String,
     /// Bytes from the start of the buffer.
@@ -56,13 +67,13 @@ pub struct MemberLayout {
 }
 
 impl MemberLayout {
-    fn rows(&self) -> u32 {
+    pub(crate) fn rows(&self) -> u32 {
         let each = if self.is_matrix { 4 } else { 1 };
         self.array_size.max(1).saturating_mul(each)
     }
 
     /// The row and component at a byte offset.
-    fn at(&self, offset: u32) -> Option<(u32, u8)> {
+    pub(crate) fn at(&self, offset: u32) -> Option<(u32, u8)> {
         let relative = offset.checked_sub(self.offset)?;
         // A vector can start in the middle of a row, but an array cannot.
         let (row, rest) = (relative / 16, relative % 16);
@@ -140,6 +151,7 @@ pub fn lower(input: &StageInput) -> Result<Module> {
     lower.signature_inputs(&inputs)?;
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
+    instances::check_indexes(&mut lower.module)?;
     Ok(lower.module)
 }
 
@@ -327,6 +339,7 @@ pub fn lower_tessellation(
     }
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
+    instances::check_indexes(&mut lower.module)?;
     Ok(lower.module)
 }
 
@@ -348,47 +361,29 @@ fn check_patches(hull: &Program) -> Result<()> {
 }
 
 fn check_hull(hull: &Program) -> Result<()> {
-    use Declaration as D;
     check_patches(hull)?;
     // Without a control-point phase the hull stage forwards the inputs. The
-    // patch phase may only write tessellation factors or private temporaries.
-    let mut factors = Vec::new();
+    // patch phases may write any output: the factors go away with subdivision,
+    // and `specialize_domain` refuses a domain program that reads the others.
     for instruction in &hull.instructions {
-        match instruction {
-            Instruction::Declaration(D::Output {
-                register,
-                system:
-                    Some(SystemValue {
-                        name:
-                            SystemName::FinalTriUeq0EdgeTessFactor
-                            | SystemName::FinalTriVeq0EdgeTessFactor
-                            | SystemName::FinalTriWeq0EdgeTessFactor
-                            | SystemName::FinalTriInsideTessFactor,
-                        ..
-                    }),
-            }) => factors.push(register_number(register)?),
-            Instruction::Declaration(D::Output { .. }) => {
-                return Err(unsupported("hull patch data"));
-            }
-            Instruction::Operation(op)
-                if matches!(
-                    op.opcode,
-                    Opcode::HsControlPointPhase
-                        | Opcode::Discard
-                        | Opcode::Call
-                        | Opcode::Callc
-                        | Opcode::Sync
-                ) || op.operands.iter().take(op.opcode.destinations()).any(
-                    |dest| match dest.register() {
-                        Some((RegisterFile::Temp | RegisterFile::Null, _)) => false,
-                        Some((RegisterFile::Output, Some(reg))) => !factors.contains(&reg),
-                        _ => true,
-                    },
-                ) =>
-            {
-                return Err(unsupported("hull control-point changes or side effects"));
-            }
-            _ => {}
+        let Instruction::Operation(op) = instruction else {
+            continue;
+        };
+        let has_effects = matches!(
+            op.opcode,
+            Opcode::HsControlPointPhase
+                | Opcode::Discard
+                | Opcode::Call
+                | Opcode::Callc
+                | Opcode::Sync
+        );
+        let mut written = op.operands.iter().take(op.opcode.destinations());
+        let goes_away = |dest: &Operand| {
+            use RegisterFile::{Null, Output, Temp};
+            matches!(dest.register(), Some((Temp | Null | Output, _)))
+        };
+        if has_effects || !written.all(goes_away) {
+            return Err(unsupported("hull control-point changes or side effects"));
         }
     }
     Ok(())
@@ -913,15 +908,34 @@ impl Lower<'_> {
         let buffer = buffers
             .find(|buffer| buffer.slot == slot)
             .ok_or_else(|| Error::Malformed(format!("cb{slot} has no name")))?;
-        if let Some(rows) = buffer.element_rows {
-            identifier(&buffer.name)?;
+        if let Some(element) = &buffer.element {
+            let start = match row {
+                Index::Immediate(row) => *row,
+                Index::Relative { offset, .. } => offset.unwrap_or(0),
+            };
+            let start = start.checked_rem(element.rows).unwrap_or_default();
+            for component in components {
+                let offset = start * 16 + u32::from(*component) * 4;
+                if !element.members.iter().any(|item| item.at(offset).is_some()) {
+                    return Err(Error::Unsupported(format!(
+                        "{} has no name at row {start}",
+                        buffer.name
+                    )));
+                }
+            }
             let known = self.module.blocks.iter();
             let block = match known.clone().position(|block| block.name == buffer.name) {
                 Some(block) => block,
                 None => {
+                    identifier(&buffer.name)?;
+                    instances::check_names(element)?;
+                    let mut members = element.members.clone();
+                    members.sort_by_key(|member| member.offset);
                     self.module.blocks.push(Block {
                         name: buffer.name.clone(),
-                        rows,
+                        rows: element.rows,
+                        array: element.name.clone(),
+                        members,
                     });
                     self.module.blocks.len() - 1
                 }
@@ -1771,7 +1785,7 @@ fn scalar(component: ComponentType) -> Result<Scalar> {
 }
 
 /// Names go into the source as they are, so nothing else may pass.
-fn identifier(name: &str) -> Result<()> {
+pub(super) fn identifier(name: &str) -> Result<()> {
     let valid = name
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '_');

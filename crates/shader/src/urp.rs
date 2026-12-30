@@ -4,6 +4,9 @@
 //! layout, and folds URP-only constant uniforms (`_GlobalMipBias`,
 //! `_RTHandleScale`, `_ScaleBiasRt`, `_ScaleBias`) to their BiRP fallback
 //! constants so they are not read as zero in the built-in pipeline.
+//!
+//! In both directions, it turns the sign of constants that the pipelines give
+//! opposite signs.
 
 use std::collections::BTreeMap;
 
@@ -11,8 +14,14 @@ use bundle_fairy_core::{Error, Result};
 
 use crate::{
     dxbc,
-    sm5::{Components, Declaration, Index, Instruction, Operand, OperandKind, RegisterFile},
-    stereo::{FeatureEdit, GLOBALS_ROWS, constant, decode_program, rebuild_container},
+    sm5::{
+        Component, ComponentMask, Components, Declaration, Index, Instruction, MinPrecision,
+        Opcode, Operand, OperandKind, Operation, Program, RegisterFile, Stage,
+    },
+    stereo::{
+        FeatureEdit, GLOBALS_ROWS, MAX_TEMPS, constant, decode_program, prepend, rebuild_container,
+        temps,
+    },
 };
 
 /// A URP-only uniform in a constant buffer whose reads are replaced by fixed
@@ -27,14 +36,25 @@ pub struct ConstantOverride {
     pub values: [f32; 4],
 }
 
+/// Some of the four numbers in one row of a constant buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstantLanes {
+    pub slot: u32,
+    pub row: u32,
+    /// Bitmask of components within the 16-byte row (`bit 0 = X .. bit 3 = W`).
+    pub mask: u8,
+}
+
 /// Constant-buffer edits to apply to one D3D11 program when moving from URP to
 /// BiRP.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BuiltInInput {
     /// Constant-buffer slot of URP's `UnityStereoViewBuffer`, if bound.
     pub stereo_view_buffer: Option<u32>,
     /// URP-only scalar/vector uniforms to fold to constants.
     pub constants: Vec<ConstantOverride>,
+    /// Numbers that have the opposite sign in BiRP.
+    pub negated: Vec<ConstantLanes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +98,7 @@ pub fn stereo_view_row(row: u32) -> Result<u32> {
 /// Rewrites one D3D11 DXBC container for BiRP. Returns `changed: false` and the
 /// original bytes if no instruction or declaration had to change.
 pub fn to_built_in(container: &[u8], input: &BuiltInInput) -> Result<BuiltInOutput> {
-    if input.stereo_view_buffer.is_none() && input.constants.is_empty() {
+    if *input == BuiltInInput::default() {
         return Ok(BuiltInOutput {
             container: container.to_vec(),
             changed: false,
@@ -137,7 +157,8 @@ pub fn to_built_in(container: &[u8], input: &BuiltInInput) -> Result<BuiltInOutp
         }
     }
 
-    let changed = state.remapped_stereo_view || state.folded_constants;
+    let is_negated = negate(&mut program, &input.negated)?;
+    let changed = state.remapped_stereo_view || state.folded_constants || is_negated;
     if !changed {
         return Ok(BuiltInOutput {
             container: container.to_vec(),
@@ -154,6 +175,135 @@ pub fn to_built_in(container: &[u8], input: &BuiltInInput) -> Result<BuiltInOutp
         remapped_stereo_view: state.remapped_stereo_view,
         folded_constants: state.folded_constants,
     })
+}
+
+/// Has one D3D11 program read these constants with the opposite sign. Returns
+/// `None` if it reads none of them.
+pub fn negate_constants(container: &[u8], lanes: &[ConstantLanes]) -> Result<Option<Vec<u8>>> {
+    if lanes.is_empty() {
+        return Ok(None);
+    }
+    let chunks = dxbc::chunks(container)?;
+    let mut program = decode_program(&chunks)?;
+    if !negate(&mut program, lanes)? {
+        return Ok(None);
+    }
+    rebuild_container(&chunks, &program, &Vec::new(), FeatureEdit::Keep).map(Some)
+}
+
+/// A row of a constant buffer that a program reads from a register instead.
+struct RowCopy {
+    slot: u32,
+    row: u32,
+    /// The numbers whose sign changes.
+    mask: u8,
+    /// `None` as long as nothing reads it.
+    temp: Option<u32>,
+}
+
+/// Copies each row into a register of its own, turns the signs there, and has the
+/// program read that. One read can need other numbers of the row as they are.
+fn negate(program: &mut Program, lanes: &[ConstantLanes]) -> Result<bool> {
+    let mut copies: Vec<RowCopy> = Vec::new();
+    for &ConstantLanes { slot, row, mask } in lanes {
+        let mut known = copies.iter_mut();
+        match known.find(|copy| (copy.slot, copy.row) == (slot, row)) {
+            Some(copy) => copy.mask |= mask,
+            None => copies.push(RowCopy {
+                slot,
+                row,
+                mask,
+                temp: None,
+            }),
+        }
+    }
+    let first = temps(&program.instructions);
+    let mut count = first;
+    for instruction in &mut program.instructions {
+        if let Instruction::Operation(operation) = instruction {
+            for operand in &mut operation.operands {
+                read_copy(operand, &mut copies, &mut count)?;
+            }
+        }
+    }
+    if count == first {
+        return Ok(false);
+    }
+    // Each phase of a hull shader has registers of its own.
+    if program.stage == Stage::Hull {
+        return Err(Error::Unsupported(
+            "a hull shader that reads the size of the screen texture".into(),
+        ));
+    }
+    let register = |file, indices, components, negate| Operand {
+        kind: OperandKind::Register { file, indices },
+        components,
+        negate,
+        absolute: false,
+        precision: MinPrecision::Default,
+    };
+    let mut code = Vec::new();
+    for copy in &copies {
+        let Some(temp) = copy.temp else {
+            continue;
+        };
+        let turned = ComponentMask::from_bits(copy.mask.into());
+        for (mask, negate) in [(ComponentMask::ALL, false), (turned, true)] {
+            let to = vec![Index::Immediate(temp)];
+            let from = vec![Index::Immediate(copy.slot), Index::Immediate(copy.row)];
+            let all = Components::Swizzle(Component::ALL);
+            let operands = vec![
+                register(RegisterFile::Temp, to, Components::Mask(mask), false),
+                register(RegisterFile::ConstantBuffer, from, all, negate),
+            ];
+            code.push(Operation::new(Opcode::Mov, operands));
+        }
+    }
+    prepend(&mut program.instructions, count, Vec::new(), code);
+    Ok(true)
+}
+
+/// Has an operand read the copy of a row if it uses a number that has another sign
+/// there. `count` is how many registers the program needs by now.
+fn read_copy(operand: &mut Operand, copies: &mut [RowCopy], count: &mut u32) -> Result<()> {
+    let OperandKind::Register { file, indices } = &mut operand.kind else {
+        return Ok(());
+    };
+    for index in indices.iter_mut() {
+        if let Index::Relative { base, .. } = index {
+            read_copy(base, copies, count)?;
+        }
+    }
+    // A computed row belongs to an array, and none of these are in one.
+    let (RegisterFile::ConstantBuffer, [Index::Immediate(slot), Index::Immediate(row)]) =
+        (*file, &indices[..])
+    else {
+        return Ok(());
+    };
+    let mut copies = copies.iter_mut();
+    let Some(copy) = copies.find(|copy| (copy.slot, copy.row) == (*slot, *row)) else {
+        return Ok(());
+    };
+    if used_components(operand.components)? & copy.mask == 0 {
+        return Ok(());
+    }
+    let temp = match copy.temp {
+        Some(temp) => temp,
+        None => {
+            let temp = *count;
+            *count = temp
+                .checked_add(1)
+                .filter(|count| *count <= MAX_TEMPS)
+                .ok_or_else(|| Error::Unsupported("no free temporary register".into()))?;
+            copy.temp = Some(temp);
+            temp
+        }
+    };
+    operand.kind = OperandKind::Register {
+        file: RegisterFile::Temp,
+        indices: vec![Index::Immediate(temp)],
+    };
+    Ok(())
 }
 
 struct Rewrite {
@@ -241,10 +391,7 @@ fn used_components(components: Components) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        dxbc::Chunk,
-        sm5::{Component, ComponentMask, MinPrecision, Opcode, Operation, Program, Stage},
-    };
+    use crate::dxbc::Chunk;
 
     fn reg(file: RegisterFile, indices: Vec<Index>, components: Components) -> Operand {
         Operand {
@@ -349,7 +496,7 @@ mod tests {
             &container,
             &BuiltInInput {
                 stereo_view_buffer: Some(1),
-                constants: Vec::new(),
+                ..BuiltInInput::default()
             },
         )
         .unwrap();
@@ -387,7 +534,7 @@ mod tests {
                 &container,
                 &BuiltInInput {
                     stereo_view_buffer: Some(1),
-                    constants: Vec::new(),
+                    ..BuiltInInput::default()
                 },
             )
             .unwrap_err();
@@ -460,6 +607,7 @@ mod tests {
             &container,
             &BuiltInInput {
                 stereo_view_buffer: None,
+                negated: Vec::new(),
                 constants: vec![
                     ConstantOverride {
                         slot: 0,
@@ -523,6 +671,7 @@ mod tests {
             &container,
             &BuiltInInput {
                 stereo_view_buffer: None,
+                negated: Vec::new(),
                 constants: vec![ConstantOverride {
                     slot: 0,
                     row: 4,
@@ -533,5 +682,107 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)));
+    }
+
+    /// As in `uv + normal * _GrabTexture_TexelSize.xy`, with the size in `cb0[3]`.
+    fn bends(stage: Stage, declarations: Vec<Declaration>, reads: Vec<Operand>) -> Vec<u8> {
+        let to = reg(
+            RegisterFile::Temp,
+            vec![Index::Immediate(0)],
+            Components::Mask(ComponentMask::ALL),
+        );
+        let declarations = declarations.into_iter().map(Instruction::Declaration);
+        let reads = reads.into_iter().map(|read| {
+            let operands = vec![to.clone(), read];
+            Instruction::Operation(Operation::new(Opcode::Mov, operands))
+        });
+        build_dxbc(stage, declarations.chain(reads).collect())
+    }
+
+    const HEIGHT: ConstantLanes = ConstantLanes {
+        slot: 0,
+        row: 3,
+        mask: 0b0010,
+    };
+
+    #[test]
+    fn turns_the_sign_of_one_number_and_leaves_its_row() {
+        use Component::{W, X, Y, Z};
+        let mut minus = cb_imm(0, 3, Components::Select(Y));
+        minus.negate = true;
+        let container = bends(
+            Stage::Pixel,
+            vec![Declaration::Temps(5)],
+            vec![
+                cb_imm(0, 3, Components::Swizzle([X, Y, X, Y])),
+                minus,
+                // Neither of these reads it.
+                cb_imm(0, 3, Components::Swizzle([Z, W, Z, W])),
+                cb_imm(0, 2, Components::Swizzle(Component::ALL)),
+                cb_imm(1, 3, Components::Swizzle(Component::ALL)),
+                cb_rel(0, 1, X, Some(3)),
+            ],
+        );
+        let changed = negate_constants(&container, &[HEIGHT]).unwrap().unwrap();
+        let text = decode(&changed).to_string();
+        let lines: Vec<_> = text.lines().map(str::trim).collect();
+        let expected = [
+            "dcl_temps 6",
+            "mov r5.xyzw, cb0[3].xyzw",
+            "mov r5.y, -cb0[3].xyzw",
+            "mov r0.xyzw, r5.xyxy",
+            "mov r0.xyzw, -r5.y",
+            "mov r0.xyzw, cb0[3].zwzw",
+            "mov r0.xyzw, cb0[2].xyzw",
+            "mov r0.xyzw, cb1[3].xyzw",
+            "mov r0.xyzw, cb0[r1.x + 3].xyzw",
+        ];
+        assert!(lines.ends_with(&expected), "{text}");
+
+        // The way to BiRP does the same.
+        let input = BuiltInInput {
+            negated: vec![HEIGHT],
+            ..BuiltInInput::default()
+        };
+        let built_in = to_built_in(&container, &input).unwrap();
+        assert!(built_in.changed);
+        assert_eq!(built_in.container, changed);
+    }
+
+    #[test]
+    fn numbers_that_share_a_row_share_a_register() {
+        let all = || cb_imm(0, 3, Components::Swizzle(Component::ALL));
+        let container = bends(Stage::Vertex, Vec::new(), vec![all(), all()]);
+        let last = ConstantLanes {
+            mask: 0b1000,
+            ..HEIGHT
+        };
+        let changed = negate_constants(&container, &[HEIGHT, last]).unwrap();
+        let text = decode(&changed.unwrap()).to_string();
+        assert!(text.contains("dcl_temps 1"), "{text}");
+        assert!(text.contains("mov r0.yw, -cb0[3].xyzw"), "{text}");
+    }
+
+    #[test]
+    fn leaves_programs_that_do_not_read_the_number() {
+        let width = cb_imm(0, 3, Components::Select(Component::X));
+        let container = bends(Stage::Pixel, Vec::new(), vec![width]);
+        assert_eq!(negate_constants(&container, &[HEIGHT]).unwrap(), None);
+        assert_eq!(negate_constants(&container, &[]).unwrap(), None);
+        // Nothing has to be a program if nothing changes.
+        assert_eq!(negate_constants(b"", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn refuses_a_sign_that_it_cannot_turn() {
+        let height = || vec![cb_imm(0, 3, Components::Select(Component::Y))];
+        let full = vec![Declaration::Temps(MAX_TEMPS)];
+        for container in [
+            bends(Stage::Hull, Vec::new(), height()),
+            bends(Stage::Pixel, full, height()),
+        ] {
+            let result = negate_constants(&container, &[HEIGHT]);
+            assert!(matches!(result, Err(Error::Unsupported(_))));
+        }
     }
 }

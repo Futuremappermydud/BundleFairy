@@ -17,8 +17,8 @@ use bundle_fairy_core::{Error, Result};
 use crate::sm5::Stage;
 
 use crate::ir::{
-    Binary, Block, Comparison, Expr, ExprKind, Function, Module, Place, Sample, SampleMode, Scalar,
-    Statement, Texture, TextureShape, Type, Unary, Uniform, Varying,
+    Binary, Block, Comparison, Expr, ExprKind, Function, MemberLayout, Module, Place, Sample,
+    SampleMode, Scalar, Statement, Texture, TextureShape, Type, Unary, Uniform, Varying, split_row,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,7 @@ pub fn debug_stage(module: &Module, max_bytes: u64) -> Result<String> {
         options,
         textures: &bindings.textures,
         blocks: &bindings.blocks,
+        buffers: &bindings.buffers,
         passes_eye: false,
         eye_location: 0,
     };
@@ -181,6 +182,7 @@ pub fn write(vertex: &Module, fragment: &Module, options: Options) -> Result<Lin
         options,
         textures: &textures,
         blocks: &blocks,
+        buffers: &buffers,
         passes_eye: fragment_writer.eye || fragment_writer.stereo,
         eye_location: outputs.len(),
     };
@@ -303,7 +305,9 @@ fn resources(modules: &[&Module], stereo: bool) -> Result<Resources> {
             }
         }
         for buffer in &module.buffers {
-            if buffers.contains(buffer) {
+            // The stages of a program have to agree on the slot, as in Direct3D
+            // they need not.
+            if buffers.iter().any(|(_, name)| *name == buffer.1) {
                 continue;
             }
             if buffers.iter().any(|(slot, _)| *slot == buffer.0) {
@@ -324,6 +328,7 @@ struct Shared<'a> {
     options: Options,
     textures: &'a [Texture],
     blocks: &'a [Option<Block>],
+    buffers: &'a [(u32, String)],
     passes_eye: bool,
     eye_location: usize,
 }
@@ -469,15 +474,7 @@ impl<'a> Writer<'a> {
             let binding = known
                 .take_while(|item| item.as_ref() != Some(block))
                 .count();
-            let (name, rows) = (&block.name, block.rows);
-            block_start(out, binding, name);
-            line(
-                out,
-                format_args!(
-                    "\tUNITY_UNIFORM vec4 bf_{name}[UNITY_RUNTIME_INSTANCING_ARRAY_SIZE * {rows}];"
-                ),
-            );
-            block_end(out);
+            declare_block(out, binding, block);
         }
         for texture in &self.module.textures {
             let known = shared.textures.iter();
@@ -506,6 +503,10 @@ impl<'a> Writer<'a> {
             }
         }
         for (slot, name) in &self.module.buffers {
+            let mut known = shared.buffers.iter();
+            let slot = known
+                .find(|(_, other)| other == name)
+                .map_or(slot, |(slot, _)| slot);
             line(
                 out,
                 format_args!(
@@ -823,9 +824,20 @@ impl<'a> Writer<'a> {
                 }
             }
             Place::Block { block, row } => {
-                let block = self.module.blocks.get(*block);
-                let name = block.map_or("", |block| block.name.as_str());
-                format!("bf_{name}[{}]", self.expr(row))
+                let Some(block) = self.module.blocks.get(*block) else {
+                    return String::new();
+                };
+                if block.members.is_empty() {
+                    return format!("bf_{}[{}]", block.name, self.expr(row));
+                }
+                let (start, offset) = split_row(row);
+                let rows = block.rows.max(1);
+                let instance = match (start, offset / rows) {
+                    (None, instance) => instance.to_string(),
+                    (Some(start), 0) => format!("{} / {rows}", self.expr(start)),
+                    (Some(start), more) => format!("{} / {rows} + {more}", self.expr(start)),
+                };
+                member_row(block, &instance, offset % rows)
             }
             Place::StereoMatrix { name, row } => {
                 self.stereo = true;
@@ -911,6 +923,77 @@ fn block_start(out: &mut String, binding: usize, name: &str) {
 
 fn block_end(out: &mut String) {
     out.push_str("#if HLSLCC_ENABLE_UNIFORM_BUFFERS\n};\n#endif\n");
+}
+
+/// Unity's player finds the array and its members by name.
+fn declare_block(out: &mut String, binding: usize, block: &Block) {
+    let (name, array, rows) = (&block.name, &block.array, block.rows);
+    let size = "UNITY_RUNTIME_INSTANCING_ARRAY_SIZE";
+    if block.members.is_empty() {
+        block_start(out, binding, name);
+        line(
+            out,
+            format_args!("\tUNITY_UNIFORM vec4 bf_{name}[{size} * {rows}];"),
+        );
+        block_end(out);
+        return;
+    }
+    line(out, format_args!("struct {array}_Type {{"));
+    for member in &block.members {
+        let ty = type_name(Type::new(member.scalar, member.columns));
+        let name = member_name(member);
+        match member.is_matrix || member.array_size > 0 {
+            true => line(out, format_args!("\t{ty} {name}[{}];", member.rows())),
+            false => line(out, format_args!("\t{ty} {name};")),
+        }
+    }
+    out.push_str("};\n");
+    block_start(out, binding, name);
+    line(
+        out,
+        format_args!("\tUNITY_UNIFORM {array}_Type {array}[{size}];"),
+    );
+    block_end(out);
+}
+
+fn member_name(member: &MemberLayout) -> String {
+    let prefix = if member.is_matrix {
+        "hlslcc_mtx4x4"
+    } else {
+        ""
+    };
+    format!("{prefix}{}", member.name)
+}
+
+/// One row of an instance as Direct3D sees it: four floats.
+fn member_row(block: &Block, instance: &str, row: u32) -> String {
+    let array = &block.array;
+    let (mut parts, mut component) = (Vec::new(), 0);
+    while component < 4 {
+        let found = block.members.iter().find_map(|member| {
+            let (row, _) = member.at(row * 16 + component * 4)?;
+            Some((member, row))
+        });
+        let Some((member, row)) = found else {
+            parts.push("0.0".to_owned());
+            component += 1;
+            continue;
+        };
+        let mut part = format!("{array}[{instance}].{}", member_name(member));
+        if member.is_matrix || member.array_size > 0 {
+            let _ = write!(part, "[{row}]");
+        }
+        parts.push(match member.scalar {
+            Scalar::Float => part,
+            Scalar::Int => format!("intBitsToFloat({part})"),
+            Scalar::Uint => format!("uintBitsToFloat({part})"),
+        });
+        component += u32::from(member.columns.max(1));
+    }
+    match parts.as_slice() {
+        [only] => only.clone(),
+        _ => format!("vec4({})", parts.join(", ")),
+    }
 }
 
 fn declare_stereo(out: &mut String) {
@@ -1032,5 +1115,29 @@ fn int_text(bits: u32) -> String {
         i32::MIN => "int(2147483648u)".into(),
         value if value < 0 => format!("({value})"),
         value => value.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_declare_a_buffer_in_the_same_slot() {
+        let options = Options {
+            es31: true,
+            multiview: false,
+        };
+        let (mut vertex, mut pixel) = (Module::new(Stage::Vertex), Module::new(Stage::Pixel));
+        vertex.buffers = vec![(0, "_Histogram".into())];
+        pixel.buffers = vec![(1, "_Histogram".into())];
+        let linked = write(&vertex, &pixel, options).unwrap();
+        let block = "layout(std430, binding = 1) readonly buffer _Histogram {";
+        assert_eq!(linked.source.matches(block).count(), 2, "{}", linked.source);
+        assert_eq!(linked.buffers, [(1, "_Histogram".into())]);
+
+        vertex.buffers = vec![(1, "_Other".into())];
+        let error = write(&vertex, &pixel, options).unwrap_err().to_string();
+        assert!(error.contains("two buffers in one slot"), "{error}");
     }
 }

@@ -643,10 +643,6 @@ license = "custom"
 md5 = "063c7f04426e04c9efd505ca3c857c3d"
 url = "https://beatmods.com/files/5610/MC 01 - Black Hole.plat"
 
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
-
 [[asset]]
 id = 5638
 name = "True Acc Bloq"
@@ -1077,10 +1073,6 @@ license = "custom"
 md5 = "10536a91e2e3aff360e2781c5ba692d7"
 url = "https://beatmods.com/files/6319/Desert Lilith.plat"
 
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
-
 [[asset]]
 id = 6361
 name = "LGBT Notes (Lesbian)"
@@ -1430,10 +1422,6 @@ rendering = "birp_sp"
 license = "custom"
 md5 = "56579a2a42ebc8c86ad40649de52aa56"
 url = "https://beatmods.com/files/7151/Glass Highway.plat"
-
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 7157
@@ -1924,10 +1912,6 @@ md5 = "2a142a17aee73652db0d0b7e96afa891"
 url = "https://cdn.repo.totalbs.dev/2592651210.vivify"
 map = "43999"
 
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
-
 [[asset]]
 id = 1446668609
 name = "[Extra Sensory II] rN vs. nm-y (Cataclysmia) - 42-flux (Windows 2021)"
@@ -1938,10 +1922,6 @@ license = "none stated"
 md5 = "75323a4d9760ca2738806ef6b4f816dd"
 url = "https://cdn.repo.totalbs.dev/1446668609.vivify"
 map = "43999"
-
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 2158164444
@@ -1957,7 +1937,6 @@ map = "43999"
 [asset.refused]
 pc-birp-spi = "tessellation and geometry shaders from Quest"
 pc-urp-spi = "tessellation and geometry shaders from Quest"
-quest-urp-multiview = "more than two forward passes in a subshader"
 pc-birp-sp = "tessellation and geometry shaders from Quest"
 
 [[asset]]
@@ -1971,10 +1950,6 @@ md5 = "aff73d20df87824ec54f25973249c192"
 url = "https://cdn.repo.totalbs.dev/2512046672.vivify"
 map = "43a1f"
 
-[asset.refused]
-pc-urp-spi = "UsePass in URP conversion"
-quest-urp-multiview = "UsePass in URP conversion"
-
 [[asset]]
 id = 439194816
 name = "[Extra Sensory II] Simplifi - you (Windows 2021)"
@@ -1986,10 +1961,6 @@ md5 = "fe40f1f8ac5c9845833622b26e566030"
 url = "https://cdn.repo.totalbs.dev/439194816.vivify"
 map = "43a1f"
 
-[asset.refused]
-pc-urp-spi = "UsePass in URP conversion"
-quest-urp-multiview = "UsePass in URP conversion"
-
 [[asset]]
 id = 1563550775
 name = "[Extra Sensory II] Simplifi - you (Android 2021)"
@@ -2000,10 +1971,6 @@ license = "none stated"
 md5 = "0b3f825d93263cdeded4f81c10768528"
 url = "https://cdn.repo.totalbs.dev/1563550775.vivify"
 map = "43a1f"
-
-[asset.refused]
-pc-urp-spi = "UsePass in URP conversion"
-quest-urp-multiview = "UsePass in URP conversion"
 
 [[asset]]
 id = 377480426
@@ -2037,7 +2004,6 @@ license = "none stated"
 md5 = "dc39237664bcc1a33d2fb7e23fa8bb83"
 url = "https://cdn.repo.totalbs.dev/3817251849.vivify"
 map = "43a2e"
-
 
 [[asset]]
 id = 3360852256
@@ -2127,7 +2093,6 @@ md5 = "262208c7cf1cc51f344c04f26976cca6"
 url = "https://cdn.repo.totalbs.dev/78650609.vivify"
 map = "512ae"
 
-
 [[asset]]
 id = 4044840886
 name = "Worlds A Fuck (Windows 2019)"
@@ -2181,10 +2146,6 @@ url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
 inside = "bundleWindows2019.vivify"
 map = "512ea"
 
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
-
 [[asset]]
 id = 2703028256
 name = "[RSIH] Sweet Memories (Windows 2021)"
@@ -2196,10 +2157,6 @@ md5 = "13eb727f980b72eab4d9bcb6bb3e9703"
 url = "https://r2cdn.beatsaver.com/0ecd340d4775da37d997266f1d87d14212362975.zip"
 inside = "bundleWindows2021.vivify"
 map = "512ea"
-
-[asset.refused]
-pc-urp-spi = "more than two forward passes"
-quest-urp-multiview = "more than two forward passes"
 
 [[asset]]
 id = 2625965631
@@ -2216,7 +2173,6 @@ map = "512ea"
 [asset.refused]
 pc-birp-spi = "tessellation and geometry shaders from Quest"
 pc-urp-spi = "tessellation and geometry shaders from Quest"
-quest-urp-multiview = "more than two forward passes in a subshader"
 pc-birp-sp = "tessellation and geometry shaders from Quest"
 
 [[asset]]
@@ -2256,7 +2212,6 @@ inside = "bundleWindows2019.vivify"
 map = "44384"
 
 [asset.refused]
-pc-urp-spi = "UsePass in URP conversion"
 quest-birp-multiview = "more than 16 textures"
 quest-urp-multiview = "more than 16 textures"
 
@@ -2273,6 +2228,5 @@ inside = "bundleWindows2021.vivify"
 map = "44384"
 
 [asset.refused]
-pc-urp-spi = "UsePass in URP conversion"
 quest-birp-multiview = "more than 16 textures"
 quest-urp-multiview = "more than 16 textures"

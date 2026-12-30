@@ -4,7 +4,9 @@ use super::*;
 
 use bundle_fairy_shader::{
     emit::{self, EmittedStage, Options, SharedBuffer, Stereo},
-    ir::{self, BufferLayout, CameraNames, MemberLayout, Module, Scalar, StageInput},
+    ir::{
+        self, BufferLayout, CameraNames, ElementLayout, MemberLayout, Module, Scalar, StageInput,
+    },
 };
 use bundle_fairy_unity::ShaderBinding;
 
@@ -214,6 +216,24 @@ fn container(program: &ShaderProgram) -> Result<&[u8]> {
     Ok(&program.code[start.context("no DXBC in program")?..])
 }
 
+fn members(parameters: &[ShaderParameter]) -> Result<Vec<MemberLayout>> {
+    let members = parameters.iter().map(|item| {
+        Ok(MemberLayout {
+            name: item.name.clone(),
+            offset: u32::try_from(item.offset)?,
+            scalar: if item.component == 0 {
+                Scalar::Float
+            } else {
+                Scalar::Int
+            },
+            columns: u8::try_from(item.columns)?,
+            is_matrix: item.is_matrix != 0,
+            array_size: u32::try_from(item.array_size)?,
+        })
+    });
+    members.collect()
+}
+
 fn lower(program: &ShaderProgram) -> Result<Module> {
     let mut buffers = Vec::new();
     let mut resources = Vec::new();
@@ -226,40 +246,26 @@ fn lower(program: &ShaderProgram) -> Result<Module> {
                     .iter()
                     .find(|buffer| buffer.name == binding.name)
                     .with_context(|| format!("no buffer {}", binding.name))?;
-                let element_rows = match buffer.structs.as_slice() {
+                let element = match buffer.structs.as_slice() {
                     [] => None,
                     [item]
                         if item.offset == 0
                             && item.size % 16 == 0
                             && buffer.parameters.is_empty() =>
                     {
-                        Some(u32::try_from(item.size / 16)?)
+                        Some(ElementLayout {
+                            name: item.name.clone(),
+                            rows: u32::try_from(item.size / 16)?,
+                            members: members(&item.members)?,
+                        })
                     }
                     _ => bail!("unsupported structure in {}", buffer.name),
                 };
-                let members = buffer
-                    .parameters
-                    .iter()
-                    .map(|item| {
-                        Ok(MemberLayout {
-                            name: item.name.clone(),
-                            offset: u32::try_from(item.offset)?,
-                            scalar: if item.component == 0 {
-                                Scalar::Float
-                            } else {
-                                Scalar::Int
-                            },
-                            columns: u8::try_from(item.columns)?,
-                            is_matrix: item.is_matrix != 0,
-                            array_size: u32::try_from(item.array_size)?,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
                 buffers.push(BufferLayout {
                     slot,
                     name: buffer.name.clone(),
-                    members,
-                    element_rows,
+                    members: members(&buffer.parameters)?,
+                    element,
                 });
             }
             ShaderBindingKind::Texture { .. } | ShaderBindingKind::Other { kind: 2, .. } => {
@@ -302,7 +308,7 @@ fn translate(variant: &Variant, mode: Stereo) -> Result<Stages> {
                         slot: 0,
                         name: buffer.name.clone(),
                         members: Vec::new(),
-                        element_rows: None,
+                        element: None,
                     },
                     size,
                 });

@@ -20,6 +20,9 @@ pub const D3D11: u64 = 4;
 pub const GLES3: u64 = 9;
 pub const SINGLE_PASS: &str = "UNITY_SINGLE_PASS_STEREO";
 pub const INSTANCED: &str = "STEREO_INSTANCING_ON";
+/// The same in Unity's post-processing package, whose script turns it on and says
+/// which slice to draw into.
+pub const OWN_INSTANCED: &str = "STEREO_INSTANCING_ENABLED";
 pub const MULTIVIEW: &str = "STEREO_MULTIVIEW_ON";
 /// Shadows from a screen-sized image, which Unity does not make on Android. The
 /// same keyword there means reading the light's own shadow map.

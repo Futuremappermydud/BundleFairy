@@ -93,7 +93,8 @@ fn array(v: &Value) -> Result<&[Value]> {
         .ok_or_else(|| Error::Malformed("expected shader array".into()))
 }
 
-fn constant(operand: &Value, expected: f32) -> bool {
+/// Whether a render state has this value, and no property sets it.
+pub(crate) fn constant(operand: &Value, expected: f32) -> bool {
     matches!(
         operand.get("name").and_then(Value::as_str),
         Some("" | "<noninit>")

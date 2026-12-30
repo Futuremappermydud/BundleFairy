@@ -129,6 +129,7 @@ the archive, and compares the result with Unity's half where there is one. `rend
 every distinct multiview variant three ways: the PC original with D3D11 once for each eye, set up as
 Unity does with reversed depth and an upside-down image, then our GLSL and Unity's, both with real
 multiview. Variants with screen-space shadows are left out, because we drop those on purpose.
+So are those for the stereo modes of Unity's post-processing package, which multiview does not use.
 [`gles/`](gles/README.md) holds the GLES renderer. It runs in ANGLE on SwiftShader, which comes
 with the Android emulator; set `ANGLE_DIR` if it is somewhere else.
 
@@ -215,7 +216,8 @@ Made-up inputs could explain the rest; that was not looked into. ANGLE's Metal a
 not checked for correctness.
 
 The image tests above grew out of this. Running them through a Unity player instead has not
-been tried.
+been tried, but one has drawn whole assets for URP. Its project is not in this repository. See
+[corpus findings](../docs/corpus.md#urp-in-a-unity-player).
 
 ## Shader reconstruction
 

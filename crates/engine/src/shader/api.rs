@@ -3,8 +3,10 @@
 use std::collections::BTreeSet;
 
 use bundle_fairy_core::{Error, Result};
-use bundle_fairy_shader::ir::{BufferLayout, MemberLayout, Scalar, StageInput};
-use bundle_fairy_unity::{ConstantBufferInfo, ShaderBindingKind, ShaderProgram};
+use bundle_fairy_shader::ir::{BufferLayout, ElementLayout, MemberLayout, Scalar, StageInput};
+use bundle_fairy_unity::{
+    ConstantBufferInfo, ShaderBinding, ShaderBindingKind, ShaderParameter, ShaderProgram,
+};
 
 use super::object::*;
 
@@ -23,18 +25,56 @@ pub const PROJECTIONS: [&str; 4] = [
     "unity_StereoMatrixVP",
 ];
 
+/// Everything in a program that its translation depends on, so not its
+/// keywords.
+pub type Contents<'a> = (
+    [i32; 2],
+    &'a [u8],
+    &'a [[i32; 2]],
+    &'a [ConstantBufferInfo],
+    &'a [ShaderBinding],
+);
+
+pub fn contents(variant: &Variant) -> Contents<'_> {
+    let program = &variant.program;
+    (
+        [program.version, program.kind],
+        program.code.as_slice(),
+        program.channels.as_slice(),
+        program.buffers.as_slice(),
+        program.bindings.as_slice(),
+    )
+}
+
 /// The variant that differs only in not having shadows from the main light.
+///
+/// Unity does not build some keywords without these shadows, such as
+/// `LIGHTMAP_SHADOW_MIXING` without a lightmap. The closest variant is only taken
+/// if the keywords that it lacks change nothing with shadows.
 pub fn without_shadows<'a>(vertex: &Variant, vertices: &'a [Variant]) -> Result<&'a Variant> {
-    let wanted = || {
-        vertex
-            .keywords
-            .iter()
-            .filter(|word| *word != SCREEN_SHADOWS)
-    };
-    let mut candidates = vertices.iter();
-    candidates
-        .find(|variant| variant.keywords.iter().eq(wanted()))
-        .ok_or_else(|| Error::Unsupported("a shader that always has screen shadows".into()))
+    let missing = || Error::Unsupported("a shader that always has screen shadows".into());
+    let mut wanted = vertex.keywords.clone();
+    wanted.retain(|word| word != SCREEN_SHADOWS);
+    if let Some(exact) = vertices.iter().find(|variant| variant.keywords == wanted) {
+        return Ok(exact);
+    }
+    let known: BTreeSet<_> = wanted.iter().collect();
+    let fitting = vertices
+        .iter()
+        .filter(|variant| variant.keywords.iter().all(|word| known.contains(word)));
+    let closest = fitting
+        .max_by_key(|variant| variant.keywords.len())
+        .ok_or_else(missing)?;
+    let mut shadowed = closest.keywords.clone();
+    shadowed.push(SCREEN_SHADOWS.into());
+    shadowed.sort_unstable();
+    // If two have the same keywords, the last one counts.
+    let mut others = vertices.iter().rev();
+    others
+        .find(|variant| variant.keywords == shadowed)
+        .filter(|variant| contents(variant) == contents(vertex))
+        .map(|_| closest)
+        .ok_or_else(missing)
 }
 
 /// The keywords that `variants` have and none of `others` do.
@@ -79,10 +119,14 @@ pub fn stage_input(program: &ShaderProgram) -> Result<StageInput<'_>> {
 }
 
 fn layout(buffer: &ConstantBufferInfo, slot: u32) -> Result<BufferLayout> {
-    let element_rows = match buffer.structs.as_slice() {
+    let element = match buffer.structs.as_slice() {
         [] => None,
         [only] if only.offset == 0 && buffer.parameters.is_empty() && only.size % 16 == 0 => {
-            Some(unsigned(only.size)? / 16)
+            Some(ElementLayout {
+                name: only.name.clone(),
+                rows: unsigned(only.size)? / 16,
+                members: members(&only.members)?,
+            })
         }
         _ => {
             return Err(Error::Unsupported(format!(
@@ -91,7 +135,16 @@ fn layout(buffer: &ConstantBufferInfo, slot: u32) -> Result<BufferLayout> {
             )));
         }
     };
-    let members = buffer.parameters.iter().map(|item| {
+    Ok(BufferLayout {
+        slot,
+        name: buffer.name.clone(),
+        members: members(&buffer.parameters)?,
+        element,
+    })
+}
+
+fn members(parameters: &[ShaderParameter]) -> Result<Vec<MemberLayout>> {
+    let members = parameters.iter().map(|item| {
         let is_matrix = item.is_matrix != 0;
         if is_matrix && (item.rows, item.columns) != (4, 4) || !(1..=4).contains(&item.columns) {
             return Err(Error::Unsupported(format!("the shape of {}", item.name)));
@@ -113,12 +166,7 @@ fn layout(buffer: &ConstantBufferInfo, slot: u32) -> Result<BufferLayout> {
             array_size: unsigned(item.array_size)?,
         })
     });
-    Ok(BufferLayout {
-        slot,
-        name: buffer.name.clone(),
-        members: members.collect::<Result<_>>()?,
-        element_rows,
-    })
+    members.collect()
 }
 
 #[cfg(test)]

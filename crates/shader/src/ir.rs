@@ -6,6 +6,7 @@
 
 mod eye;
 mod flow;
+mod instances;
 mod lower;
 mod multiview;
 mod opengl;
@@ -14,10 +15,13 @@ mod tests;
 
 pub use eye::{eye_outputs, reads_eye};
 pub use lower::{
-    BufferLayout, MemberLayout, Pipeline, StageInput, lower, lower_pipeline, lower_tessellation,
+    BufferLayout, ElementLayout, MemberLayout, Pipeline, StageInput, lower, lower_pipeline,
+    lower_tessellation,
 };
 pub use multiview::{CameraNames, direct3d_clip_space, from_single_pass, multiview};
 pub use opengl::{inline_eye_numbers, opengl_clip_space};
+
+pub(crate) use instances::split_row;
 
 use crate::sm5::Stage;
 
@@ -268,6 +272,11 @@ pub struct Block {
     pub name: String,
     /// 16-byte rows in each element.
     pub rows: u32,
+    /// What the array of structures is called.
+    pub array: String,
+    /// What each structure holds, at offsets from its start. Empty if the names
+    /// are not known.
+    pub members: Vec<MemberLayout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

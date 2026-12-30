@@ -134,6 +134,8 @@ pub fn convert_shaders(
             .field("m_ParsedForm")?
             .get("m_KeywordNames")
             .is_some();
+        let has_own = target == StereoMode::SinglePassInstanced
+            && has_own_instancing(&shader, limits).map_err(|error| in_shader(&name, error))?;
         let outcome = match (target, modern) {
             (StereoMode::SinglePass, true) => player::convert_shader(&mut shader, limits, false),
             (StereoMode::SinglePassInstanced, true) => {
@@ -170,6 +172,11 @@ pub fn convert_shaders(
             ),
             Outcome::FromMono => (Fidelity::Translated, "from its single-eye variants"),
         };
+        let note = if has_own {
+            own_instancing_note(outcome, note)
+        } else {
+            note.into()
+        };
         if fidelity == Fidelity::Translated {
             file.replace_object(object.path_id, &shader)?;
             changed = true;
@@ -178,7 +185,7 @@ pub fn convert_shaders(
             kind: "shader".into(),
             name,
             fidelity,
-            note: Some(note.into()),
+            note: Some(note),
         });
     }
     Ok(changed)
@@ -222,7 +229,8 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<Outcome> {
             let index = name_index(pass, INSTANCED)?;
             let uses = |program: &&Value| Ok(keywords(program)?.any(|key| Some(key) == index));
             let count = programs.iter().map(uses).collect::<Result<Vec<_>>>()?;
-            instanced += usize::from(count.contains(&true));
+            instanced +=
+                usize::from(count.contains(&true) || pass_has_keyword(pass, OWN_INSTANCED)?);
         }
     }
     if let Some(names) = global_names {
@@ -248,7 +256,10 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<Outcome> {
     let form = shader.field_mut("m_ParsedForm")?;
     for sub_shader in array_mut(form.field_mut("m_SubShaders")?)? {
         for pass in array_mut(sub_shader.field_mut("m_Passes")?)? {
-            if subprograms(pass)?.is_empty() || pass_has_keyword(pass, INSTANCED)? {
+            if subprograms(pass)?.is_empty()
+                || pass_has_keyword(pass, INSTANCED)?
+                || pass_has_keyword(pass, OWN_INSTANCED)?
+            {
                 continue;
             }
             match convert_pass(pass, &source, &mut blob, &grabbed)? {
@@ -264,6 +275,62 @@ fn convert_shader(shader: &mut Value, limits: &Limits) -> Result<Outcome> {
     } else {
         Outcome::FromSinglePass { stretches }
     })
+}
+
+/// What to report on a shader with passes that [`has_own_instancing`] found.
+fn own_instancing_note(outcome: Outcome, note: &str) -> String {
+    if outcome == Outcome::AlreadyInstanced {
+        format!("already single-pass instanced, by its own {OWN_INSTANCED} variants")
+    } else {
+        format!("{note}; passes with their own {OWN_INSTANCED} variants stay as they are")
+    }
+}
+
+/// Whether passes have variants for [`OWN_INSTANCED`] and none for [`INSTANCED`].
+/// Those stay as they are: with both, Unity could pick either. Their other
+/// variants must not pick a slice, as nothing says that they do so for an eye.
+fn has_own_instancing(shader: &Value, limits: &Limits) -> Result<bool> {
+    let form = shader.field("m_ParsedForm")?;
+    let mut own = Vec::new();
+    for pass in passes(form)? {
+        own.push(if let Some(names) = form.get("m_KeywordNames") {
+            let names = names.as_array().unwrap_or_default();
+            let mut words = Vec::new();
+            // Most shaders do not know the word, and need no closer look.
+            if names
+                .iter()
+                .any(|name| name.as_str() == Some(OWN_INSTANCED))
+            {
+                for stage in STAGES {
+                    for variant in stage_variants(pass, stage)? {
+                        words.extend(variant_keywords(form, pass, variant.record)?);
+                    }
+                }
+            }
+            let has = |keyword: &str| words.iter().any(|word| word == keyword);
+            has(OWN_INSTANCED) && !has(INSTANCED)
+        } else {
+            !subprograms(pass)?.is_empty()
+                && pass_has_keyword(pass, OWN_INSTANCED)?
+                && !pass_has_keyword(pass, INSTANCED)?
+        });
+    }
+    if !own.contains(&true) {
+        return Ok(false);
+    }
+    for (own, stages) in own.into_iter().zip(d3d11_variants(shader, limits)?) {
+        for program in stages.iter().flatten() {
+            if own
+                && !program.has_keyword(OWN_INSTANCED)
+                && stereo::writes_slice(split(program)?.1)?
+            {
+                return Err(Error::Unsupported(
+                    "shader already uses render target slices".into(),
+                ));
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn pass_has_keyword(pass: &Value, word: &str) -> Result<bool> {
@@ -632,6 +699,19 @@ impl MetadataEdit {
 
 #[cfg(test)]
 mod tests {
+    use bundle_fairy_shader::{
+        dxbc::{
+            self, Chunk, ComponentType, Signature, SignatureElement, SignatureLayout,
+            SignatureSemantic,
+        },
+        sm5::{
+            ComponentMask, Components, Declaration, Index, Instruction, MinPrecision, Opcode,
+            Operand, OperandKind, Operation, Program, RegisterFile, Stage, System, SystemName,
+            SystemValue,
+        },
+    };
+    use bundle_fairy_unity::{ShaderEntry, ShaderParameters, ShaderPrograms};
+
     use super::*;
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {
@@ -686,6 +766,243 @@ mod tests {
         }
         let result = convert_shader(&mut shader(Some(&["_A"])), &limits);
         assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
+    /// A vertex program for a position, which may pick a slice as well.
+    fn vertex(picks_slice: bool) -> ShaderProgram {
+        let mut elements = Vec::new();
+        let mut instructions = Vec::new();
+        for (name, semantic, system) in [
+            (
+                "SV_Position",
+                SignatureSemantic::Position,
+                SystemName::Position,
+            ),
+            (
+                "SV_RenderTargetArrayIndex",
+                SignatureSemantic::RenderTargetArrayIndex,
+                SystemName::RenderTargetArrayIndex,
+            ),
+        ]
+        .into_iter()
+        .take(1 + usize::from(picks_slice))
+        {
+            let register = elements.len() as u32;
+            elements.push(SignatureElement {
+                name: name.into(),
+                index: 0,
+                system: semantic,
+                component: ComponentType::Float,
+                register: Some(register),
+                mask: ComponentMask::ALL,
+                usage: ComponentMask::ALL,
+                stream: 0,
+                precision: MinPrecision::Default,
+            });
+            instructions.push(Instruction::Declaration(Declaration::Output {
+                register: Operand {
+                    kind: OperandKind::Register {
+                        file: RegisterFile::Output,
+                        indices: vec![Index::Immediate(register)],
+                    },
+                    components: Components::Mask(ComponentMask::ALL),
+                    negate: false,
+                    absolute: false,
+                    precision: MinPrecision::Default,
+                },
+                system: Some(SystemValue {
+                    system: System::Interpreted,
+                    name: system,
+                }),
+            }));
+        }
+        instructions.push(Instruction::Operation(Operation::new(Opcode::Ret, vec![])));
+        let signature = |elements| {
+            let layout = SignatureLayout::Basic;
+            Signature { layout, elements }.encode().unwrap()
+        };
+        let program = Program {
+            stage: Stage::Vertex,
+            major: 4,
+            minor: 0,
+            instructions,
+        };
+        let chunk = |tag: &[u8; 4], data| Chunk { tag: *tag, data };
+        let container = dxbc::build(&[
+            chunk(b"ISGN", &signature(Vec::new())),
+            chunk(b"OSGN", &signature(elements)),
+            chunk(b"SHDR", &program.encode().unwrap()),
+        ]);
+        // Version, type, statistics, keywords, code, source map and channels.
+        let empty: Vec<u8> = [202_012_090, 15, 0, 0, 0, 0, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let mut code = vec![1, 0, 0, 0, 0, 0];
+        code.extend(container.unwrap());
+        let mut program = ShaderProgram::parse(&empty).unwrap();
+        program.code = code;
+        program
+    }
+
+    const WORDS: [&str; 3] = [OWN_INSTANCED, SINGLE_PASS, INSTANCED];
+
+    /// A shader with a pass for each list of variants. Those have keywords, by
+    /// their places in [`WORDS`], and may pick a slice. `player` is the form that
+    /// Unity 2021 writes.
+    fn drawable(player: bool, passes: &[&[(&[u16], bool)]]) -> Value {
+        let empty = |names: &[&'static str]| -> Vec<(&str, Value)> {
+            let names = names.iter();
+            names.map(|name| (*name, Value::Array(vec![]))).collect()
+        };
+        let (mut entries, mut made) = (Vec::new(), Vec::new());
+        for variants in passes {
+            let (mut records, mut parameters) = (Vec::new(), Vec::new());
+            for (words, picks_slice) in *variants {
+                let indices = words.iter().copied().map(Value::U16).collect();
+                let mut record = empty(&[
+                    "m_TextureParams",
+                    "m_ConstantBuffers",
+                    "m_ConstantBufferBindings",
+                ]);
+                record.push(("m_KeywordIndices", Value::Array(indices)));
+                record.push(("m_BlobIndex", Value::U32(entries.len() as u32)));
+                record.push(("m_GpuProgramType", Value::I8(15)));
+                records.push(fields(record));
+                let mut program = vertex(*picks_slice);
+                program.keywords = words
+                    .iter()
+                    .map(|word| WORDS[usize::from(*word)].into())
+                    .collect();
+                if !player {
+                    program.version = 201_802_150;
+                }
+                entries.push(ShaderEntry::Program(program));
+                if player {
+                    parameters.push(Value::U32(entries.len() as u32));
+                    entries.push(ShaderEntry::Parameters(ShaderParameters {
+                        buffers: Vec::new(),
+                        bindings: Vec::new(),
+                    }));
+                }
+            }
+            let stage = if player {
+                let common = empty(&[
+                    "m_ConstantBuffers",
+                    "m_ConstantBufferBindings",
+                    "m_TextureParams",
+                    "m_BufferParams",
+                ]);
+                fields(vec![
+                    ("m_SubPrograms", Value::Array(vec![])),
+                    (
+                        "m_PlayerSubPrograms",
+                        Value::Array(vec![Value::Array(records)]),
+                    ),
+                    (
+                        "m_ParameterBlobIndices",
+                        Value::Array(vec![Value::Array(parameters)]),
+                    ),
+                    ("m_CommonParameters", fields(common)),
+                ])
+            } else {
+                fields(vec![("m_SubPrograms", Value::Array(records))])
+            };
+            let names = WORDS.into_iter().zip(0..).collect::<Vec<_>>();
+            let Value::Struct(mut pass) = pass(&names) else {
+                panic!("a pass is a struct");
+            };
+            pass.push(("progVertex".into(), stage));
+            made.push(Value::Struct(pass));
+        }
+        let mut form = vec![(
+            "m_SubShaders",
+            Value::Array(vec![fields(vec![("m_Passes", Value::Array(made))])]),
+        )];
+        if player {
+            form.push(("m_KeywordNames", Value::Array(WORDS.map(text).into())));
+            form.push(("m_KeywordFlags", Value::Bytes(vec![0; WORDS.len()])));
+        }
+        let programs = ShaderPrograms::<ShaderEntry> {
+            programs: entries,
+            segmented: false,
+        };
+        let data = programs.write().unwrap();
+        let blob = lz4_flex::block::compress(&data);
+        let only = |value: usize| Value::Array(vec![Value::U32(value as u32)]);
+        fields(vec![
+            ("m_ParsedForm", fields(form)),
+            ("platforms", only(D3D11 as usize)),
+            ("offsets", only(0)),
+            ("compressedLengths", only(blob.len())),
+            ("decompressedLengths", only(data.len())),
+            ("compressedBlob", Value::Bytes(blob)),
+        ])
+    }
+
+    /// What `convert_shaders` does with one shader for instanced stereo.
+    fn to_instanced(shader: &mut Value, player: bool) -> Result<(bool, Outcome)> {
+        let limits = Limits::default();
+        let has_own = has_own_instancing(shader, &limits)?;
+        let outcome = if player {
+            player::convert_shader(shader, &limits, true)?
+        } else {
+            convert_shader(shader, &limits)?
+        };
+        Ok((has_own, outcome))
+    }
+
+    /// The variants that Unity's post-processing package has.
+    const OWN: &[(&[u16], bool)] = &[(&[], false), (&[1], false), (&[0], true), (&[0, 1], true)];
+
+    #[test]
+    fn passes_with_instancing_of_their_own_stay_as_they_are() {
+        for player in [false, true] {
+            let before = drawable(player, &[OWN, OWN]);
+            let mut shader = before.clone();
+            let (has_own, outcome) = to_instanced(&mut shader, player).unwrap();
+            assert_eq!((has_own, outcome), (true, Outcome::AlreadyInstanced));
+            assert_eq!(shader, before);
+            assert_eq!(
+                own_instancing_note(outcome, ""),
+                "already single-pass instanced, by its own STEREO_INSTANCING_ENABLED variants"
+            );
+
+            // Another pass still gains what it needs, and is then done.
+            let mut shader = drawable(player, &[OWN, &[(&[], false)]]);
+            let own_pass = |shader: &Value| {
+                let form = shader.field("m_ParsedForm").unwrap();
+                passes(form).unwrap()[0].clone()
+            };
+            let before = own_pass(&shader);
+            let (has_own, outcome) = to_instanced(&mut shader, player).unwrap();
+            assert_eq!((has_own, outcome), (true, Outcome::FromMono));
+            assert_eq!(own_pass(&shader), before);
+            assert_eq!(
+                own_instancing_note(outcome, "from its single-eye variants"),
+                "from its single-eye variants; passes with their own \
+                 STEREO_INSTANCING_ENABLED variants stay as they are"
+            );
+            let once = shader.clone();
+            let again = to_instanced(&mut shader, player).unwrap();
+            assert_eq!(again, (true, Outcome::AlreadyInstanced));
+            assert_eq!(shader, once);
+        }
+    }
+
+    #[test]
+    fn other_programs_that_pick_a_slice_are_refused() {
+        let slice: &[(&[u16], bool)] = &[(&[], true)];
+        let beside_own: &[(&[u16], bool)] = &[(&[], true), (&[0], true)];
+        for player in [false, true] {
+            for passes in [&[slice] as &[_], &[OWN, slice], &[beside_own]] {
+                let refused = to_instanced(&mut drawable(player, passes), player);
+                let Err(Error::Unsupported(why)) = refused else {
+                    panic!("{refused:?}");
+                };
+                assert_eq!(why, "shader already uses render target slices");
+            }
+        }
     }
 
     #[test]

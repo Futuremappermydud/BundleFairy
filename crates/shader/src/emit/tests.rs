@@ -358,6 +358,8 @@ fn packs_uniforms_merges_register_types_and_indexes_buffers() {
     pixel.blocks = vec![Block {
         name: "Instances".into(),
         rows: 3,
+        array: "Items".into(),
+        members: Vec::new(),
     }];
     pixel.indexable = vec![(0, 2)];
     pixel.immediates = vec![[1, 2, 3, 4]];
@@ -428,7 +430,7 @@ fn packs_uniforms_merges_register_types_and_indexes_buffers() {
                     is_matrix: false,
                     array_size: 0,
                 }],
-                element_rows: None,
+                element: None,
             },
             size: 128,
         }],
@@ -466,7 +468,7 @@ fn packs_uniforms_merges_register_types_and_indexes_buffers() {
                 slot: 0,
                 name: "UnityPerCamera".into(),
                 members: Vec::new(),
-                element_rows: None,
+                element: None,
             },
             size: 128,
         }],

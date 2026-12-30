@@ -6,7 +6,7 @@ use super::{
     check_domain, check_patches, decode, storage, unsupported,
 };
 use crate::{
-    ir::{Layout, Primitive, Spacing, Topology},
+    ir::{Layout, Primitive, Spacing, Topology, instances},
     sm5::{InputPrimitive, OutputTopology, TessPartitioning},
 };
 
@@ -96,6 +96,7 @@ fn lower_stage(input: &StageInput, stage: Stage) -> Result<Module> {
     lower.signature_inputs(&inputs)?;
     lower.signature_outputs(&outputs)?;
     lower.instructions()?;
+    instances::check_indexes(&mut lower.module)?;
     Ok(lower.module)
 }
 

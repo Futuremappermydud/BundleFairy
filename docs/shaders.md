@@ -182,6 +182,12 @@ control point phases, computed indices near a camera value or that may reach the
 passes with no free register for the eye. So are shaders that pick an output slice themselves, or pass
 on something else as the instance id. The corpus has none of these.
 
+**Post-processing.** `Uber` and `FinalPass` of Unity's post-processing package do pick a slice, in
+variants with the keyword `STEREO_INSTANCING_ENABLED`. In instanced stereo the package's script turns
+that on and gives the slice of each eye. With `STEREO_INSTANCING_ON` variants beside them Unity could
+pick either, so passes that have them stay as they are, and the report says so. Another variant of such
+a pass that picks a slice is `Unsupported`.
+
 ### SPI to SP
 
 `pc-birp-sp` reverses the rewrite for PC bundles whose shaders lack `UNITY_SINGLE_PASS_STEREO`
@@ -233,6 +239,16 @@ vertex and a fragment variant if Direct3D would use exactly these two for the ke
 between them. If a variant ends up in no program, the shader is refused, because something would
 then look different without a warning. That does not happen in the corpus.
 
+Several pixel variants can fit all keywords of a vertex variant equally well. Unity draws with one of
+them, but we cannot tell which, so we link the first. The report says so if their programs differ.
+
+Linking compares sets of keywords, and stops with `too many shader variants` after a fixed amount of
+work or at 4,096 programs for one pass.
+
+Unity's post-processing package has stereo modes of its own, which its script turns on with
+`STEREO_INSTANCING_ENABLED` and `STEREO_DOUBLEWIDE_TARGET`. Neither is used with multiview, so those
+variants are left out, and the report says so.
+
 We compared the result with Unity's Quest bundle of the map above, after taking the geometry shaders
 and 3D textures out of its PC bundle, which could not be converted otherwise. 89 of its 90 passes get
 the same sets of keywords. The other has no programs in Unity's.
@@ -262,7 +278,10 @@ the way they find screen positions. So:
 
 **Main light shadows are left out.** On Android the `SHADOWS_SCREEN` variants read the
 light's shadow map directly, so the PC code would read the wrong image. We use the
-matching variant without shadows, and the report says so.
+matching variant without shadows, and the report says so. Unity does not build some keywords without
+these shadows, such as `LIGHTMAP_SHADOW_MIXING` without a lightmap. For those we take the vertex variant
+that Direct3D would use without shadows, if the missing keywords change nothing in the program with
+shadows, and refuse the shader otherwise.
 
 **More bindings than Unity's.** PC variants also read desktop-only values that Unity strips
 for mobile: light probe volumes, a second reflection probe and box projection. Whether
@@ -296,12 +315,12 @@ image tests do differ in it. `Roystan/Grass` plants a blade at the first vertex 
 Quest some of its blades can stand at other points than on PC.
 
 **Tessellation fallback.** A pass with hull and domain shaders but no geometry shader has them
-folded into the vertex shader instead. For clockwise triangular patches with no hull control-point phase and no
-patch constants or side effects, `ir::lower_tessellation` composes the vertex and domain
-stages when the domain shader reads each control point only through its matching
-barycentric weight (`mul` + `mad` + `mad`). The shader is reported as `fallback` because
-displacement between vertices and patch culling are lost. All other tessellation forms
-return `Unsupported`.
+folded into the vertex shader instead. For clockwise triangular patches with no hull control-point
+phase and no side effects, `ir::lower_tessellation` composes the vertex and domain stages when the
+domain shader reads each control point only through its matching barycentric weight (`mul` + `mad` +
+`mad`) and no patch constants. The hull shader may still write some. The shader is reported as
+`fallback` because displacement between vertices and patch culling are lost. All other tessellation
+forms return `Unsupported`.
 
 **Stereo-only 2021+ passes.** When a 2021+ pass has no single-eye variants, `multiview.rs`
 uses its `UNITY_SINGLE_PASS_STEREO` ones. Those pick matrices and the camera position from arrays
@@ -310,6 +329,9 @@ by `unity_StereoEyeIndex`, which becomes the eye being drawn. `unity_StereoScale
 coordinates, `_ScreenParams`, any other stereo value or that of a fixed eye is `Unsupported`.
 Without such variants either, it falls back to `STEREO_INSTANCING_ON` ones if they do not read
 stereo or instance inputs. The report notes both.
+
+**Structured buffers** can have another register in each stage in Direct3D. All stages of a GLSL program
+use the one that the pixel stage has, or else they would not link.
 
 **Texture sizes.** Compilers ask `resinfo` for all four values even if only the width is used. GLSL
 ES cannot count mip levels, so a program is only `Unsupported` if it reads that value.
@@ -321,6 +343,14 @@ whose version precedes 201708220. So are geometry shaders with several output st
 their own (`dcl_gsinstances`), structured buffers, or more output than OpenGL ES 3.2 guarantees (256
 vertices and 1,024 components), and, together with one, hull or domain programs that depend on the eye,
 counter-clockwise patches, hull control point phases and `pow2` partitioning.
+
+Buffers for GPU instancing are written as HLSLcc does: an array of structures under Unity's own names,
+such as `unity_Builtins0Array[id].hlslcc_mtx4x4unity_ObjectToWorldArray`. Up to translator revision 11
+they were a plain `vec4` array instead. On a Steam Frame's OpenGL driver, a test that fills the buffer
+by those names drew nothing with such programs, and draws them now. Direct3D reads these buffers by row, so
+`ir/instances.rs` checks that each computed row starts from a whole instance, and refuses the program
+if it cannot tell. OpenGL can place a vector later than Direct3D does; the stored offsets are then
+OpenGL's.
 
 ### GLSL ES to IR
 
@@ -416,9 +446,10 @@ come from paired BiRP/URP demo bundles built in `harness/urp` (Unity 6000.4.7f1,
 for both D3D11 and GLES3:
 
 - Adds `RenderPipeline = UniversalPipeline` to every SubShader and kept Pass.
-- Maps `FORWARDBASE` / `ALWAYS` / untagged forward passes to `UniversalForward` (and a second
-  forward pass in the same SubShader to `SRPDefaultUnlit`), keeps `ShadowCaster`, and drops
-  BiRP-only passes (`FORWARDADD`, `DEFERRED`, `META`, `PREPASSBASE`, `PREPASSFINAL`, `VERTEX*`).
+- Gives forward passes (`FORWARDBASE`, `ALWAYS`, `VERTEX` or untagged) light modes that keep their order.
+  See below.
+- Keeps `ShadowCaster`, and drops BiRP-only passes (`FORWARDADD`, `DEFERRED`, `META`, `PREPASSBASE`,
+  `PREPASSFINAL`, `VERTEXLM`, `VERTEXLMRGBM`) and `NEVER`.
   It also drops passes that BiRP never draws in a game: `SceneSelectionPass` and `Picking`, which
   are for the editor, and `DepthOnly`, which URP would start to draw.
 - Leaves out GLES2 and Vulkan programs that a Quest bundle has besides its GLES3 ones.
@@ -427,12 +458,67 @@ for both D3D11 and GLES3:
 - Drops `GrabPass` (`m_Type == 2`) and renames the grabbed texture (default `_GrabTexture` or
   custom name such as `_SceneColor` / `_Refraction`) and its `_TexelSize`/`_ST` uniforms to
   `_CameraOpaqueTexture`, noting in the report that `_CameraOpaqueTexture` captures opaques only.
+  URP makes it after queue 2500. What reads it in an earlier queue finds it empty, and is not changed.
+  For D3D11 it also turns the sign of the size's height. See below.
+- Moves render queues that URP does not draw to the nearest one that it does. See below.
 - Renames `_WorldSpaceLightPos0` → `_MainLightPosition`, `_LightColor0` → `_MainLightColor`,
   and the `UnityLighting` cbuffer → `UnityUrpLighting` (so Unity populates `_MainLightPosition`
   from URP's global shader property), updating both metadata and GLES3 GLSL identifiers.
 
-These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
-than two forward passes in one SubShader, and unknown `LightMode` tags.
+**Order of passes.** On 2026-12-28 small shaders in Unity 6000.4.7f1 (URP 17.4.0, Metal) showed that:
+
+- On an object, URP draws one pass for each light mode: first `SRPDefaultUnlit`, then `UniversalForward`,
+  then `UniversalForwardOnly`. The order in the shader does not matter, nor does the SRP batcher. A
+  pass without a light mode counts as `SRPDefaultUnlit`. One with `Always` is drawn as an error.
+- In a skybox, a pass with any of those three light modes is not drawn. One without is.
+- A pass that a script draws by its number is drawn whatever its light mode.
+
+So the passes get those three places in their own order, and the first place is left without a light
+mode. `FORWARDBASE` avoids the first place if it can, because converting back makes the other two
+`FORWARDBASE` again. Up to revision 12, the first pass got `UniversalForward` and the second
+`SRPDefaultUnlit`, so URP drew them the wrong way round, and skyboxes not at all. In the corpus that
+was 51 SubShaders in 15 assets, and one skybox.
+
+Two kinds of SubShader keep all passes without a light mode, however many there are: those with
+`PreviewType` `Skybox`, and those with more than three forward passes that all have `Cull Off`,
+`ZTest Always`, `ZWrite Off` and no light mode. Scripts draw the second kind by number.
+
+**Vertex lights.** On 2026-12-29 small shaders in the same Unity showed what BiRP's forward path does:
+
+- It draws a `Vertex` pass, unless the SubShader also has a `ForwardBase` or `ForwardAdd` pass. It never
+  draws `VertexLM` or `VertexLMRGBM`, which are for objects with a lightmap.
+- It treats a pass without a light mode as a `Vertex` pass if it has `Lighting On`, even if it has
+  programs. With `Always` or `ForwardBase`, `Lighting On` changes nothing.
+
+URP draws neither kind, but `Lighting On` does not stop it from drawing its own three light modes. So
+these passes are kept or dropped by BiRP's rule, and the ones that stay without a light mode lose
+`Lighting On`. URP does not fill in BiRP's vertex lights, so they can look darker. The report says so.
+
+**Render queues.** The same test showed that URP only draws queues 0 to 5000, and BiRP all of them. A
+`Queue` tag above that becomes `Overlay+1000`, and one below it `Background-1000`. The report says so. A
+queue that a material sets itself is left as it is, because none was found outside that range.
+
+**Height of the screen copy.** In a Unity 6000.4.7f1 player on Direct3D 11, the `y` of the grabbed
+texture's `_TexelSize` is negative in BiRP, and that of `_CameraOpaqueTexture_TexelSize` is positive in
+URP. Shaders use it to tell which way up the image is, so glass bent the wrong way. A D3D11 program that
+reads it now starts by copying that row of the constant buffer with the height negated, and reads the
+copy. Hull shaders that read it are `Unsupported`, and so are programs with no register left for it. On
+desktop OpenGL the height is positive in both pipelines, so GLES programs stay as they are. That was
+not measured on a Quest.
+
+Up to revision 13, `Vertex` passes were dropped, and `Lighting On`, queues and the height stayed as they
+were.
+
+**`UsePass`** stays if the pass it names does. A pass from the same bundle takes the place that its own
+shader gave it, and the passes around it have to fit. The only other one that is kept is the shadow
+pass of a legacy shader that comes with Unity, which the game may not have. The report says so.
+
+These are `Unsupported`: any other `UsePass`, shaders targeting another non-URP `RenderPipeline`, more
+than three forward passes in one SubShader, and unknown `LightMode` tags.
+
+`crates/engine/src/shader/pipeline/bytecode.rs` edits D3D11 programs in both directions. It finds the
+constants by name, so it runs before the renaming. Variants can share a program. If they need different
+edits, each gets a copy.
 
 `crates/engine/src/shader/pipeline/rename.rs` does the renaming in both directions, and only for
 programs that a kept pass uses. Two old names can become one, such as two grab textures in a pass:
@@ -460,6 +546,7 @@ rewrite when a shader has no built-in SubShader of its own (every SubShader targ
 - Inserts a `GrabPass` (for `_GrabTexture`, or `_CameraOpaqueTexture` if `_GrabTexture` is already
   in use) when a SubShader samples `_CameraOpaqueTexture`, and renames `_CameraOpaqueTexture`
   (with `_TexelSize` / `_ST`) to `_GrabTexture` so stereo passes recognise it as a screen texture.
+  For D3D11 it turns the sign of the size's height back, for the reason given above.
 - Renames `_MainLightPosition` → `_WorldSpaceLightPos0`, `_MainLightColor` → `_LightColor0`,
   `UnityUrpLighting` → `UnityLighting`, and `_ScaledScreenParams` → `_ScreenParams`, which can
   already be present.
@@ -473,7 +560,9 @@ rewrite when a shader has no built-in SubShader of its own (every SubShader targ
 - Allows single-eye camera values (`unity_MatrixVP`, `unity_MatrixV`, `_WorldSpaceCameraPos`, etc.)
   stored in `$Globals` when generating stereo variants from mono URP shaders.
 
-These are `Unsupported`: `UsePass`, shaders targeting another non-URP `RenderPipeline` (such as
+`UsePass` is kept by the same rule as in the other direction.
+
+These are `Unsupported`: any other `UsePass`, shaders targeting another non-URP `RenderPipeline` (such as
 `HDRenderPipeline`), unknown `LightMode` tags, URP shaders with no built-in-compatible passes,
 `UnityStereoViewBuffer` on GLES3, and reads of `unity_StereoMatrixInvP` or
 `unity_StereoMatrixInvVP` (which BiRP's `UnityStereoGlobals` does not provide). Shaders that

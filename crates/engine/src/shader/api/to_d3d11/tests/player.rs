@@ -1,6 +1,8 @@
 //! Shaders in the form that Unity 2021 gives them, which keeps the metadata of
 //! each variant in an entry of its own.
 
+use bundle_fairy_shader::{dxbc, sm5};
+
 use super::*;
 
 const VULKAN: u32 = 18;
@@ -202,6 +204,29 @@ pub fn shader_drawing(shape: Shape, variants: &[&[u16]], uniforms: &str, color: 
             list(apis.iter().map(|_| Value::U32(1)).collect()),
         ),
     ])
+}
+
+/// The same as [`shader_drawing`], but for Direct3D 11.
+pub fn direct3d_drawing(variants: &[&[u16]], uniforms: &str, color: &str) -> Value {
+    let mut shader = shader_drawing(UNITYS, variants, uniforms, color);
+    convert_shader(&mut shader, SPI, &Limits::default()).unwrap();
+    shader
+}
+
+/// The bytecode of each variant's pixel program as text.
+pub fn pixel_code(shader: &Value) -> Vec<String> {
+    let blob = Blob::read_player(shader, D3D11, &Limits::default()).unwrap();
+    let mut found = Vec::new();
+    for pass in passes(shader.field("m_ParsedForm").unwrap()).unwrap() {
+        for variant in stage_variants(pass, "progFragment").unwrap() {
+            let program = blob.resolve(pass, "progFragment", &variant).unwrap();
+            let (_, container) = split(&program).unwrap();
+            let chunks = dxbc::chunks(container).unwrap();
+            let code = chunks.iter().find(|chunk| &chunk.tag == b"SHDR").unwrap();
+            found.push(sm5::Program::decode(code.data).unwrap().to_string());
+        }
+    }
+    found
 }
 
 const SPI: (Stereo, &str) = (Stereo::Instanced, INSTANCED);

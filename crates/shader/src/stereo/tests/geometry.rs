@@ -159,6 +159,7 @@ fn a_geometry_shader_writes_the_slice_before_every_emit() {
     assert_eq!(last(b"ISGN").name, EYE_SEMANTIC);
     let slice = SignatureSemantic::RenderTargetArrayIndex;
     assert_eq!(last(b"OSGN").system, slice);
+    assert!(writes_slice(&output.container).unwrap());
 }
 
 #[test]
@@ -192,6 +193,7 @@ fn stages_before_a_geometry_shader_only_pass_the_eye_on() {
         assert!(text.contains("dcl_output o1.x"), "{text}");
         assert!(text.contains("mov o1.x, r0.x"), "{text}");
         assert!(!text.contains("rendertarget_array_index"), "{text}");
+        assert!(!writes_slice(&output.container).unwrap());
         assert!(!has_features(&output.container));
     }
 }

@@ -528,6 +528,8 @@ impl<'a> Parser<'a, '_> {
             self.module.blocks.push(Block {
                 name: name.to_owned(),
                 rows,
+                array: field_name.to_owned(),
+                members: Vec::new(),
             });
             if fields.is_empty() {
                 self.bind(field_name, Binding::FlatBlock { block })

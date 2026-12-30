@@ -121,6 +121,7 @@ pub fn write_pipeline(pipeline: &Pipeline, fragment: &Module, multiview: bool) -
         options,
         textures: &textures,
         blocks: &blocks,
+        buffers: &buffers,
         passes_eye,
         eye_location: to_fragment.outputs.len(),
     };

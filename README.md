@@ -10,11 +10,12 @@ for a command line, a server, C# PC mods and C++ Quest mods.
 instanced (`pc-birp-spi`) and Quest (`quest-birp-multiview`, as `.whacker` files), in any
 direction. It also converts the bundles of notes, platforms, avatars and
 [Vivify](https://github.com/Aeroluna/Vivify) maps, but not yet into files that a Quest mod reads.
-Of the 212 real assets it is tested with, 192 convert to every target, and the rest are refused with
+Of the 212 real assets it is tested with, 205 convert to every target, and the rest are refused with
 a reason. Image tests draw their shaders before and after, but nothing has been checked in the game
-or on a headset yet. Experimental BiRP-to-URP conversion (`pc-urp-spi` and `quest-urp-multiview`)
-has only been loaded in Unity, not drawn, and shaders for URP do not convert back. See [corpus findings](docs/corpus.md) for the details and
-the [roadmap](docs/roadmap.md) for what comes next.
+or on a headset yet. BiRP-to-URP conversion is experimental. A Unity player drew 501 assets converted
+for `pc-urp-spi`, and 426 of them look the same. Those for `quest-urp-multiview` have only been loaded in
+Unity, not drawn. Shaders for URP convert back to BiRP. See [corpus findings](docs/corpus.md) for the
+details and the [roadmap](docs/roadmap.md) for what comes next.
 
 ```sh
 cargo run -p bundle-fairy-cli -- inspect my.saber

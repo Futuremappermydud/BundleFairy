@@ -6,24 +6,26 @@
 //! layout, and synthesized `GrabPass` entries are visible to stereo screen-texture
 //! handling.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 use bundle_fairy_core::{Error, Limits, ReportEntry, Result};
 use bundle_fairy_shader::urp::{BuiltInInput, ConstantOverride, stereo_view_row, to_built_in};
 use bundle_fairy_unity::{
-    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderBindingKind, ShaderEntry,
-    ShaderProgram, Value,
+    ConstantBufferInfo, SerializedFile, ShaderBinding, ShaderEntry, ShaderProgram, Value,
 };
 
 use super::{
-    GRAB_TEXTURE, LIGHT_MODE, OPAQUE_TEXTURE, RENDER_PIPELINE, SHADOW_CASTER, STEREO_VIEW_BUFFER,
-    ShaderOutcome, UNIVERSAL_PIPELINE, USE_PASS, compact_player_blob, convert_each, only,
-    rename::Renames, set_tag_ci, tag_value, tag_value_ci, used_entries,
+    GRAB_TEXTURE, LIGHT_MODE, NamedPasses, OPAQUE_TEXTURE, RENDER_PIPELINE, SHADOW_CASTER,
+    STEREO_VIEW_BUFFER, ShaderOutcome, UNIVERSAL_PIPELINE, USE_PASS, Used,
+    bytecode::{buffer_slot, edit_legacy, edit_player, parameters, row_and_lane, texel_heights},
+    compact_player_blob, convert_each, only, remove_tag_ci,
+    rename::Renames,
+    set_tag_ci, tag_value, tag_value_ci, used_entries,
 };
 use crate::shader::object::{
     Blob, D3D11, GLES3, GLES3_PROGRAMS, GRAB_PASS, Names, PlayerBlob, SHADER_CLASS, STAGES,
     STEREO_GLOBALS, STEREO_GLOBALS_SIZE, array_mut, blob_index, integer, keep_programs,
-    set_integer, set_platform, split, stage_variants, unsigned,
+    set_integer, set_platform, stage_variants, unsigned,
 };
 
 const FORWARD_BASE: &str = "FORWARDBASE";
@@ -74,29 +76,12 @@ struct Stats {
     folded_constants: bool,
 }
 
-/// Hashable key for deduplicating D3D11 bytecode edits on shared blob entries.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct InputKey {
-    stereo_view_buffer: Option<u32>,
-    constants: Vec<(u32, u32, u8, [u32; 4])>,
-}
-
-impl InputKey {
-    fn from_input(input: &BuiltInInput) -> Self {
-        let mut constants: Vec<_> = input
-            .constants
-            .iter()
-            .map(|c| (c.slot, c.row, c.mask, c.values.map(f32::to_bits)))
-            .collect();
-        constants.sort_unstable();
-        Self {
-            stereo_view_buffer: input.stereo_view_buffer,
-            constants,
-        }
-    }
-}
-
-fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<ShaderOutcome> {
+fn convert_shader(
+    shader: &mut Value,
+    api: u64,
+    limits: &Limits,
+    named: &NamedPasses,
+) -> Result<ShaderOutcome> {
     let form = shader.field("m_ParsedForm")?;
     let sub_shaders = form.field("m_SubShaders")?.as_array().unwrap_or_default();
     if sub_shaders.is_empty() {
@@ -178,9 +163,12 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
                     continue;
                 }
                 if kind == USE_PASS {
-                    return Err(Error::Unsupported(
-                        "UsePass in URP to built-in conversion".into(),
-                    ));
+                    had_normal = true;
+                    if named.find(&pass)? != Used::Dropped {
+                        kept_normal = true;
+                        kept.push(pass);
+                    }
+                    continue;
                 }
                 if kind != 0 {
                     return Err(Error::Unsupported(format!("unknown pass type {kind}")));
@@ -284,10 +272,16 @@ fn convert_shader(shader: &mut Value, api: u64, limits: &Limits) -> Result<Shade
     // Rewrite D3D11 bytecode BEFORE renaming metadata so `UnityStereoViewBuffer`
     // and URP-only uniform names are still intact.
     if api == D3D11 {
+        let edit = |container: &[u8], input: &BuiltInInput| {
+            let output = to_built_in(container, input)?;
+            stats.remapped_stereo_view |= output.remapped_stereo_view;
+            stats.folded_constants |= output.folded_constants;
+            Ok(output.changed.then_some(output.container))
+        };
         if let Some(blob) = player_blob.as_mut() {
-            rewrite_d3d11_player(shader, blob, &mut stats)?;
+            edit_player(shader, blob, build_d3d11_input, edit)?;
         } else if let Some(blob) = legacy_blob.as_mut() {
-            rewrite_d3d11_legacy(shader, blob, &mut stats)?;
+            edit_legacy(shader, blob, build_d3d11_input, edit)?;
         }
     } else if api == GLES3 {
         check_gles3_stereo_view(shader, player_blob.as_ref(), legacy_blob.as_ref())?;
@@ -386,271 +380,43 @@ fn urp_d3d11_constant(name: &str) -> Option<(u32, [f32; 4])> {
 }
 
 fn build_d3d11_input(program: &ShaderProgram) -> Result<BuiltInInput> {
-    let slot_of = |name: &str| -> Option<i32> {
-        program.bindings.iter().find_map(|binding| {
-            let is_buffer = matches!(binding.kind, ShaderBindingKind::ConstantBuffer(_));
-            (is_buffer && binding.name == name).then_some(binding.register)
-        })
-    };
-    let stereo_view_buffer = slot_of(STEREO_VIEW_BUFFER).map(unsigned).transpose()?;
     let mut constants = Vec::new();
-    for buffer in &program.buffers {
-        let Some(slot) = slot_of(&buffer.name) else {
+    for (slot, param) in parameters(program)? {
+        let Some((expected_cols, raw_values)) = urp_d3d11_constant(&param.name) else {
             continue;
         };
-        let slot = unsigned(slot)?;
-        for param in &buffer.parameters {
-            let Some((expected_cols, raw_values)) = urp_d3d11_constant(&param.name) else {
-                continue;
-            };
-            if param.is_matrix != 0 || param.array_size > 1 {
-                return Err(Error::Unsupported(format!(
-                    "unexpected layout for URP uniform {}",
-                    param.name
-                )));
-            }
-            let offset = unsigned(param.offset)?;
-            if offset % 4 != 0 {
-                return Err(Error::Unsupported(format!(
-                    "unaligned URP uniform {}",
-                    param.name
-                )));
-            }
-            let row = offset / 16;
-            let lane = (offset % 16) / 4;
-            let cols = unsigned(param.columns)?.min(expected_cols).max(1);
-            if lane + cols > 4 {
-                return Err(Error::Unsupported(format!(
-                    "URP uniform {} crosses constant buffer rows",
-                    param.name
-                )));
-            }
-            let mut mask = 0u8;
-            let mut values = [0.0f32; 4];
-            for i in 0..cols {
-                let dst_lane = (lane + i) as usize;
-                let src_lane = i as usize;
-                mask |= 1 << dst_lane;
-                if let (Some(dst), Some(&src)) =
-                    (values.get_mut(dst_lane), raw_values.get(src_lane))
-                {
-                    *dst = src;
-                }
-            }
-            constants.push(ConstantOverride {
-                slot,
-                row,
-                mask,
-                values,
-            });
+        let (row, lane) = row_and_lane(param)?;
+        let cols = unsigned(param.columns)?.min(expected_cols).max(1);
+        if lane + cols > 4 {
+            return Err(Error::Unsupported(format!(
+                "URP uniform {} crosses constant buffer rows",
+                param.name
+            )));
         }
+        let mut mask = 0u8;
+        let mut values = [0.0f32; 4];
+        for i in 0..cols {
+            let dst_lane = (lane + i) as usize;
+            let src_lane = i as usize;
+            mask |= 1 << dst_lane;
+            if let (Some(dst), Some(&src)) = (values.get_mut(dst_lane), raw_values.get(src_lane)) {
+                *dst = src;
+            }
+        }
+        constants.push(ConstantOverride {
+            slot,
+            row,
+            mask,
+            values,
+        });
     }
+    // Variants can list the same ones in another order.
+    constants.sort_unstable_by_key(|item| (item.slot, item.row, item.mask));
     Ok(BuiltInInput {
-        stereo_view_buffer,
+        stereo_view_buffer: buffer_slot(program, STEREO_VIEW_BUFFER)?,
         constants,
+        negated: texel_heights(program, &["_CameraOpaqueTexture_TexelSize"])?,
     })
-}
-
-fn rewrite_d3d11_player(
-    shader: &mut Value,
-    blob: &mut PlayerBlob,
-    stats: &mut Stats,
-) -> Result<()> {
-    // First pass: collect `(old_blob_index, BuiltInInput)` for every kept variant
-    // and track how many distinct keys touch each blob index.
-    let mut keys_per_blob: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut key_ids: HashMap<InputKey, usize> = HashMap::new();
-    let mut inputs_by_id: Vec<BuiltInInput> = Vec::new();
-
-    {
-        let form = shader.field("m_ParsedForm")?;
-        for sub in form.field("m_SubShaders")?.as_array().unwrap_or_default() {
-            for pass in sub.field("m_Passes")?.as_array().unwrap_or_default() {
-                for stage in STAGES {
-                    for variant in stage_variants(pass, stage)? {
-                        let old = blob_index(variant.record)?;
-                        let resolved = blob.resolve(pass, stage, &variant)?;
-                        let input = build_d3d11_input(&resolved)?;
-                        let key = InputKey::from_input(&input);
-                        let id = match key_ids.get(&key) {
-                            Some(&id) => id,
-                            None => {
-                                let id = inputs_by_id.len();
-                                inputs_by_id.push(input);
-                                key_ids.insert(key, id);
-                                id
-                            }
-                        };
-                        keys_per_blob.entry(old).or_default().insert(id);
-                    }
-                }
-            }
-        }
-    }
-
-    // Second pass: rewrite each `(old_blob_index, input_id)` once. If a blob
-    // index has only one distinct input, update it in place; otherwise clone.
-    let mut rewritten_index: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut in_place_done: BTreeSet<usize> = BTreeSet::new();
-
-    let form = shader.field_mut("m_ParsedForm")?;
-    for sub in array_mut(form.field_mut("m_SubShaders")?)? {
-        for pass in array_mut(sub.field_mut("m_Passes")?)? {
-            // Snapshot immutable pass metadata for `blob.resolve` before mutating records.
-            let pass_snapshot = pass.clone();
-            for stage in STAGES {
-                let variants_info: Vec<(usize, Option<usize>)> =
-                    stage_variants(&pass_snapshot, stage)?
-                        .into_iter()
-                        .map(|v| Ok((blob_index(v.record)?, v.parameter_index)))
-                        .collect::<Result<_>>()?;
-                if variants_info.is_empty() {
-                    continue;
-                }
-                let mut new_indices = Vec::with_capacity(variants_info.len());
-                for (old, param_idx) in variants_info {
-                    let variant_record =
-                        find_variant_record(&pass_snapshot, stage, old, param_idx)?;
-                    let resolved = blob.resolve(
-                        &pass_snapshot,
-                        stage,
-                        &crate::shader::object::StageVariant {
-                            record: variant_record,
-                            parameter_index: param_idx,
-                            group: 0,
-                        },
-                    )?;
-                    let input = build_d3d11_input(&resolved)?;
-                    let id = *key_ids
-                        .get(&InputKey::from_input(&input))
-                        .ok_or_else(|| Error::Malformed("missing shader input key".into()))?;
-                    let target = if let Some(&existing) = rewritten_index.get(&(old, id)) {
-                        existing
-                    } else {
-                        let input = inputs_by_id
-                            .get(id)
-                            .ok_or_else(|| Error::Malformed("missing shader input".into()))?;
-                        let program = blob.programs.program(old)?;
-                        if input.stereo_view_buffer.is_none() && input.constants.is_empty() {
-                            rewritten_index.insert((old, id), old);
-                            old
-                        } else {
-                            let (prefix, container) = split(program)?;
-                            let out = to_built_in(container, input)?;
-                            stats.remapped_stereo_view |= out.remapped_stereo_view;
-                            stats.folded_constants |= out.folded_constants;
-                            if !out.changed {
-                                rewritten_index.insert((old, id), old);
-                                old
-                            } else {
-                                let mut code = prefix.to_vec();
-                                code.extend(out.container);
-                                let shared =
-                                    keys_per_blob.get(&old).is_some_and(|set| set.len() > 1);
-                                let target = if !shared && in_place_done.insert(old) {
-                                    if let Some(ShaderEntry::Program(prog)) =
-                                        blob.programs.programs.get_mut(old)
-                                    {
-                                        prog.code = code;
-                                    }
-                                    old
-                                } else {
-                                    let mut cloned = program.clone();
-                                    cloned.code = code;
-                                    let idx = blob.programs.programs.len();
-                                    blob.programs.programs.push(ShaderEntry::Program(cloned));
-                                    idx
-                                };
-                                rewritten_index.insert((old, id), target);
-                                target
-                            }
-                        }
-                    };
-                    new_indices.push(target);
-                }
-
-                // Write updated `m_BlobIndex` values back onto records in order.
-                let mut iter = new_indices.into_iter();
-                if let Some(stage_val) = pass.get_mut(stage) {
-                    if let Some(records) = stage_val.get_mut("m_SubPrograms") {
-                        for record in array_mut(records)? {
-                            if let Some(target) = iter.next() {
-                                set_integer(
-                                    record.field_mut("m_BlobIndex")?,
-                                    i64::try_from(target).map_err(|_| {
-                                        Error::Unsupported("too many blob entries".into())
-                                    })?,
-                                )?;
-                            }
-                        }
-                    }
-                    if let Some(groups) = stage_val.get_mut("m_PlayerSubPrograms") {
-                        for group in array_mut(groups)? {
-                            for record in array_mut(group)? {
-                                if let Some(target) = iter.next() {
-                                    set_integer(
-                                        record.field_mut("m_BlobIndex")?,
-                                        i64::try_from(target).map_err(|_| {
-                                            Error::Unsupported("too many blob entries".into())
-                                        })?,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn find_variant_record<'a>(
-    pass: &'a Value,
-    stage: &str,
-    blob_idx: usize,
-    param_idx: Option<usize>,
-) -> Result<&'a Value> {
-    for variant in stage_variants(pass, stage)? {
-        if blob_index(variant.record)? == blob_idx && variant.parameter_index == param_idx {
-            return Ok(variant.record);
-        }
-    }
-    Err(Error::Malformed("missing shader variant record".into()))
-}
-
-fn rewrite_d3d11_legacy(shader: &Value, blob: &mut Blob, stats: &mut Stats) -> Result<()> {
-    let mut visited = BTreeSet::new();
-    let form = shader.field("m_ParsedForm")?;
-    for sub in form.field("m_SubShaders")?.as_array().unwrap_or_default() {
-        for pass in sub.field("m_Passes")?.as_array().unwrap_or_default() {
-            for stage in STAGES {
-                for variant in stage_variants(pass, stage)? {
-                    let idx = blob_index(variant.record)?;
-                    if !visited.insert(idx) {
-                        continue;
-                    }
-                    let Some(program) = blob.programs.programs.get_mut(idx) else {
-                        return Err(Error::Malformed(format!("no shader program {idx}")));
-                    };
-                    let input = build_d3d11_input(program)?;
-                    if input.stereo_view_buffer.is_none() && input.constants.is_empty() {
-                        continue;
-                    }
-                    let (prefix, container) = split(program)?;
-                    let out = to_built_in(container, &input)?;
-                    stats.remapped_stereo_view |= out.remapped_stereo_view;
-                    stats.folded_constants |= out.folded_constants;
-                    if out.changed {
-                        let mut code = prefix.to_vec();
-                        code.extend(out.container);
-                        program.code = code;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn check_gles3_stereo_view(
@@ -757,7 +523,7 @@ fn remap_blob_stereo_view_buffers(
     Ok(())
 }
 
-fn shader_uses_any_name(
+pub(super) fn shader_uses_any_name(
     shader: &Value,
     player: Option<&PlayerBlob>,
     legacy: Option<&Blob>,
@@ -1059,21 +825,14 @@ fn remove_tag(tag_map: &mut Value, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_tag_ci(tag_map: &mut Value, key: &str) -> Result<()> {
-    let entries = match tag_map.field_mut("tags")? {
-        Value::Map(entries) => entries,
-        _ => return Err(Error::Malformed("expected tag map".into())),
-    };
-    entries.retain(|(k, _)| !k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(key)));
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use bundle_fairy_shader::glsl;
 
     use super::*;
-    use crate::shader::api::to_d3d11::tests::player::{UNITYS, shader_drawing};
+    use crate::shader::api::to_d3d11::tests::player::{
+        UNITYS, direct3d_drawing, pixel_code, shader_drawing,
+    };
 
     fn fields(fields: Vec<(&str, Value)>) -> Value {
         Value::Struct(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
@@ -1192,11 +951,23 @@ mod tests {
             ),
         ]);
 
-        let outcome = convert_shader(&mut shader, D3D11, &Limits::default()).unwrap();
+        let outcome = convert_shader(
+            &mut shader,
+            D3D11,
+            &Limits::default(),
+            &NamedPasses::default(),
+        )
+        .unwrap();
         assert!(matches!(outcome, ShaderOutcome::Converted(_)));
 
         // Second run is a no-op (idempotent).
-        let second = convert_shader(&mut shader, D3D11, &Limits::default()).unwrap();
+        let second = convert_shader(
+            &mut shader,
+            D3D11,
+            &Limits::default(),
+            &NamedPasses::default(),
+        )
+        .unwrap();
         assert!(matches!(second, ShaderOutcome::Unchanged));
 
         let sub = &shader
@@ -1286,7 +1057,13 @@ mod tests {
         *sub_shaders[0].field_mut("m_Tags").unwrap() =
             tag_map(&[("RenderPipeline", "UniversalPipeline")]);
 
-        convert_shader(&mut shader, GLES3, &Limits::default()).unwrap();
+        convert_shader(
+            &mut shader,
+            GLES3,
+            &Limits::default(),
+            &NamedPasses::default(),
+        )
+        .unwrap();
         let blob = Blob::read_player(&shader, GLES3, &Limits::default()).unwrap();
         let ShaderEntry::Program(program) = &blob.programs.programs[0] else {
             panic!("the first entry is a program");
@@ -1296,6 +1073,35 @@ mod tests {
         let uniforms = parsed.fragment.uniforms.iter();
         let names: Vec<_> = uniforms.map(|uniform| uniform.name.as_str()).collect();
         assert_eq!(names, ["_ScreenParams"]);
+    }
+
+    /// `_TexelSize.y` of the screen is positive in URP on Direct3D, and negative in
+    /// BiRP.
+    #[test]
+    fn programs_see_the_texel_height_that_they_had() {
+        let uniforms = "uniform vec4 _CameraOpaqueTexture_TexelSize;\n\
+             uniform vec4 _MainTex_TexelSize;\n";
+        for (size, is_turned) in [
+            ("_CameraOpaqueTexture_TexelSize", true),
+            ("_MainTex_TexelSize", false),
+        ] {
+            let mut shader = direct3d_drawing(&[&[2]], uniforms, size);
+            let before = pixel_code(&shader);
+            let form = shader.field_mut("m_ParsedForm").unwrap();
+            let sub_shaders = array_mut(form.field_mut("m_SubShaders").unwrap()).unwrap();
+            *sub_shaders[0].field_mut("m_Tags").unwrap() =
+                tag_map(&[("RenderPipeline", "UniversalPipeline")]);
+            convert_shader(
+                &mut shader,
+                D3D11,
+                &Limits::default(),
+                &NamedPasses::default(),
+            )
+            .unwrap();
+            let after = pixel_code(&shader);
+            assert_eq!(after != before, is_turned, "{size}");
+            assert_eq!(after[0].contains(".y, -cb0["), is_turned, "{}", after[0]);
+        }
     }
 
     #[test]

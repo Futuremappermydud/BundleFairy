@@ -126,17 +126,16 @@ fn tessellation_uses_the_vertex_value_at_each_corner() {
             operation(Opcode::Ret, vec![]),
         ],
     );
-    let hull = shader(
-        Stage::Hull,
-        &[],
-        &[],
-        vec![
+    let hull = |phases: Vec<Instruction>| {
+        let mut code = vec![
             Instruction::Declaration(Declaration::InputControlPoints(3)),
             Instruction::Declaration(Declaration::OutputControlPoints(3)),
             Instruction::Declaration(Declaration::TessDomain(TessDomain::Tri)),
             Instruction::Declaration(Declaration::TessOutput(TessOutput::TriangleCw)),
-        ],
-    );
+        ];
+        code.extend(phases);
+        shader(Stage::Hull, &[], &[], code)
+    };
     let domain = |weight, final_value| {
         shader(
             Stage::Domain,
@@ -176,14 +175,14 @@ fn tessellation_uses_the_vertex_value_at_each_corner() {
             ],
         )
     };
-    let compose = |domain: &[u8]| {
+    let compose_with = |hull: &[u8], domain: &[u8]| {
         lower_tessellation(
             &StageInput {
                 container: &vertex,
                 ..StageInput::default()
             },
             &StageInput {
-                container: &hull,
+                container: hull,
                 ..StageInput::default()
             },
             &StageInput {
@@ -192,7 +191,47 @@ fn tessellation_uses_the_vertex_value_at_each_corner() {
             },
         )
     };
-    let module = compose(&domain(Component::Y, all(Temp, &[0]))).unwrap();
+    // Data for the whole patch, written through a computed register.
+    let from = |file| Operand {
+        kind: OperandKind::Register {
+            file,
+            indices: vec![Index::Relative {
+                base: Box::new(one(Temp, &[0], Component::X)),
+                offset: Some(4),
+            }],
+        },
+        ..all(file, &[])
+    };
+    let row = Operand {
+        components: Components::Mask(ComponentMask::from_bits(1)),
+        ..from(Output)
+    };
+    let instance = operand(RegisterFile::ForkInstanceId, &[], Components::Scalar);
+    let phase = |code: Vec<Instruction>| {
+        let mut phase = vec![
+            operation(Opcode::HsForkPhase, vec![]),
+            Instruction::Declaration(Declaration::HsForkInstances(17)),
+            Instruction::Declaration(Declaration::Output {
+                register: to(Output, 4),
+                system: None,
+            }),
+            Instruction::Declaration(Declaration::IndexRange {
+                register: to(Output, 4),
+                count: 17,
+            }),
+            operation(Opcode::Mov, vec![to(Temp, 0), instance.clone()]),
+            operation(Opcode::Mov, vec![row.clone(), all(Temp, &[0])]),
+        ];
+        phase.extend(code);
+        phase.push(operation(Opcode::Ret, vec![]));
+        hull(phase)
+    };
+    let with_data = phase(vec![]);
+    let compose = |domain: &[u8]| compose_with(&with_data, domain);
+    let plain = domain(Component::Y, all(Temp, &[0]));
+    let module = compose(&plain).unwrap();
+    // Nothing is left of that data.
+    assert_eq!(module, compose_with(&hull(vec![]), &plain).unwrap());
     let [
         Statement::Assign {
             place: control,
@@ -232,8 +271,40 @@ fn tessellation_uses_the_vertex_value_at_each_corner() {
     for domain in [
         domain(Component::X, all(Temp, &[0])),
         domain(Component::Y, all(InputPatchConstant, &[0])),
+        domain(Component::Y, from(InputPatchConstant)),
+        domain(
+            Component::Y,
+            Operand {
+                kind: OperandKind::Register {
+                    file: Temp,
+                    indices: vec![Index::Relative {
+                        base: Box::new(one(InputPatchConstant, &[4], Component::X)),
+                        offset: None,
+                    }],
+                },
+                ..all(Temp, &[])
+            },
+        ),
     ] {
         assert!(matches!(compose(&domain), Err(Error::Unsupported(_))));
+    }
+    for effect in [
+        operation(Opcode::Sync, vec![]),
+        operation(Opcode::Discard, vec![one(Temp, &[0], Component::X)]),
+        operation(Opcode::HsControlPointPhase, vec![]),
+        operation(
+            Opcode::StoreRaw,
+            vec![
+                to(RegisterFile::UnorderedAccessView, 0),
+                one(Temp, &[0], Component::X),
+                all(Temp, &[0]),
+            ],
+        ),
+    ] {
+        let Err(Error::Unsupported(why)) = compose_with(&phase(vec![effect]), &plain) else {
+            panic!("a hull phase with side effects");
+        };
+        assert_eq!(why, "hull control-point changes or side effects");
     }
 }
 
@@ -312,7 +383,7 @@ fn frame(member: MemberLayout) -> BufferLayout {
         slot: 0,
         name: "UnityPerFrame".into(),
         members: vec![member],
-        element_rows: None,
+        element: None,
     }
 }
 
